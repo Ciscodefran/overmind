@@ -1,0 +1,53 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Secrets — NEVER commit
+secrets.env
+.env
+.env.local
+*.pem
+*.key
+*.p12
+id_ed25519
+id_rsa
+
+# Claude / agent runtime artifacts (machine-local churn)
+.claude/scheduled_tasks.lock
+.claude/cache/
+.claude/local/
+.claude/worktrees/
+.codex/cache/
+
+# Bootsnap / Ruby compiled cache
+**/tmp/cache/
+**/tmp/bootsnap*
+
+# Node / web build outputs
+node_modules/
+dist/
+.next/
+.turbo/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Worktree-side ephemeral artifacts (overmind agents will write to .overmind/ but those are committed)
+**/.overmind/local/

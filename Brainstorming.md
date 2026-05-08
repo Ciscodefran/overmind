@@ -1,11 +1,12 @@
 # 🚀 프로젝트 오버마인드 (Overmind) PRD
 
-- **버전**: 2.1 (Grilling-refined + security-review patched)
+- **버전**: 2.2 (Grilling + security-review + runtime-review patched)
 - **상태**: Spec (구현 착수 가능)
 - **작성일**: 2026-05-08
 - **변경 이력**:
   - 2.0: 19개 grilling 분기점 결정사항 통합
   - 2.1: 보안/정합성 리뷰 3건 반영 — (a) workflow YAML shell 인젝션 차단, (b) triage 컨테이너 자격 격리 강화, (c) 계정 셀렉터 atomic lease 도입
+  - 2.2: 런타임 리뷰 3건 반영 — (d) PID 1 = tini/`--init` 으로 zombie reap, (e) bind mount 명세 명확화 (overlayfs 아님), (f) UID/GID 1000 일관성 강제
 
 ---
 
@@ -88,8 +89,14 @@
 워커 머신마다 1회:
 - Tailscale 설치 + 로그인 (tailnet 가입)
 - `overmind` 사용자 생성 + sudoers NOPASSWD
+  - **Linux 워커**: `useradd -u 1000 -g 1000 -m -s /bin/bash overmind` — UID/GID 1000 고정 (NFS 권한 일관성)
+  - **macOS 워커**: 호스트 사용자 UID 는 무관 (보통 501). 컨테이너가 항상 UID 1000 으로 실행되므로 NFS 측에서 보이는 effective UID 만 일치하면 됨. `/var/overmind/` 로컬 디렉토리만 호스트 사용자가 소유
 - 마스터의 SSH public key를 `~/.ssh/authorized_keys` 에 추가
-- 인증 볼륨 셋업 시: `claude login`, `codex login`, `gh auth login` 3종 (마스터의 NFS auth 볼륨에서 1회)
+- 인증 볼륨 셋업 시: `claude login`, `codex login`, `gh auth login` 3종 (마스터의 NFS auth 볼륨에서 1회, UID 1000 으로 실행하여 파일 소유자가 1000 이 되도록)
+
+**마스터 측**:
+- `overmind` 사용자 UID 1000 으로 생성, NFS export `/srv/overmind/` 의 모든 디렉토리 `chown 1000:1000`
+- `/etc/exports` 에서 `no_root_squash` 사용 안 함 (anonuid=1000 또는 idmapd 비활성+numeric UID 매칭)
 
 ### 5.2 자동 부트스트랩 (마스터 → 워커)
 
@@ -97,17 +104,19 @@
 
 **스크립트 단계**:
 1. OS 감지 (Ubuntu / macOS)
-2. 패키지 설치 분기:
-   - **Ubuntu**: apt install docker.io nfs-common git curl jq
-   - **macOS**: Homebrew install — colima 또는 OrbStack(권장), nfs(macOS 내장), git, gh
-3. Docker 데몬 (Linux) / colima (macOS) 활성화 + `overmind` 사용자를 docker 그룹 추가
-4. `/var/overmind/{build-cache,lanes,state,worktrees-meta}` 영구 디렉토리 생성
-5. NFS 마운트 등록:
+2. UID/GID 검증: `overmind` 사용자가 UID 1000 인지 확인. 불일치 시 명확한 에러로 종료 (사용자가 수동 수정 필요)
+3. 패키지 설치 분기:
+   - **Ubuntu**: apt install docker.io nfs-common git curl jq tini
+   - **macOS**: Homebrew install — colima 또는 OrbStack(권장), nfs(macOS 내장), git, gh, tini (Docker `--init` 폴백용)
+4. Docker 데몬 (Linux) / colima (macOS) 활성화 + `overmind` 사용자를 docker 그룹 추가
+5. `/var/overmind/{build-cache,lanes,state,worktrees-meta}` 영구 디렉토리 생성, `chown 1000:1000`
+6. NFS 마운트 등록:
    - **Ubuntu**: `/etc/fstab` 에 `master-nfs:/srv/overmind /mnt/overmind nfs4 _netdev,nfsvers=4.2,hard,intr 0 0`
    - **macOS**: `LaunchAgent` 로 `mount_nfs -o nolocks,nfsvers=3` 부팅 시 실행
-6. 워커 데몬 바이너리 SCP (`/usr/local/bin/overmind-worker`)
-7. systemd / launchd 서비스 등록 + enable + start
-8. 마스터 Docker registry에서 agent 이미지 pull (백그라운드)
+   - 마운트 후 `ls -ln /mnt/overmind` 로 UID 1000 표시 확인 (NFS 측 권한 일관성 검증)
+7. 워커 데몬 바이너리 SCP (`/usr/local/bin/overmind-worker`)
+8. systemd / launchd 서비스 등록 + enable + start
+9. 마스터 Docker registry에서 agent 이미지 pull (백그라운드)
 
 **실패 처리**: 단계별 명확한 에러 → Telegram 알림. `enabled=false` 마킹, 수동 개입 대기. 사용자 재시도: `overmind retry-bootstrap worker-XX`.
 
@@ -156,18 +165,39 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
 
 ### 6.2 컨테이너 내부 구조
 
-- **PID 1 = tmux 서버** (사용자 attach 안전성 + 노이즈 격리)
+- **PID 1 = `tini` (또는 `dumb-init`)**, 그 자식으로 tmux 서버, 그 안에 Claude 세션
+  - 이유: PID 1 은 고아 자식 reap 의무가 있는데 tmux 는 init 이 아니라 zombie 누적 위험. ephemeral 컨테이너(~12분)라도 TDD 루프가 npm/cargo/pytest 등을 반복 spawn 하므로 안전망 필요
+  - Docker 실행 시 `--init` 플래그 사용 (Docker 내장 tini), 또는 이미지에 `tini` 설치 후 ENTRYPOINT 첫 단계로 두기
+- 컨테이너 실행 사용자: **`--user 1000:1000`** (UID/GID 고정, NFS 권한 일관성 — §5.1, §7.1 참조)
 - tmux 안에 `claude` 인터랙티브 모드 단일 세션
 - 슈퍼바이저는 **컨테이너 외부의 워커 데몬** (호스트 Rust 프로세스)
-- 마운트 (stage 별 selective; `~` = `/home/agent`):
+- 마운트 (stage 별 selective; `~` = `/home/agent`; **모두 Docker bind mount, overlayfs 사용 안 함**):
   - **인증 (stage 의존)**:
     - `triage` 만:  `auth/{acct}/codex` → `~/.codex` (RW)
     - `plan|execute|verify`: `auth/{acct}/claude` → `~/.claude` (RW), `auth/{acct}/codex` → `~/.codex` (RW), `auth/{acct}/gh` → `~/.config/gh` (RW)
   - `/mnt/project` ← NFS 프로젝트 볼륨 RO (bare repo + pnpm-store)
   - `/work` ← NFS bind: `/srv/overmind/projects/{p}/worktrees/job-{id}/`
-  - `/work/node_modules` overlay ← `/var/overmind/build-cache/{p}/job-{id}/node_modules/`
-  - `/work/target`, `/work/.next` 등 overlay ← worker-local
+  - `/work/node_modules` ← worker-local bind: `/var/overmind/build-cache/{p}/job-{id}/node_modules/`
+  - `/work/target`, `/work/.next` 등 ← worker-local bind (언어/툴체인별 화이트리스트)
   - `/var/overmind/lanes/{lane-id}/` bind ← state.json, last-output.txt, heartbeat
+
+  **구체 docker run 형태**:
+  ```bash
+  docker run --rm --init --user 1000:1000 \
+    --cpus=2 --memory=8g --pids-limit=2048 --tmpfs /tmp:size=2g \
+    -v /srv/overmind/auth/account-b/claude:/home/agent/.claude:rw \
+    -v /srv/overmind/auth/account-b/codex:/home/agent/.codex:rw \
+    -v /srv/overmind/auth/account-b/gh:/home/agent/.config/gh:rw \
+    -v /srv/overmind/projects/p1:/mnt/project:ro \
+    -v /srv/overmind/projects/p1/worktrees/job-1234:/work:rw \
+    -v /var/overmind/build-cache/p1/job-1234/node_modules:/work/node_modules:rw \
+    -v /var/overmind/build-cache/p1/job-1234/target:/work/target:rw \
+    -v /var/overmind/lanes/lane-3:/var/lane:rw \
+    --network overmind-egress-{stage} \
+    overmind/agent:latest
+  ```
+
+  Docker bind mount 의 **inner-on-outer layering** 동작으로 `/work` 는 NFS, 그 위에 `/work/node_modules` 만 worker-local NVMe 가 덮음 — overlayfs 같은 추가 기술 불필요. NFS small-file I/O 병목은 빌드 산출물 디렉토리만 로컬로 빠지면서 자연스럽게 해소.
 - 자원 limit: `--cpus=2 --memory=8g --pids-limit=2048 --tmpfs /tmp:size=2g`
 - 호스트 포트 노출 **금지** (기본). 디버깅 시 사용자가 명시적 활성화
 
@@ -924,6 +954,9 @@ control.cleanup           # 마스터 → 워커 cleanup 명령
 | R1 | Workflow YAML 인젝션 (post-review) | env 변수 + stdin 전달, `${{ toJSON(...) }}` 직접 보간 금지 |
 | R2 | Triage 컨테이너 자격 격리 (post-review) | (1) `gh/` 미마운트 (2) GitHub 도메인 egress 차단 (3) prompt 명시 금지 — 3중 방어 |
 | R3 | 계정 셀렉터 race (post-review) | `active_leases` 테이블 + SQLite WAL 트랜잭션으로 atomic lease 획득 |
+| R4 | 컨테이너 PID 1 zombie reap (post-review) | `tini` 또는 `--init` 으로 init 의 reap 의무 수행, tmux 는 자식으로 |
+| R5 | Bind mount 명세 명확화 (post-review) | overlayfs 아님 — Docker bind mount 의 inner-on-outer layering 으로 NFS worktree + worker-local node_modules 결합 |
+| R6 | UID/GID 일관성 (post-review) | overmind 사용자 UID/GID = 1000 고정 (Linux), 컨테이너 `--user 1000:1000`, NFS export 소유자 1000:1000, 부트스트랩이 검증 |
 
 ---
 

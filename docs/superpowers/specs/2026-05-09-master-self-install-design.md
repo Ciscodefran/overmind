@@ -1,0 +1,287 @@
+# Master Self-Install Design (Phase 1 / Slice 1)
+
+**Status:** Approved (brainstorming complete)
+**Issue:** [#1 — Phase 1 / Slice 1: Master self-install](https://github.com/Ciscodefran/overmind/issues/1)
+**Parent:** PRD §16 Phase 1 (Cluster Foundation), see `Brainstorming.md`
+**Authors:** Cisco (jsktec@gmail.com), Claude (Opus 4.7)
+**Date:** 2026-05-09
+
+---
+
+## 1. Goal
+
+Turn a bare Ubuntu 22.04+ host into a working Overmind master with **one command** the operator runs after cloning the repo:
+
+```
+sudo ./scripts/install.sh
+```
+
+By the time the script exits 0, the host has:
+- `overmind` system user (UID/GID 1000)
+- `/srv/overmind/{auth,projects,worktrees-meta}` directory tree owned by 1000:1000, mode 0750
+- ed25519 SSH keypair at `/home/overmind/.ssh/`
+- NFSv4 export of `/srv/overmind` to a configurable private network CIDR
+- `rabbitmq-server`, `nfs-kernel-server`, `docker.io` services active
+- `/usr/local/bin/overmind` binary built from this repo's master crate
+- `overmind.service` systemd unit registered, enabled, and running
+
+Re-running the script is a no-op (exit 0, no service restarts).
+
+## 2. Non-goals (explicit, for scope discipline)
+
+- **Tailscale install/auth/up.** Operator pre-installs Tailscale (or another private network) and authenticates separately. Documented in README as the recommended deployment path; the installer does not check for it.
+- **RabbitMQ application-layer state** (vhosts, users, permissions). RabbitMQ is left at defaults; Slice 2 (tracer bullet) adds the AMQP user/vhost when worker connections need it.
+- **Configuration file** (`/etc/overmind/master.yaml`). Slice 3 introduces the YAML config loader; Slice 1's stub daemon needs no config.
+- **Worker bootstrap.** Slice 4 handles SSH-driven worker setup. Slice 1 only prints the public key and the worker setup command for operator copy-paste.
+- **Real master logic** (job submission, RabbitMQ producer/consumer, NFS-aware coordination). Slice 2+ replaces the stub daemon.
+- **macOS master.** Phase 1 is Ubuntu-only; macOS deferred to Phase 2d.
+- **Uninstaller / rollback.** Out of scope; idempotent re-run plus manual cleanup is sufficient for Slice 1.
+- **Automated VM-based E2E.** Deferred to Slice 8 (Phase 1 exit), which already needs cross-host VM automation for `submit-test-job`.
+
+## 3. Architectural decisions
+
+The four foundational decisions (resolved during brainstorming):
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Where does the `overmind` binary come from? | Build from source on the host. Slice 1 scaffolds the cargo workspace + a minimal stub daemon, and the installer runs `cargo build --release` on the master. |
+| D2 | How is the installer invoked? | Clone-first: operator runs `git clone` + `sudo ./scripts/install.sh`. No `curl \| bash` bootstrap layer; no release pipeline dependency. |
+| D3 | How is the Rust toolchain provisioned? | If `sudo -u overmind cargo --version` succeeds (i.e., the `overmind` user already has cargo on its PATH or a usable `~/.cargo/bin/cargo`), reuse it. Otherwise the installer runs `rustup-init -y --default-toolchain stable --profile minimal` **as the `overmind` user** so the toolchain lives in `/home/overmind/.cargo/`, not host-wide. The `cargo build --release` step always runs as `overmind` to avoid root-owned `target/` artifacts. The check is intentionally scoped to the build user, not root, because root having cargo doesn't help the build. |
+| D4 | How is the network CIDR for NFS export determined? | Provider-neutral. Flag `--private-network-cidr` > env `OVERMIND_PRIVATE_NETWORK_CIDR` > default `100.64.0.0/10` (the recommended Tailscale tailnet range, but only a default — Headscale/WireGuard/VPC operators pass their own). The installer validates CIDR format only; it does not check for any specific VPN daemon. |
+
+The structural decision:
+
+| # | Question | Decision |
+|---|---|---|
+| D5 | Installer code layout? | Single shell script `scripts/install.sh`. Step functions + per-step idempotency guards. The only extracted helper is `scripts/lib/cidr.sh::validate_cidr` (because it's a pure function with table-driven test value). All other code stays in `install.sh`. Modularization deferred to Slice 4 if and when SSH worker bootstrap genuinely shares primitives. |
+
+## 4. Repository layout (post-Slice-1)
+
+```
+overmind/
+├── Brainstorming.md                   # existing PRD
+├── .gitignore                         # existing
+├── Cargo.toml                         # NEW: workspace root
+├── crates/
+│   └── master/
+│       ├── Cargo.toml                 # NEW: bin "overmind"
+│       └── src/main.rs                # NEW: stub daemon
+├── scripts/
+│   ├── install.sh                     # NEW: master self-installer
+│   ├── lib/
+│   │   └── cidr.sh                    # NEW: validate_cidr() (sourced by install.sh)
+│   └── test/
+│       └── smoke.sh                   # NEW: post-install AC checklist
+├── systemd/
+│   └── overmind.service               # NEW: unit file (installed verbatim)
+├── tests/
+│   └── test_cidr.sh                   # NEW: table-driven test for validate_cidr
+└── docs/
+    └── superpowers/specs/
+        └── 2026-05-09-master-self-install-design.md   # this document
+```
+
+## 5. Installer step sequence
+
+`scripts/install.sh` runs the following 13 steps in order. Each step has an `is_done_NN()` guard that checks **OS state** (not a marker file) and skips the step if the goal is already satisfied.
+
+| # | Step | Idempotency guard |
+|---|---|---|
+| 00 | CLI parse + preflight: `--private-network-cidr` parsing, `--help`, `--version`, root check, Ubuntu 22.04+ check, CIDR format validation, UID-1000-not-held-by-other-user check | runs every invocation |
+| 01 | apt install: `rabbitmq-server nfs-kernel-server docker.io tini git curl jq sqlite3` | `dpkg -s <pkg>` for all packages → all OK ⇒ skip |
+| 02 | Create `overmind` user (UID/GID 1000) | `getent passwd overmind` → uid 1000 ⇒ skip; UID 1000 held by another user ⇒ abort |
+| 03 | Create `/srv/overmind/{auth,projects,worktrees-meta}` (1000:1000, 0750) | `stat -c '%U:%G %a'` matches on every path ⇒ skip |
+| 04 | Generate ed25519 SSH keypair at `/home/overmind/.ssh/id_ed25519` | private key exists with mode 0600 ⇒ skip |
+| 05 | Append NFS export line to `/etc/exports` and run `exportfs -ra` | exact line present (`grep -F`) ⇒ skip |
+| 06 | systemd: enable + start `rabbitmq-server`, `nfs-kernel-server`, `docker` | all three `is-enabled` AND `is-active` ⇒ skip |
+| 07 | Provision Rust toolchain (as `overmind` user, only if missing) | `sudo -u overmind /home/overmind/.cargo/bin/cargo --version` returns 0 ⇒ skip |
+| 08 | Build master crate | Always run `sudo -u overmind cargo build --release --target-dir=/var/lib/overmind/build`. Cargo's own incremental compilation is the idempotency mechanism — a no-op rebuild costs ~hundreds of ms and is more correct than a custom mtime/Cargo.lock heuristic. |
+| 09 | Install binary to `/usr/local/bin/overmind` | sha256 of installed binary equals sha256 of build artifact ⇒ skip; otherwise `install -m 0755` (atomic via stage+rename). On change, set `OVERMIND_BIN_CHANGED=1`. |
+| 10 | Install systemd unit to `/etc/systemd/system/overmind.service` | sha256 match ⇒ skip; otherwise write + `systemctl daemon-reload`. On change, set `OVERMIND_UNIT_CHANGED=1`. |
+| 11 | Enable + start `overmind.service` | If `is-enabled` and `is-active` are both true AND `OVERMIND_BIN_CHANGED` and `OVERMIND_UNIT_CHANGED` are both unset ⇒ skip. Otherwise: `systemctl enable --now overmind.service`, then `systemctl restart overmind.service` if either flag is set. |
+| 12 | Print SSH public key + worker setup instructions | informational, runs every invocation |
+
+### Idempotency policy
+
+- **No marker files.** OS state is the source of truth: `dpkg -s`, `getent`, `stat`, `systemctl is-active`, sha256.
+- **Partial-failure recovery is "re-run."** If step 7 fails, fix the cause and re-run; steps 1–6 skip via guards, execution resumes at 7.
+- **No rollback.** Auto-undo of installed packages, systemd units, or NFS exports has too high a blast radius. A future `scripts/uninstall.sh` (out of scope) can address operator-driven teardown.
+
+### NFS export line (exact)
+
+```
+/srv/overmind <private-network-cidr>(rw,sync,anonuid=1000,anongid=1000,no_subtree_check)
+```
+
+`no_root_squash` is **not** used. `<private-network-cidr>` is substituted with the resolved CIDR (flag > env > default).
+
+## 6. Stub master daemon
+
+The Slice 1 binary is intentionally minimal — just enough for `systemctl is-active overmind` to read `active (running)`. Slice 2+ replaces it.
+
+### `crates/master/Cargo.toml`
+
+- `name = "overmind"`, `version = "0.1.0"`, `edition = "2021"`, `publish = false`
+- One dependency: `libc = "0.2"` (only for SIGTERM/SIGINT handlers; no `tokio`, no `tracing`, no `clap` until a slice actually uses them)
+
+### `crates/master/src/main.rs`
+
+Required behaviors (the spec does not pin source code; any implementation that satisfies these and the `cargo test` cases in §9 is conformant):
+
+- `overmind --version` / `-V` → prints `overmind <version>` to stdout, exit 0
+- `overmind --help` / `-h` / no args → prints usage to stdout, exit 0
+- `overmind master` → logs a startup line to stderr, enters an idle loop with 1-second ticks, installs SIGTERM and SIGINT handlers that set an atomic stop flag, and exits 0 cleanly within 30 seconds of receiving either signal (logging a shutdown line)
+- `overmind <unknown>` → prints `overmind: unknown subcommand '<arg>'` to stderr followed by usage, exit 2
+
+The startup log line should include the version string so journald output is self-identifying for the operator.
+
+## 7. systemd unit (`systemd/overmind.service`)
+
+Installed verbatim to `/etc/systemd/system/overmind.service`. Key directives:
+
+- `Type=simple`, `ExecStart=/usr/local/bin/overmind master`
+- `User=overmind`, `Group=overmind` (UID/GID 1000)
+- `Requires=rabbitmq-server.service nfs-kernel-server.service`, `After=network-online.target rabbitmq-server.service nfs-kernel-server.service docker.service`
+- `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=30s`
+- `KillMode=mixed`, `KillSignal=SIGTERM`
+- Hardening: `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=read-only`, `ReadWritePaths=/srv/overmind /var/lib/overmind`, `PrivateTmp=true`
+- Logging: `StandardOutput=journal`, `StandardError=journal`, `SyslogIdentifier=overmind`
+- `WantedBy=multi-user.target`
+
+## 8. Error handling
+
+### Bash safety mode
+
+```bash
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+```
+
+### ERR trap
+
+`trap 'on_error $? $LINENO ...' ERR` reports: failing step name (via `CURRENT_STEP` set on each step entry), file:line, function stack, the failing command, exit code, and a re-run hint that includes the original argv.
+
+### Logging
+
+All output via `log_info` / `log_warn` / `log_err` / `log_step` to stderr, prefix `[overmind-install] [LEVEL]`. No `--quiet`; verbose by default.
+
+### Preflight aborts (step 00)
+
+| Condition | Message |
+|---|---|
+| Not run as root | "must be run as root (use sudo)" |
+| `/etc/os-release` ID ≠ ubuntu | "Ubuntu only; detected: $ID. macOS master is out of scope for Phase 1." |
+| Ubuntu version < 22 | "Ubuntu 22.04+ required; detected: $VERSION_ID" |
+| UID 1000 held by user other than `overmind` | "UID 1000 is held by user '$existing'. Either remove that user or rename it; Overmind requires UID 1000 for NFS UID consistency." |
+| Invalid `--private-network-cidr` | "invalid --private-network-cidr: '$cidr'" |
+
+### Preflight warnings (continue)
+
+- `tailscale status` not present or no tailnet IP detected → warn `"tailscale not detected. If you intend to deploy on Tailscale, run 'tailscale up' before connecting workers. Continuing with private-network CIDR=$cidr..."`. **This is not abort** — provider-neutral policy.
+
+### Failure model summary
+
+| Property | Behavior |
+|---|---|
+| Detection | `set -e` + ERR trap |
+| Reporting | step name, file:line, function stack, command, exit code, re-run hint |
+| Recovery | operator fixes cause, re-runs same command; idempotency guards skip completed steps |
+| Rollback | none |
+| Concurrency protection | none (single-operator tool; concurrent invocations fail naturally via `set -e` on apt/systemd lock contention) |
+
+## 9. Testing strategy
+
+Three tiers; only Tiers 1 and 2 are in Slice 1's scope.
+
+### Tier 1 — In-repo, runs in CI on every PR
+
+| Gate | Command | Pass condition |
+|---|---|---|
+| Shell lint | `shellcheck scripts/install.sh scripts/lib/*.sh scripts/test/*.sh` | 0 warnings |
+| Build | `cargo build --release` | exit 0 |
+| Rust tests | `cargo test` | all cases pass; covers `--version`, `--help`, unknown-subcommand exit 2, SIGTERM-causes-clean-exit-within-30s |
+| CIDR table tests | `bash tests/test_cidr.sh` | every table case passes; covers valid CIDRs (`10.0.0.0/8`, `100.64.0.0/10`, `192.168.1.0/24`), invalid octets (`256.0.0.1/8`), invalid prefix (`10.0.0.0/33`), missing prefix, malformed strings |
+
+### Tier 2 — Slice 1 verification (manual, fresh Ubuntu 22.04+ VM)
+
+Operator/reviewer runs:
+
+```
+git clone https://github.com/Ciscodefran/overmind.git /opt/overmind
+cd /opt/overmind
+sudo ./scripts/install.sh
+./scripts/test/smoke.sh                              # AC checklist as assertions
+sudo ./scripts/install.sh 2>&1 | tee second-run.log  # idempotent re-run
+grep -q 'skipping' second-run.log && \
+  ! grep -q 'restart\|enabled --now' second-run.log  # no service churn
+./scripts/test/smoke.sh                              # still passes
+```
+
+`scripts/test/smoke.sh` codifies issue #1's acceptance criteria as `check "<name>" "<command>"` lines. Exit 0 = all AC items pass.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+fail=0
+check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi; }
+
+check "overmind.service active"       'systemctl is-active --quiet overmind'
+check "rabbitmq-server active"        'systemctl is-active --quiet rabbitmq-server'
+check "nfs-kernel-server active"      'systemctl is-active --quiet nfs-kernel-server'
+check "docker active"                 'systemctl is-active --quiet docker'
+check "overmind UID 1000"             'test "$(id -u overmind)" -eq 1000'
+check "overmind GID 1000"             'test "$(id -g overmind)" -eq 1000'
+check "/srv/overmind owner+mode"      'test "$(stat -c "%U:%G %a" /srv/overmind)" = "overmind:overmind 750"'
+check "/srv/overmind/auth"            'test "$(stat -c "%U:%G %a" /srv/overmind/auth)" = "overmind:overmind 750"'
+check "/srv/overmind/projects"        'test "$(stat -c "%U:%G %a" /srv/overmind/projects)" = "overmind:overmind 750"'
+check "ssh key 0600"                  'test "$(stat -c "%a" /home/overmind/.ssh/id_ed25519)" = "600"'
+check "ssh pubkey exists"             'test -f /home/overmind/.ssh/id_ed25519.pub'
+check "exportfs lists /srv/overmind"  'exportfs -v | grep -qE "^/srv/overmind\s.*anonuid=1000.*anongid=1000"'
+check "binary at /usr/local/bin"      'test -x /usr/local/bin/overmind'
+check "binary --version works"        '/usr/local/bin/overmind --version | grep -q "^overmind "'
+
+exit "$fail"
+```
+
+### Tier 3 — Out of scope for Slice 1
+
+Vagrant/Multipass/qemu-based automated E2E lands in Slice 8 (Phase 1 exit verification — `submit-test-job` E2E), where master+worker VM coordination is already required.
+
+### Explicitly not done
+
+- **Container-based integration tests.** systemd-in-container, NFS server in container, and `/etc/exports` isolation make AC verification infeasible without distorting the installer.
+- **Mock systemd / mock apt.** The installer's value is OS side effects; mocked tests provide no signal.
+- **Rollback tests.** No rollback exists.
+- **Concurrency tests.** Single-operator tool; `set -e` plus apt/systemd lock contention is sufficient.
+
+## 10. Acceptance criteria (verbatim from issue #1, all must pass)
+
+- [ ] On a fresh Ubuntu 22.04+ host, running the installer end-to-end produces an `overmind.service` in `active (running)` state.
+- [ ] `id overmind` reports UID 1000, GID 1000.
+- [ ] `systemctl is-active rabbitmq-server` returns `active`.
+- [ ] `systemctl is-active nfs-kernel-server` returns `active`.
+- [ ] `systemctl is-active docker` returns `active`.
+- [ ] `ls -ld /srv/overmind /srv/overmind/auth /srv/overmind/projects` shows owner `overmind:overmind` and mode `0750`.
+- [ ] `/home/overmind/.ssh/id_ed25519` and `id_ed25519.pub` exist with correct permissions; installer prints the public key and worker setup instructions.
+- [ ] `exportfs -v` lists `/srv/overmind` with `anonuid=1000,anongid=1000`.
+- [ ] Re-running the installer is a no-op (exit 0, no service restart, idempotent).
+- [ ] Installer aborts cleanly with a clear error when run on non-Ubuntu, when UID 1000 is taken by a different user, or when run without root.
+
+**Verification mapping:**
+- Rows 1–8: automated by `scripts/test/smoke.sh` on a fresh VM.
+- Row 9 (idempotent re-run): verified by the Tier 2 second-run procedure (re-run produces no `restart` / `enable --now` log lines and `smoke.sh` still passes).
+- Row 10 (clean abort on non-Ubuntu / UID-1000-occupied / non-root): only the CIDR validation portion of preflight has Tier 1 unit coverage (`tests/test_cidr.sh`). The non-Ubuntu, UID-1000-occupied, and non-root abort branches require host-shaping that's not unit-testable, so they are verified by a brief manual exercise on (a) a non-Ubuntu host (e.g., Debian or macOS), (b) a host where `useradd -u 1000 othername other` was run before the installer, and (c) running the installer without `sudo`. Each must produce the documented error message and a non-zero exit.
+
+## 11. Open questions
+
+None blocking implementation. Two minor items worth re-raising during plan review:
+
+1. Should `scripts/install.sh` accept `--clone-source-dir <path>` to override autodetection of the source root? Default behavior (use `$(dirname "$0")/..`) covers the documented clone-first flow; a flag would only matter if someone runs the script outside its repo. Defer unless requested.
+2. Should `install.sh` invoke `smoke.sh` automatically on success? Current design keeps them separate so smoke is an independent verification (and so a buggy installer that masks AC failures via its own smoke run is caught by reviewers running smoke.sh directly). Worth confirming during plan review that this separation is the intended posture.
+
+## 12. References
+
+- Issue: https://github.com/Ciscodefran/overmind/issues/1
+- PRD: `Brainstorming.md` (sections 4 cluster topology, 5.1 user/UID, 7.1 NFS, 16 roadmap)
+- ADRs: none yet (this is the first slice; ADRs accumulate as design decisions need durable cross-slice references)

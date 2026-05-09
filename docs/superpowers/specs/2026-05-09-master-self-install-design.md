@@ -55,6 +55,13 @@ The structural decision:
 |---|---|---|
 | D5 | Installer code layout? | Single shell script `scripts/install.sh`. Step functions + per-step idempotency guards. The only extracted helper is `scripts/lib/cidr.sh::validate_cidr` (because it's a pure function with table-driven test value). All other code stays in `install.sh`. Modularization deferred to Slice 4 if and when SSH worker bootstrap genuinely shares primitives. |
 
+NFS export decisions (added after adversarial review of the initial spec, 2026-05-10):
+
+| # | Question | Decision |
+|---|---|---|
+| D6 | How is the NFS export line stored? | A dedicated file `/etc/exports.d/overmind.exports` containing exactly one line for `/srv/overmind`. The installer owns this file: every run compares desired content to actual content and atomically rewrites (stage+rename) on mismatch, then `exportfs -ra`. **Why this matters:** appending to `/etc/exports` with an exact-line idempotency guard would leave stale CIDRs exported when an operator re-runs with a different `--private-network-cidr` — the old line stays, the new line is appended, and the previous network keeps access indefinitely. Owning a dedicated file makes CIDR replacement safe by construction. `nfs-kernel-server` on Ubuntu 22.04+ reads `/etc/exports.d/*.exports` natively. |
+| D7 | Anonymous-UID mapping for the export | Kernel default `root_squash`, stated explicitly for intent. No `anonuid` / `anongid` overrides. **Why this matters:** the original AC's `anonuid=1000,anongid=1000` combined with `/srv/overmind` being owned by UID 1000 (mode 0750, writable) means client root, squashed to the anonymous UID by NFS, becomes the service owner — any host within the configured CIDR can write to the master's shared state as if it were the master service. That defeats `root_squash`'s protection. Worker writes do not depend on `anonuid`: containers run as real UID 1000, so their RPC credentials carry UID 1000 directly and `anonuid` is consulted only for squashed root. Removing the override preserves legitimate worker writes and restores root-squash protection. **AC divergence:** issue #1 row 8 currently mandates `anonuid=1000,anongid=1000` in `exportfs -v` output; this spec supersedes that and the issue's AC needs updating (tracked in §11). |
+
 ## 4. Repository layout (post-Slice-1)
 
 ```
@@ -92,7 +99,7 @@ overmind/
 | 02 | Create `overmind` user (UID/GID 1000) | `getent passwd overmind` → uid 1000 ⇒ skip; UID 1000 held by another user ⇒ abort |
 | 03 | Create `/srv/overmind/{auth,projects,worktrees-meta}` (1000:1000, 0750) | `stat -c '%U:%G %a'` matches on every path ⇒ skip |
 | 04 | Generate ed25519 SSH keypair at `/home/overmind/.ssh/id_ed25519` | private key exists with mode 0600 ⇒ skip |
-| 05 | Append NFS export line to `/etc/exports` and run `exportfs -ra` | exact line present (`grep -F`) ⇒ skip |
+| 05 | Write `/etc/exports.d/overmind.exports` (single line owned by the installer) and run `exportfs -ra` | Compare desired single-line content to the existing file (file missing or content differs ⇒ atomically stage+rename a new file with mode 0644 owned by `root:root`, then `exportfs -ra`); identical content ⇒ skip. The installer never touches `/etc/exports`. |
 | 06 | systemd: enable + start `rabbitmq-server`, `nfs-kernel-server`, `docker` | all three `is-enabled` AND `is-active` ⇒ skip |
 | 07 | Provision Rust toolchain (as `overmind` user, only if missing) | `sudo -u overmind /home/overmind/.cargo/bin/cargo --version` returns 0 ⇒ skip |
 | 08 | Build master crate | Always run `sudo -u overmind cargo build --release --target-dir=/var/lib/overmind/build`. Cargo's own incremental compilation is the idempotency mechanism — a no-op rebuild costs ~hundreds of ms and is more correct than a custom mtime/Cargo.lock heuristic. |
@@ -107,13 +114,17 @@ overmind/
 - **Partial-failure recovery is "re-run."** If step 7 fails, fix the cause and re-run; steps 1–6 skip via guards, execution resumes at 7.
 - **No rollback.** Auto-undo of installed packages, systemd units, or NFS exports has too high a blast radius. A future `scripts/uninstall.sh` (out of scope) can address operator-driven teardown.
 
-### NFS export line (exact)
+### NFS export line (exact, single line in `/etc/exports.d/overmind.exports`)
 
 ```
-/srv/overmind <private-network-cidr>(rw,sync,anonuid=1000,anongid=1000,no_subtree_check)
+/srv/overmind <private-network-cidr>(rw,sync,root_squash,no_subtree_check)
 ```
 
-`no_root_squash` is **not** used. `<private-network-cidr>` is substituted with the resolved CIDR (flag > env > default).
+- `<private-network-cidr>` is substituted with the resolved CIDR (flag > env > default).
+- `root_squash` is the kernel default; stated explicitly as documentation-as-config so the intent survives copy-edits.
+- `no_root_squash` is **not** used.
+- `anonuid` / `anongid` are intentionally absent (see §3 D7).
+- The file's single-line discipline is what makes idempotent CIDR replacement safe (see §3 D6); a future maintainer should not add a second export line to this file.
 
 ## 6. Stub master daemon
 
@@ -205,18 +216,35 @@ Three tiers; only Tiers 1 and 2 are in Slice 1's scope.
 
 ### Tier 2 — Slice 1 verification (manual, fresh Ubuntu 22.04+ VM)
 
-Operator/reviewer runs:
+Operator/reviewer runs three phases:
 
+**(1) Initial install + AC checklist:**
 ```
 git clone https://github.com/Ciscodefran/overmind.git /opt/overmind
 cd /opt/overmind
 sudo ./scripts/install.sh
 ./scripts/test/smoke.sh                              # AC checklist as assertions
-sudo ./scripts/install.sh 2>&1 | tee second-run.log  # idempotent re-run
+```
+
+**(2) Idempotent no-op re-run:**
+```
+sudo ./scripts/install.sh 2>&1 | tee second-run.log  # same args
 grep -q 'skipping' second-run.log && \
   ! grep -q 'restart\|enabled --now' second-run.log  # no service churn
 ./scripts/test/smoke.sh                              # still passes
 ```
+
+**(3) CIDR-replacement regression check (covers D6):**
+```
+sudo ./scripts/install.sh --private-network-cidr 10.42.0.0/16 \
+  2>&1 | tee third-run.log
+exportfs -v | awk '$1 == "/srv/overmind"' | grep -q "10.42.0.0/16"      # new CIDR present
+! exportfs -v | awk '$1 == "/srv/overmind"' | grep -q "100.64.0.0/10"   # old CIDR gone
+test "$(exportfs -v | awk '$1 == "/srv/overmind"' | wc -l)" -eq 1       # exactly one line
+./scripts/test/smoke.sh                                                  # still passes
+```
+
+Phase (3) is the regression test for the adversarial-review finding that an append-only export design would silently retain access for the old CIDR. It must be run by anyone reviewing changes to step 05 of the installer.
 
 `scripts/test/smoke.sh` codifies issue #1's acceptance criteria as `check "<name>" "<command>"` lines. Exit 0 = all AC items pass.
 
@@ -225,6 +253,9 @@ grep -q 'skipping' second-run.log && \
 set -euo pipefail
 fail=0
 check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fail=1; fi; }
+
+# Helper: lines from `exportfs -v` belonging to /srv/overmind
+overmind_exports() { exportfs -v | awk '$1 == "/srv/overmind"'; }
 
 check "overmind.service active"       'systemctl is-active --quiet overmind'
 check "rabbitmq-server active"        'systemctl is-active --quiet rabbitmq-server'
@@ -237,7 +268,15 @@ check "/srv/overmind/auth"            'test "$(stat -c "%U:%G %a" /srv/overmind/
 check "/srv/overmind/projects"        'test "$(stat -c "%U:%G %a" /srv/overmind/projects)" = "overmind:overmind 750"'
 check "ssh key 0600"                  'test "$(stat -c "%a" /home/overmind/.ssh/id_ed25519)" = "600"'
 check "ssh pubkey exists"             'test -f /home/overmind/.ssh/id_ed25519.pub'
-check "exportfs lists /srv/overmind"  'exportfs -v | grep -qE "^/srv/overmind\s.*anonuid=1000.*anongid=1000"'
+
+# NFS export: exactly one line, root-squashed, no anonuid override
+check "managed export file exists"    'test -f /etc/exports.d/overmind.exports'
+check "managed export file 1 line"    'test "$(wc -l < /etc/exports.d/overmind.exports)" -eq 1'
+check "/etc/exports untouched"        '! grep -qE "^[[:space:]]*/srv/overmind\\b" /etc/exports'
+check "exportfs has 1 overmind line"  'test "$(overmind_exports | wc -l)" -eq 1'
+check "export honors root_squash"     '! overmind_exports | grep -q "no_root_squash"'
+check "export has no anonuid=1000"    '! overmind_exports | grep -qE "anonuid=1000|anongid=1000"'
+
 check "binary at /usr/local/bin"      'test -x /usr/local/bin/overmind'
 check "binary --version works"        '/usr/local/bin/overmind --version | grep -q "^overmind "'
 
@@ -255,7 +294,7 @@ Vagrant/Multipass/qemu-based automated E2E lands in Slice 8 (Phase 1 exit verifi
 - **Rollback tests.** No rollback exists.
 - **Concurrency tests.** Single-operator tool; `set -e` plus apt/systemd lock contention is sufficient.
 
-## 10. Acceptance criteria (verbatim from issue #1, all must pass)
+## 10. Acceptance criteria (this spec governs; supersedes issue #1 row 8)
 
 - [ ] On a fresh Ubuntu 22.04+ host, running the installer end-to-end produces an `overmind.service` in `active (running)` state.
 - [ ] `id overmind` reports UID 1000, GID 1000.
@@ -264,8 +303,9 @@ Vagrant/Multipass/qemu-based automated E2E lands in Slice 8 (Phase 1 exit verifi
 - [ ] `systemctl is-active docker` returns `active`.
 - [ ] `ls -ld /srv/overmind /srv/overmind/auth /srv/overmind/projects` shows owner `overmind:overmind` and mode `0750`.
 - [ ] `/home/overmind/.ssh/id_ed25519` and `id_ed25519.pub` exist with correct permissions; installer prints the public key and worker setup instructions.
-- [ ] `exportfs -v` lists `/srv/overmind` with `anonuid=1000,anongid=1000`.
-- [ ] Re-running the installer is a no-op (exit 0, no service restart, idempotent).
+- [ ] **(revised)** `exportfs -v` lists exactly one export line for `/srv/overmind` matching the configured `<private-network-cidr>`, with `root_squash` in effect (no `no_root_squash`) and **no** `anonuid` / `anongid` overrides. The export is sourced from `/etc/exports.d/overmind.exports`; `/etc/exports` is untouched. Rationale and original-AC divergence: see §3 D6 and D7.
+- [ ] Re-running the installer with the same args is a no-op (exit 0, no service restart, idempotent).
+- [ ] Re-running with a **different** `--private-network-cidr` replaces the export atomically (old CIDR no longer appears in `exportfs -v`, exactly one export line remains). Regression coverage: §9 Tier 2 phase (3).
 - [ ] Installer aborts cleanly with a clear error when run on non-Ubuntu, when UID 1000 is taken by a different user, or when run without root.
 
 **Verification mapping:**
@@ -273,9 +313,15 @@ Vagrant/Multipass/qemu-based automated E2E lands in Slice 8 (Phase 1 exit verifi
 - Row 9 (idempotent re-run): verified by the Tier 2 second-run procedure (re-run produces no `restart` / `enable --now` log lines and `smoke.sh` still passes).
 - Row 10 (clean abort on non-Ubuntu / UID-1000-occupied / non-root): only the CIDR validation portion of preflight has Tier 1 unit coverage (`tests/test_cidr.sh`). The non-Ubuntu, UID-1000-occupied, and non-root abort branches require host-shaping that's not unit-testable, so they are verified by a brief manual exercise on (a) a non-Ubuntu host (e.g., Debian or macOS), (b) a host where `useradd -u 1000 othername other` was run before the installer, and (c) running the installer without `sudo`. Each must produce the documented error message and a non-zero exit.
 
-## 11. Open questions
+## 11. Open questions and follow-ups
 
-None blocking implementation. Two minor items worth re-raising during plan review:
+None block implementation of the spec as written.
+
+**Follow-up required outside this spec:**
+
+1. **Update issue #1 ACs to match this spec** — issue #1 row 8 (`anonuid=1000,anongid=1000`) is incorrect per the adversarial review (§3 D7). The issue's checklist needs to be amended to read as §10 row 8 above. Owner of issue #1 or the operator merging Slice 1 should update the issue body before close so the issue's history correctly reflects the shipped behavior.
+
+**Minor questions for plan review:**
 
 1. Should `scripts/install.sh` accept `--clone-source-dir <path>` to override autodetection of the source root? Default behavior (use `$(dirname "$0")/..`) covers the documented clone-first flow; a flag would only matter if someone runs the script outside its repo. Defer unless requested.
 2. Should `install.sh` invoke `smoke.sh` automatically on success? Current design keeps them separate so smoke is an independent verification (and so a buggy installer that masks AC failures via its own smoke run is caught by reviewers running smoke.sh directly). Worth confirming during plan review that this separation is the intended posture.

@@ -249,6 +249,24 @@ step_06_systemd_deps() {
   done
 }
 
+# ===== Step 07: Rust toolchain for the overmind user (spec §3 D3) =====
+# shellcheck disable=SC2034  # used by step_08
+CARGO_BIN=/home/overmind/.cargo/bin/cargo
+
+is_done_07() { [[ -x "$CARGO_BIN" ]]; }
+
+step_07_rust() {
+  log_info "installing rustup (minimal stable) as overmind user"
+  # SC2016: single-quoted string is intentional — body runs verbatim in the
+  # overmind subshell; no variables from this script should be expanded here.
+  # shellcheck disable=SC2016
+  sudo -u overmind sh -c '
+    set -eu
+    curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+  '
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -259,6 +277,7 @@ main() {
   step 04 "ssh-key" step_04_ssh is_done_04
   step 05 "nfs-export" step_05_nfs is_done_05
   step 06 "systemd-deps" step_06_systemd_deps is_done_06
+  step 07 "rust-toolchain" step_07_rust is_done_07
   log_info "all steps complete"
 }
 

@@ -339,6 +339,42 @@ step_11_start() {
   fi
 }
 
+# ===== Step 12: finalize — print public key + worker setup instructions =====
+is_done_12() { return 1; }  # informational, runs every invocation
+
+step_12_finalize() {
+  local pubkey
+  pubkey="$(cat /home/overmind/.ssh/id_ed25519.pub)"
+  cat <<EOF
+
+================================================================================
+  Overmind master is installed and running.
+================================================================================
+
+Public key (add to each worker's ~overmind/.ssh/authorized_keys):
+
+${pubkey}
+
+Worker setup (run on each worker host):
+
+  sudo useradd --system --create-home --shell /bin/bash overmind
+  sudo install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+  printf '%s\n' '${pubkey}' | sudo tee -a /home/overmind/.ssh/authorized_keys
+  sudo chown overmind:overmind /home/overmind/.ssh/authorized_keys
+  sudo chmod 0600 /home/overmind/.ssh/authorized_keys
+
+NFS mount (run on each worker host):
+
+  sudo apt-get install -y nfs-common
+  sudo install -d -m 0755 -o root -g root /mnt/overmind
+  echo '<master-host>:/srv/overmind /mnt/overmind nfs4 defaults,_netdev 0 0' \\
+    | sudo tee -a /etc/fstab
+  sudo mount /mnt/overmind
+
+================================================================================
+EOF
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -354,6 +390,7 @@ main() {
   step 09 "install-binary" step_09_install_bin is_done_09
   step 10 "install-unit" step_10_install_unit is_done_10
   step 11 "start-service" step_11_start is_done_11
+  step 12 "finalize" step_12_finalize is_done_12
   log_info "all steps complete"
 }
 

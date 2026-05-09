@@ -307,6 +307,26 @@ step_09_install_bin() {
   OVERMIND_BIN_CHANGED=1
 }
 
+# ===== Step 10: install /etc/systemd/system/overmind.service =====
+SYSTEMD_UNIT_SRC="${SOURCE_ROOT}/systemd/overmind.service"
+SYSTEMD_UNIT_DST=/etc/systemd/system/overmind.service
+
+is_done_10() {
+  [[ -f "$SYSTEMD_UNIT_DST" ]] || return 1
+  [[ -f "$SYSTEMD_UNIT_SRC" ]] || return 1
+  local src_sha dst_sha
+  src_sha="$(sha256sum "$SYSTEMD_UNIT_SRC" | awk '{print $1}')"
+  dst_sha="$(sha256sum "$SYSTEMD_UNIT_DST" | awk '{print $1}')"
+  [[ "$src_sha" == "$dst_sha" ]]
+}
+
+step_10_install_unit() {
+  install -m 0644 -o root -g root "$SYSTEMD_UNIT_SRC" "$SYSTEMD_UNIT_DST"
+  systemctl daemon-reload
+  # shellcheck disable=SC2034  # consumed by future reload/restart step
+  OVERMIND_UNIT_CHANGED=1
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -320,6 +340,7 @@ main() {
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09
+  step 10 "install-unit" step_10_install_unit is_done_10
   log_info "all steps complete"
 }
 

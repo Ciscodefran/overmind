@@ -164,12 +164,40 @@ step_02_user() {
   useradd --system --create-home --shell /bin/bash overmind
 }
 
+# ===== Step 03: service directories (overmind:overmind, mode 0750) =====
+SERVICE_DIRS=(
+  /srv/overmind
+  /srv/overmind/auth
+  /srv/overmind/projects
+  /srv/overmind/worktrees-meta
+  /var/lib/overmind
+  /var/lib/overmind/source
+  /var/lib/overmind/build
+)
+
+is_done_03() {
+  local dir
+  for dir in "${SERVICE_DIRS[@]}"; do
+    [[ -d "$dir" ]] || return 1
+    [[ "$(stat -c '%U:%G %a' "$dir" 2>/dev/null || true)" == "overmind:overmind 750" ]] || return 1
+  done
+  return 0
+}
+
+step_03_dirs() {
+  local dir
+  for dir in "${SERVICE_DIRS[@]}"; do
+    install -d -m 0750 -o overmind -g overmind "$dir"
+  done
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
   step 00 "preflight" step_00_preflight is_done_00
   step 01 "apt-install" step_01_apt is_done_01
   step 02 "user" step_02_user is_done_02
+  step 03 "service-dirs" step_03_dirs is_done_03
   log_info "all steps complete"
 }
 

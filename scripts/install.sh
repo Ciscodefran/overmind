@@ -230,6 +230,25 @@ step_05_nfs() {
   exportfs -ra
 }
 
+# ===== Step 06: enable + start systemd dependencies =====
+SYSTEMD_DEPS=(rabbitmq-server nfs-kernel-server docker)
+
+is_done_06() {
+  local svc
+  for svc in "${SYSTEMD_DEPS[@]}"; do
+    systemctl is-enabled --quiet "$svc" || return 1
+    systemctl is-active  --quiet "$svc" || return 1
+  done
+  return 0
+}
+
+step_06_systemd_deps() {
+  local svc
+  for svc in "${SYSTEMD_DEPS[@]}"; do
+    systemctl enable --now "$svc"
+  done
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -239,6 +258,7 @@ main() {
   step 03 "service-dirs" step_03_dirs is_done_03
   step 04 "ssh-key" step_04_ssh is_done_04
   step 05 "nfs-export" step_05_nfs is_done_05
+  step 06 "systemd-deps" step_06_systemd_deps is_done_06
   log_info "all steps complete"
 }
 

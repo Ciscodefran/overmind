@@ -81,3 +81,23 @@ fn master_responds_to_sigterm_within_thirty_seconds() {
         }
     }
 }
+
+#[test]
+fn unknown_subcommand_exits_two_with_error_on_stderr() {
+    let out = Command::new(bin()).arg("bogus").output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for unknown subcommand, got {:?}",
+        out.status
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown subcommand"),
+        "stderr should mention 'unknown subcommand', got: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("bogus"),
+        "stderr should mention the bad subcommand name, got: {stderr:?}"
+    );
+}

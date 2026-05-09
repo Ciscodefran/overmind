@@ -20,10 +20,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("master") => run_master(),
-        Some(_other) => {
-            // Filled in in Task 4.
+        Some(other) => {
+            let _ = writeln!(io::stderr(), "overmind: unknown subcommand '{other}'");
             print_help();
-            ExitCode::SUCCESS
+            ExitCode::from(2)
         }
     }
 }

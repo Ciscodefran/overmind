@@ -42,3 +42,42 @@ fn no_args_prints_help_and_exits_zero() {
     assert!(out.status.success());
     assert!(!out.stdout.is_empty());
 }
+
+#[test]
+fn master_responds_to_sigterm_within_thirty_seconds() {
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(bin())
+        .arg("master")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn overmind master");
+
+    // Give the child a tick to install signal handlers.
+    thread::sleep(Duration::from_millis(500));
+
+    let pid = child.id() as i32;
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => {
+                assert!(status.success(), "expected clean exit, got {status:?}");
+                return;
+            }
+            None => {
+                if start.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    panic!("overmind master did not exit within 30s of SIGTERM");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}

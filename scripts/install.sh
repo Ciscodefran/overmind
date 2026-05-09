@@ -128,10 +128,39 @@ step_00_preflight() {
   log_info "preflight OK (cidr=${PRIVATE_NETWORK_CIDR}, ubuntu ${ubuntu_version_id})"
 }
 
+# ===== Step 01: apt install =====
+APT_PACKAGES=(
+  rabbitmq-server
+  nfs-kernel-server
+  docker.io
+  tini
+  git
+  curl
+  jq
+  sqlite3
+  build-essential
+)
+
+is_done_01() {
+  local pkg
+  for pkg in "${APT_PACKAGES[@]}"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+step_01_apt() {
+  log_info "apt-get update"
+  apt-get update -qq
+  log_info "apt-get install ${APT_PACKAGES[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${APT_PACKAGES[@]}"
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
   step 00 "preflight" step_00_preflight is_done_00
+  step 01 "apt-install" step_01_apt is_done_01
   log_info "all steps complete"
 }
 

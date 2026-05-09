@@ -267,6 +267,29 @@ step_07_rust() {
   '
 }
 
+# ===== Step 08: rsync source to /var/lib/overmind/source/ and cargo build (spec §3 D8) =====
+MIRROR_DIR=/var/lib/overmind/source
+BUILD_DIR=/var/lib/overmind/build
+# shellcheck disable=SC2034  # used by step_09
+BUILD_ARTIFACT="${BUILD_DIR}/release/overmind"
+
+is_done_08() { return 1; }  # let cargo's incremental compilation be the idempotency
+
+step_08_build() {
+  log_info "rsync ${SOURCE_ROOT}/ -> ${MIRROR_DIR}/"
+  rsync -a --delete --exclude='.git/' "${SOURCE_ROOT}/" "${MIRROR_DIR}/"
+  # Files written by root rsync need re-ownership so the overmind user can build:
+  chown -R overmind:overmind "${MIRROR_DIR}" "${BUILD_DIR}"
+  log_info "cargo build --release (as overmind user)"
+  sudo -u overmind "${CARGO_BIN}" build --release \
+    --manifest-path "${MIRROR_DIR}/Cargo.toml" \
+    --target-dir "${BUILD_DIR}"
+  if [[ ! -x "$BUILD_ARTIFACT" ]]; then
+    log_err "build artifact not produced at $BUILD_ARTIFACT"
+    exit 1
+  fi
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -278,6 +301,7 @@ main() {
   step 05 "nfs-export" step_05_nfs is_done_05
   step 06 "systemd-deps" step_06_systemd_deps is_done_06
   step 07 "rust-toolchain" step_07_rust is_done_07
+  step 08 "build" step_08_build is_done_08
   log_info "all steps complete"
 }
 

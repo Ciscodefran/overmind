@@ -156,11 +156,20 @@ step_01_apt() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${APT_PACKAGES[@]}"
 }
 
+# ===== Step 02: overmind system user (allocator-chosen UID, see spec §3 D9) =====
+is_done_02() { getent passwd overmind >/dev/null; }
+
+step_02_user() {
+  log_info "creating overmind system user (allocator-chosen UID)"
+  useradd --system --create-home --shell /bin/bash overmind
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
   step 00 "preflight" step_00_preflight is_done_00
   step 01 "apt-install" step_01_apt is_done_01
+  step 02 "user" step_02_user is_done_02
   log_info "all steps complete"
 }
 

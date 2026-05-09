@@ -270,7 +270,6 @@ step_07_rust() {
 # ===== Step 08: rsync source to /var/lib/overmind/source/ and cargo build (spec §3 D8) =====
 MIRROR_DIR=/var/lib/overmind/source
 BUILD_DIR=/var/lib/overmind/build
-# shellcheck disable=SC2034  # used by step_09
 BUILD_ARTIFACT="${BUILD_DIR}/release/overmind"
 
 is_done_08() { return 1; }  # let cargo's incremental compilation be the idempotency
@@ -290,6 +289,24 @@ step_08_build() {
   fi
 }
 
+# ===== Step 09: install /usr/local/bin/overmind =====
+INSTALL_BIN=/usr/local/bin/overmind
+
+is_done_09() {
+  [[ -x "$INSTALL_BIN" ]] || return 1
+  [[ -x "$BUILD_ARTIFACT" ]] || return 1
+  local installed_sha artifact_sha
+  installed_sha="$(sha256sum "$INSTALL_BIN"      | awk '{print $1}')"
+  artifact_sha="$(sha256sum  "$BUILD_ARTIFACT"   | awk '{print $1}')"
+  [[ "$installed_sha" == "$artifact_sha" ]]
+}
+
+step_09_install_bin() {
+  install -m 0755 -o root -g root "$BUILD_ARTIFACT" "$INSTALL_BIN"
+  # shellcheck disable=SC2034  # consumed by future reload/restart step
+  OVERMIND_BIN_CHANGED=1
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -302,6 +319,7 @@ main() {
   step 06 "systemd-deps" step_06_systemd_deps is_done_06
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
+  step 09 "install-binary" step_09_install_bin is_done_09
   log_info "all steps complete"
 }
 

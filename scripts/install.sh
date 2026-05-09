@@ -204,6 +204,32 @@ step_04_ssh() {
   sudo -u overmind ssh-keygen -t ed25519 -N '' -C "overmind-master@$(hostname)" -f "$SSH_KEY"
 }
 
+# ===== Step 05: NFS export via /etc/exports.d/overmind.exports (spec §3 D6, D7) =====
+NFS_EXPORTS_FILE=/etc/exports.d/overmind.exports
+
+_desired_export_line() {
+  printf '/srv/overmind %s(rw,sync,root_squash,no_subtree_check)' "$PRIVATE_NETWORK_CIDR"
+}
+
+is_done_05() {
+  [[ -f "$NFS_EXPORTS_FILE" ]] || return 1
+  local actual desired
+  desired="$(_desired_export_line)"
+  actual="$(cat "$NFS_EXPORTS_FILE" 2>/dev/null || true)"
+  [[ "$actual" == "$desired" ]]
+}
+
+step_05_nfs() {
+  install -d -m 0755 -o root -g root /etc/exports.d
+  local tmp
+  tmp="$(mktemp)"
+  _desired_export_line > "$tmp"
+  printf '\n' >> "$tmp"  # trailing newline for cleanliness
+  install -m 0644 -o root -g root "$tmp" "$NFS_EXPORTS_FILE"
+  rm -f "$tmp"
+  exportfs -ra
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -212,6 +238,7 @@ main() {
   step 02 "user" step_02_user is_done_02
   step 03 "service-dirs" step_03_dirs is_done_03
   step 04 "ssh-key" step_04_ssh is_done_04
+  step 05 "nfs-export" step_05_nfs is_done_05
   log_info "all steps complete"
 }
 

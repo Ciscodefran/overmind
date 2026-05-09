@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# scripts/install.sh — Overmind master self-installer (Phase 1 / Slice 1)
+# See docs/superpowers/specs/2026-05-09-master-self-install-design.md
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+
+# ===== Globals =====
+readonly INSTALLER_VERSION="0.1.0"
+readonly PRIVATE_NETWORK_CIDR_DEFAULT="100.64.0.0/10"
+
+ORIG_ARGS=("$@")
+SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CURRENT_STEP="(init)"
+PRIVATE_NETWORK_CIDR=""
+# shellcheck disable=SC2034  # used by future steps
+OVERMIND_BIN_CHANGED=0
+# shellcheck disable=SC2034  # used by future steps
+OVERMIND_UNIT_CHANGED=0
+
+# ===== Logging =====
+log_info() { printf '[overmind-install] [INFO] %s\n' "$*" >&2; }
+log_warn() { printf '[overmind-install] [WARN] %s\n' "$*" >&2; }
+log_err()  { printf '[overmind-install] [ERR ] %s\n' "$*" >&2; }
+log_step() { printf '[overmind-install] [STEP] %s\n' "$*" >&2; }
+
+# ===== Error trap =====
+on_error() {
+  local exit_code=$1 line=$2 cmd=$3 funcs=$4
+  log_err "step ${CURRENT_STEP} failed at ${BASH_SOURCE[1]:-?}:${line}"
+  log_err "  in function: ${funcs}"
+  log_err "  command:     ${cmd}"
+  log_err "  exit code:   ${exit_code}"
+  log_err "  re-run:      sudo $0 ${ORIG_ARGS[*]}"
+  exit "$exit_code"
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND" "${FUNCNAME[*]:-MAIN}"' ERR
+
+# ===== Lib =====
+# shellcheck source=scripts/lib/cidr.sh
+# shellcheck disable=SC1091
+source "${SOURCE_ROOT}/scripts/lib/cidr.sh"
+
+# ===== Helpers =====
+usage() {
+  cat <<'EOF'
+overmind master self-installer
+
+USAGE:
+  sudo ./scripts/install.sh [OPTIONS]
+
+OPTIONS:
+  --private-network-cidr CIDR   CIDR allowed to mount the NFS export
+                                (default: env OVERMIND_PRIVATE_NETWORK_CIDR
+                                 or 100.64.0.0/10)
+  --help, -h                    Show this help and exit
+  --version                     Print installer version and exit
+
+ENV:
+  OVERMIND_PRIVATE_NETWORK_CIDR   Same as --private-network-cidr; flag wins.
+EOF
+}
+
+parse_args() {
+  PRIVATE_NETWORK_CIDR="${OVERMIND_PRIVATE_NETWORK_CIDR:-${PRIVATE_NETWORK_CIDR_DEFAULT}}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --private-network-cidr)
+        [[ $# -ge 2 ]] || { log_err "--private-network-cidr requires a value"; usage; exit 2; }
+        PRIVATE_NETWORK_CIDR="$2"; shift 2 ;;
+      --private-network-cidr=*)
+        PRIVATE_NETWORK_CIDR="${1#*=}"; shift ;;
+      --help|-h) usage; exit 0 ;;
+      --version) printf 'overmind-install %s\n' "$INSTALLER_VERSION"; exit 0 ;;
+      *) log_err "unknown argument: $1"; usage; exit 2 ;;
+    esac
+  done
+}
+
+step() {
+  local num=$1 desc=$2 fn=$3 guard=$4
+  CURRENT_STEP="${num} ${desc}"
+  if "$guard"; then
+    log_info "step ${num} (${desc}): skipping (already done)"
+  else
+    log_step "step ${num} (${desc}): running"
+    "$fn"
+  fi
+}
+
+# ===== Step 00: preflight =====
+is_done_00() { return 1; }  # always run preflight
+
+step_00_preflight() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    log_err "must be run as root (use sudo)"
+    exit 1
+  fi
+
+  if [[ ! -r /etc/os-release ]]; then
+    log_err "/etc/os-release not readable; cannot verify Ubuntu"
+    exit 1
+  fi
+  local ubuntu_id ubuntu_version_id ubuntu_major
+  ubuntu_id="$(awk -F= '$1=="ID"{gsub(/"/,""); print $2}' /etc/os-release)"
+  ubuntu_version_id="$(awk -F= '$1=="VERSION_ID"{gsub(/"/,""); print $2}' /etc/os-release)"
+  if [[ "${ubuntu_id}" != "ubuntu" ]]; then
+    log_err "Ubuntu only; detected: ${ubuntu_id:-unknown}. macOS master is out of scope for Phase 1."
+    exit 1
+  fi
+  ubuntu_major="${ubuntu_version_id%%.*}"
+  if [[ "${ubuntu_major:-0}" -lt 22 ]]; then
+    log_err "Ubuntu 22.04+ required; detected: ${ubuntu_version_id:-unknown}"
+    exit 1
+  fi
+
+  if ! validate_cidr "$PRIVATE_NETWORK_CIDR"; then
+    log_err "invalid --private-network-cidr: '$PRIVATE_NETWORK_CIDR'"
+    exit 1
+  fi
+
+  if ! command -v tailscale >/dev/null 2>&1 \
+       || ! tailscale status >/dev/null 2>&1 \
+       || [[ -z "$(tailscale ip -4 2>/dev/null || true)" ]]; then
+    log_warn "tailscale not detected. If you intend to deploy on Tailscale, run 'tailscale up' before connecting workers. Continuing with private-network CIDR=${PRIVATE_NETWORK_CIDR}..."
+  fi
+
+  log_info "preflight OK (cidr=${PRIVATE_NETWORK_CIDR}, ubuntu ${ubuntu_version_id})"
+}
+
+# ===== Main =====
+main() {
+  parse_args "$@"
+  step 00 "preflight" step_00_preflight is_done_00
+  log_info "all steps complete"
+}
+
+main "$@"

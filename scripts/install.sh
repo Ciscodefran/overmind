@@ -13,9 +13,7 @@ ORIG_ARGS=("$@")
 SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CURRENT_STEP="(init)"
 PRIVATE_NETWORK_CIDR=""
-# shellcheck disable=SC2034  # used by future steps
 OVERMIND_BIN_CHANGED=0
-# shellcheck disable=SC2034  # used by future steps
 OVERMIND_UNIT_CHANGED=0
 
 # ===== Logging =====
@@ -303,7 +301,6 @@ is_done_09() {
 
 step_09_install_bin() {
   install -m 0755 -o root -g root "$BUILD_ARTIFACT" "$INSTALL_BIN"
-  # shellcheck disable=SC2034  # consumed by future reload/restart step
   OVERMIND_BIN_CHANGED=1
 }
 
@@ -323,8 +320,23 @@ is_done_10() {
 step_10_install_unit() {
   install -m 0644 -o root -g root "$SYSTEMD_UNIT_SRC" "$SYSTEMD_UNIT_DST"
   systemctl daemon-reload
-  # shellcheck disable=SC2034  # consumed by future reload/restart step
   OVERMIND_UNIT_CHANGED=1
+}
+
+# ===== Step 11: enable + start overmind.service =====
+is_done_11() {
+  [[ "$OVERMIND_BIN_CHANGED"  -eq 0 ]] || return 1
+  [[ "$OVERMIND_UNIT_CHANGED" -eq 0 ]] || return 1
+  systemctl is-enabled --quiet overmind || return 1
+  systemctl is-active  --quiet overmind || return 1
+  return 0
+}
+
+step_11_start() {
+  systemctl enable --now overmind
+  if [[ "$OVERMIND_BIN_CHANGED" -eq 1 ]] || [[ "$OVERMIND_UNIT_CHANGED" -eq 1 ]]; then
+    systemctl restart overmind
+  fi
 }
 
 # ===== Main =====
@@ -341,6 +353,7 @@ main() {
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09
   step 10 "install-unit" step_10_install_unit is_done_10
+  step 11 "start-service" step_11_start is_done_11
   log_info "all steps complete"
 }
 

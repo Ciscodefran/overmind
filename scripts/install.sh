@@ -191,6 +191,19 @@ step_03_dirs() {
   done
 }
 
+# ===== Step 04: ed25519 SSH keypair for the overmind user =====
+SSH_KEY=/home/overmind/.ssh/id_ed25519
+
+is_done_04() {
+  [[ -f "$SSH_KEY" ]] || return 1
+  [[ "$(stat -c '%a' "$SSH_KEY" 2>/dev/null || true)" == "600" ]]
+}
+
+step_04_ssh() {
+  install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+  sudo -u overmind ssh-keygen -t ed25519 -N '' -C "overmind-master@$(hostname)" -f "$SSH_KEY"
+}
+
 # ===== Main =====
 main() {
   parse_args "$@"
@@ -198,6 +211,7 @@ main() {
   step 01 "apt-install" step_01_apt is_done_01
   step 02 "user" step_02_user is_done_02
   step 03 "service-dirs" step_03_dirs is_done_03
+  step 04 "ssh-key" step_04_ssh is_done_04
   log_info "all steps complete"
 }
 

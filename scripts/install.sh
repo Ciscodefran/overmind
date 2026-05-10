@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# scripts/install.sh — Overmind master self-installer (Phase 1 / Slice 1)
+# See docs/superpowers/specs/2026-05-09-master-self-install-design.md
+set -Eeuo pipefail
+shopt -s inherit_errexit
+IFS=$'\n\t'
+
+# ===== Globals =====
+readonly INSTALLER_VERSION="0.1.0"
+readonly PRIVATE_NETWORK_CIDR_DEFAULT="100.64.0.0/10"
+
+ORIG_ARGS=("$@")
+SOURCE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CURRENT_STEP="(init)"
+PRIVATE_NETWORK_CIDR=""
+OVERMIND_BIN_CHANGED=0
+OVERMIND_UNIT_CHANGED=0
+# Populated by main() right after step 02 — the overmind user's actual home
+# (which may differ from /home/overmind if the user pre-existed with a
+# system-allocated home like /var/lib/overmind).
+OVERMIND_HOME=""
+SSH_KEY=""
+CARGO_BIN=""
+
+# ===== Logging =====
+log_info() { printf '[overmind-install] [INFO] %s\n' "$*" >&2; }
+log_warn() { printf '[overmind-install] [WARN] %s\n' "$*" >&2; }
+log_err()  { printf '[overmind-install] [ERR ] %s\n' "$*" >&2; }
+log_step() { printf '[overmind-install] [STEP] %s\n' "$*" >&2; }
+
+# ===== Error trap =====
+on_error() {
+  local exit_code=$1 line=$2 cmd=$3 funcs=$4
+  log_err "step ${CURRENT_STEP} failed at ${BASH_SOURCE[1]:-?}:${line}"
+  log_err "  in function: ${funcs}"
+  log_err "  command:     ${cmd}"
+  log_err "  exit code:   ${exit_code}"
+  log_err "  re-run:      sudo $0 ${ORIG_ARGS[*]}"
+  exit "$exit_code"
+}
+trap 'on_error $? $LINENO "$BASH_COMMAND" "${FUNCNAME[*]:-MAIN}"' ERR
+
+# ===== Lib =====
+# shellcheck source=scripts/lib/cidr.sh
+# shellcheck disable=SC1091
+source "${SOURCE_ROOT}/scripts/lib/cidr.sh"
+
+# ===== Helpers =====
+usage() {
+  cat <<'EOF'
+overmind master self-installer
+
+USAGE:
+  sudo ./scripts/install.sh [OPTIONS]
+
+OPTIONS:
+  --private-network-cidr CIDR   CIDR allowed to mount the NFS export
+                                (default: env OVERMIND_PRIVATE_NETWORK_CIDR
+                                 or 100.64.0.0/10)
+  --help, -h                    Show this help and exit
+  --version                     Print installer version and exit
+
+ENV:
+  OVERMIND_PRIVATE_NETWORK_CIDR   Same as --private-network-cidr; flag wins.
+EOF
+}
+
+parse_args() {
+  PRIVATE_NETWORK_CIDR="${OVERMIND_PRIVATE_NETWORK_CIDR:-${PRIVATE_NETWORK_CIDR_DEFAULT}}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --private-network-cidr)
+        [[ $# -ge 2 ]] || { log_err "--private-network-cidr requires a value"; usage; exit 2; }
+        PRIVATE_NETWORK_CIDR="$2"; shift 2 ;;
+      --private-network-cidr=*)
+        PRIVATE_NETWORK_CIDR="${1#*=}"; shift ;;
+      --help|-h) usage; exit 0 ;;
+      --version) printf 'overmind-install %s\n' "$INSTALLER_VERSION"; exit 0 ;;
+      *) log_err "unknown argument: $1"; usage; exit 2 ;;
+    esac
+  done
+}
+
+step() {
+  local num=$1 desc=$2 fn=$3 guard=$4
+  CURRENT_STEP="${num} ${desc}"
+  if "$guard"; then
+    log_info "step ${num} (${desc}): skipping (already done)"
+  else
+    log_step "step ${num} (${desc}): running"
+    "$fn"
+  fi
+}
+
+# ===== Step 00: preflight =====
+is_done_00() { return 1; }  # always run preflight
+
+step_00_preflight() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    log_err "must be run as root (use sudo)"
+    exit 1
+  fi
+
+  if [[ ! -r /etc/os-release ]]; then
+    log_err "/etc/os-release not readable; cannot verify Ubuntu"
+    exit 1
+  fi
+  local ubuntu_id ubuntu_version_id ubuntu_major
+  ubuntu_id="$(awk -F= '$1=="ID"{gsub(/"/,""); print $2}' /etc/os-release)"
+  ubuntu_version_id="$(awk -F= '$1=="VERSION_ID"{gsub(/"/,""); print $2}' /etc/os-release)"
+  if [[ "${ubuntu_id}" != "ubuntu" ]]; then
+    log_err "Ubuntu only; detected: ${ubuntu_id:-unknown}. macOS master is out of scope for Phase 1."
+    exit 1
+  fi
+  ubuntu_major="${ubuntu_version_id%%.*}"
+  if [[ "${ubuntu_major:-0}" -lt 22 ]]; then
+    log_err "Ubuntu 22.04+ required; detected: ${ubuntu_version_id:-unknown}"
+    exit 1
+  fi
+
+  if ! validate_cidr "$PRIVATE_NETWORK_CIDR"; then
+    log_err "invalid --private-network-cidr: '$PRIVATE_NETWORK_CIDR'"
+    exit 1
+  fi
+
+  if ! command -v tailscale >/dev/null 2>&1 \
+       || ! tailscale status >/dev/null 2>&1 \
+       || [[ -z "$(tailscale ip -4 2>/dev/null || true)" ]]; then
+    log_warn "tailscale not detected. If you intend to deploy on Tailscale, run 'tailscale up' before connecting workers. Continuing with private-network CIDR=${PRIVATE_NETWORK_CIDR}..."
+  fi
+
+  log_info "preflight OK (cidr=${PRIVATE_NETWORK_CIDR}, ubuntu ${ubuntu_version_id})"
+}
+
+# ===== Step 01: apt install =====
+APT_PACKAGES=(
+  rabbitmq-server
+  nfs-kernel-server
+  docker.io
+  tini
+  git
+  curl
+  jq
+  sqlite3
+  build-essential
+  rsync
+)
+
+is_done_01() {
+  local pkg
+  for pkg in "${APT_PACKAGES[@]}"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+step_01_apt() {
+  log_info "apt-get update"
+  apt-get update -qq
+  log_info "apt-get install ${APT_PACKAGES[*]}"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${APT_PACKAGES[@]}"
+}
+
+# ===== Step 02: overmind system user (allocator-chosen UID, see spec §3 D9) =====
+is_done_02() { getent passwd overmind >/dev/null; }
+
+step_02_user() {
+  log_info "creating overmind system user (allocator-chosen UID)"
+  useradd --system --create-home --shell /bin/bash overmind
+}
+
+# ===== Step 03: service directories (overmind:overmind, mode 0750) =====
+SERVICE_DIRS=(
+  /srv/overmind
+  /srv/overmind/auth
+  /srv/overmind/projects
+  /srv/overmind/worktrees-meta
+  /var/lib/overmind
+  /var/lib/overmind/source
+  /var/lib/overmind/build
+)
+
+is_done_03() {
+  local dir
+  for dir in "${SERVICE_DIRS[@]}"; do
+    [[ -d "$dir" ]] || return 1
+    [[ "$(stat -c '%U:%G %a' "$dir" 2>/dev/null || true)" == "overmind:overmind 750" ]] || return 1
+  done
+  return 0
+}
+
+step_03_dirs() {
+  local dir
+  for dir in "${SERVICE_DIRS[@]}"; do
+    install -d -m 0750 -o overmind -g overmind "$dir"
+  done
+}
+
+# ===== Step 04: ed25519 SSH keypair for the overmind user =====
+# SSH_KEY is set in main() once OVERMIND_HOME is resolved (after step 02).
+
+is_done_04() {
+  [[ -f "$SSH_KEY" ]] || return 1
+  [[ "$(stat -c '%a' "$SSH_KEY" 2>/dev/null || true)" == "600" ]]
+}
+
+step_04_ssh() {
+  install -d -m 0700 -o overmind -g overmind "${OVERMIND_HOME}/.ssh"
+  sudo -u overmind ssh-keygen -t ed25519 -N '' -C "overmind-master@$(hostname)" -f "$SSH_KEY"
+}
+
+# ===== Step 05: NFS export via /etc/exports.d/overmind.exports (spec §3 D6, D7) =====
+NFS_EXPORTS_FILE=/etc/exports.d/overmind.exports
+
+_desired_export_line() {
+  printf '/srv/overmind %s(rw,sync,root_squash,no_subtree_check)' "$PRIVATE_NETWORK_CIDR"
+}
+
+is_done_05() {
+  [[ -f "$NFS_EXPORTS_FILE" ]] || return 1
+  local actual desired
+  desired="$(_desired_export_line)"
+  actual="$(cat "$NFS_EXPORTS_FILE" 2>/dev/null || true)"
+  [[ "$actual" == "$desired" ]]
+}
+
+step_05_nfs() {
+  install -d -m 0755 -o root -g root /etc/exports.d
+  local tmp
+  tmp="$(mktemp)"
+  _desired_export_line > "$tmp"
+  printf '\n' >> "$tmp"  # trailing newline for cleanliness
+  install -m 0644 -o root -g root "$tmp" "$NFS_EXPORTS_FILE"
+  rm -f "$tmp"
+  exportfs -ra
+}
+
+# ===== Step 06: enable + start systemd dependencies =====
+SYSTEMD_DEPS=(rabbitmq-server nfs-kernel-server docker)
+
+is_done_06() {
+  local svc
+  for svc in "${SYSTEMD_DEPS[@]}"; do
+    systemctl is-enabled --quiet "$svc" || return 1
+    systemctl is-active  --quiet "$svc" || return 1
+  done
+  return 0
+}
+
+step_06_systemd_deps() {
+  local svc
+  for svc in "${SYSTEMD_DEPS[@]}"; do
+    systemctl enable --now "$svc"
+  done
+}
+
+# ===== Step 07: Rust toolchain for the overmind user (spec §3 D3) =====
+# CARGO_BIN is set in main() once OVERMIND_HOME is resolved (after step 02).
+
+is_done_07() { [[ -x "$CARGO_BIN" ]]; }
+
+step_07_rust() {
+  log_info "installing rustup (minimal stable) as overmind user"
+  # SC2016: single-quoted string is intentional — body runs verbatim in the
+  # overmind subshell; no variables from this script should be expanded here.
+  # shellcheck disable=SC2016
+  sudo -u overmind sh -c '
+    set -eu
+    curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+  '
+}
+
+# ===== Step 08: rsync source to /var/lib/overmind/source/ and cargo build (spec §3 D8) =====
+MIRROR_DIR=/var/lib/overmind/source
+BUILD_DIR=/var/lib/overmind/build
+BUILD_ARTIFACT="${BUILD_DIR}/release/overmind"
+
+is_done_08() { return 1; }  # let cargo's incremental compilation be the idempotency
+
+step_08_build() {
+  log_info "rsync ${SOURCE_ROOT}/ -> ${MIRROR_DIR}/"
+  # rsync --chown sets owner/group at copy time, avoiding a post-hoc recursive
+  # chown on the mirror. BUILD_DIR is created by step 03 with overmind:overmind
+  # ownership, and cargo runs as the overmind user, so artifacts inside
+  # BUILD_DIR are already owned correctly — no recursive chown needed.
+  rsync -a --delete --chown=overmind:overmind --exclude='.git/' \
+    "${SOURCE_ROOT}/" "${MIRROR_DIR}/"
+  log_info "cargo build --release (as overmind user)"
+  sudo -u overmind "${CARGO_BIN}" build --release \
+    --manifest-path "${MIRROR_DIR}/Cargo.toml" \
+    --target-dir "${BUILD_DIR}"
+  if [[ ! -x "$BUILD_ARTIFACT" ]]; then
+    log_err "build artifact not produced at $BUILD_ARTIFACT"
+    exit 1
+  fi
+}
+
+# ===== Step 09: install /usr/local/bin/overmind =====
+INSTALL_BIN=/usr/local/bin/overmind
+
+is_done_09() {
+  [[ -x "$INSTALL_BIN" ]] || return 1
+  [[ -x "$BUILD_ARTIFACT" ]] || return 1
+  local installed_sha artifact_sha
+  installed_sha="$(sha256sum "$INSTALL_BIN"      | awk '{print $1}')"
+  artifact_sha="$(sha256sum  "$BUILD_ARTIFACT"   | awk '{print $1}')"
+  [[ "$installed_sha" == "$artifact_sha" ]]
+}
+
+step_09_install_bin() {
+  install -m 0755 -o root -g root "$BUILD_ARTIFACT" "$INSTALL_BIN"
+  OVERMIND_BIN_CHANGED=1
+}
+
+# ===== Step 10: install /etc/systemd/system/overmind.service =====
+SYSTEMD_UNIT_SRC="${SOURCE_ROOT}/systemd/overmind.service"
+SYSTEMD_UNIT_DST=/etc/systemd/system/overmind.service
+
+is_done_10() {
+  [[ -f "$SYSTEMD_UNIT_DST" ]] || return 1
+  [[ -f "$SYSTEMD_UNIT_SRC" ]] || return 1
+  local src_sha dst_sha
+  src_sha="$(sha256sum "$SYSTEMD_UNIT_SRC" | awk '{print $1}')"
+  dst_sha="$(sha256sum "$SYSTEMD_UNIT_DST" | awk '{print $1}')"
+  [[ "$src_sha" == "$dst_sha" ]]
+}
+
+step_10_install_unit() {
+  install -m 0644 -o root -g root "$SYSTEMD_UNIT_SRC" "$SYSTEMD_UNIT_DST"
+  systemctl daemon-reload
+  OVERMIND_UNIT_CHANGED=1
+}
+
+# ===== Step 11: enable + start overmind.service =====
+is_done_11() {
+  [[ "$OVERMIND_BIN_CHANGED"  -eq 0 ]] || return 1
+  [[ "$OVERMIND_UNIT_CHANGED" -eq 0 ]] || return 1
+  systemctl is-enabled --quiet overmind || return 1
+  systemctl is-active  --quiet overmind || return 1
+  return 0
+}
+
+step_11_start() {
+  systemctl enable --now overmind
+  if [[ "$OVERMIND_BIN_CHANGED" -eq 1 ]] || [[ "$OVERMIND_UNIT_CHANGED" -eq 1 ]]; then
+    systemctl restart overmind
+  fi
+}
+
+# ===== Step 12: finalize — print public key + worker setup instructions =====
+is_done_12() { return 1; }  # informational, runs every invocation
+
+step_12_finalize() {
+  local pubkey
+  pubkey="$(cat "${OVERMIND_HOME}/.ssh/id_ed25519.pub")"
+  cat <<EOF
+
+================================================================================
+  Overmind master is installed and running.
+================================================================================
+
+Public key (add to each worker's ~overmind/.ssh/authorized_keys):
+
+${pubkey}
+
+Worker setup (run on each worker host):
+
+  sudo useradd --system --create-home --shell /bin/bash overmind
+  sudo install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+  printf '%s\n' '${pubkey}' | sudo tee -a /home/overmind/.ssh/authorized_keys
+  sudo chown overmind:overmind /home/overmind/.ssh/authorized_keys
+  sudo chmod 0600 /home/overmind/.ssh/authorized_keys
+
+NFS mount (run on each worker host):
+
+  sudo apt-get install -y nfs-common
+  sudo install -d -m 0755 -o root -g root /mnt/overmind
+  echo '<master-host>:/srv/overmind /mnt/overmind nfs4 defaults,_netdev 0 0' \\
+    | sudo tee -a /etc/fstab
+  sudo mount /mnt/overmind
+
+================================================================================
+EOF
+}
+
+# ===== Main =====
+main() {
+  parse_args "$@"
+  step 00 "preflight" step_00_preflight is_done_00
+  step 01 "apt-install" step_01_apt is_done_01
+  step 02 "user" step_02_user is_done_02
+  # Resolve overmind home from passwd (honors any non-default home a
+  # pre-existing overmind user might have).
+  OVERMIND_HOME="$(getent passwd overmind | cut -d: -f6)"
+  if [[ -z "$OVERMIND_HOME" ]]; then
+    log_err "overmind user has no home directory in passwd; aborting"
+    exit 1
+  fi
+  SSH_KEY="${OVERMIND_HOME}/.ssh/id_ed25519"
+  CARGO_BIN="${OVERMIND_HOME}/.cargo/bin/cargo"
+  step 03 "service-dirs" step_03_dirs is_done_03
+  step 04 "ssh-key" step_04_ssh is_done_04
+  step 05 "nfs-export" step_05_nfs is_done_05
+  step 06 "systemd-deps" step_06_systemd_deps is_done_06
+  step 07 "rust-toolchain" step_07_rust is_done_07
+  step 08 "build" step_08_build is_done_08
+  step 09 "install-binary" step_09_install_bin is_done_09
+  step 10 "install-unit" step_10_install_unit is_done_10
+  step 11 "start-service" step_11_start is_done_11
+  step 12 "finalize" step_12_finalize is_done_12
+  log_info "all steps complete"
+}
+
+main "$@"

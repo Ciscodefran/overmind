@@ -1,0 +1,30 @@
+[Unit]
+Description=Overmind master daemon
+Documentation=https://github.com/Ciscodefran/overmind
+After=network-online.target rabbitmq-server.service nfs-kernel-server.service docker.service
+Wants=network-online.target
+Requires=rabbitmq-server.service nfs-kernel-server.service
+
+[Service]
+Type=simple
+User=overmind
+Group=overmind
+ExecStart=/usr/local/bin/overmind master
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/overmind /var/lib/overmind
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=overmind
+
+[Install]
+WantedBy=multi-user.target

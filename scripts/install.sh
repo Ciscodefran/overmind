@@ -275,9 +275,12 @@ is_done_08() { return 1; }  # let cargo's incremental compilation be the idempot
 
 step_08_build() {
   log_info "rsync ${SOURCE_ROOT}/ -> ${MIRROR_DIR}/"
-  rsync -a --delete --exclude='.git/' "${SOURCE_ROOT}/" "${MIRROR_DIR}/"
-  # Files written by root rsync need re-ownership so the overmind user can build:
-  chown -R overmind:overmind "${MIRROR_DIR}" "${BUILD_DIR}"
+  # rsync --chown sets owner/group at copy time, avoiding a post-hoc recursive
+  # chown on the mirror. BUILD_DIR is created by step 03 with overmind:overmind
+  # ownership, and cargo runs as the overmind user, so artifacts inside
+  # BUILD_DIR are already owned correctly — no recursive chown needed.
+  rsync -a --delete --chown=overmind:overmind --exclude='.git/' \
+    "${SOURCE_ROOT}/" "${MIRROR_DIR}/"
   log_info "cargo build --release (as overmind user)"
   sudo -u overmind "${CARGO_BIN}" build --release \
     --manifest-path "${MIRROR_DIR}/Cargo.toml" \

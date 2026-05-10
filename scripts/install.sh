@@ -15,6 +15,12 @@ CURRENT_STEP="(init)"
 PRIVATE_NETWORK_CIDR=""
 OVERMIND_BIN_CHANGED=0
 OVERMIND_UNIT_CHANGED=0
+# Populated by main() right after step 02 — the overmind user's actual home
+# (which may differ from /home/overmind if the user pre-existed with a
+# system-allocated home like /var/lib/overmind).
+OVERMIND_HOME=""
+SSH_KEY=""
+CARGO_BIN=""
 
 # ===== Logging =====
 log_info() { printf '[overmind-install] [INFO] %s\n' "$*" >&2; }
@@ -191,7 +197,7 @@ step_03_dirs() {
 }
 
 # ===== Step 04: ed25519 SSH keypair for the overmind user =====
-SSH_KEY=/home/overmind/.ssh/id_ed25519
+# SSH_KEY is set in main() once OVERMIND_HOME is resolved (after step 02).
 
 is_done_04() {
   [[ -f "$SSH_KEY" ]] || return 1
@@ -199,7 +205,7 @@ is_done_04() {
 }
 
 step_04_ssh() {
-  install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+  install -d -m 0700 -o overmind -g overmind "${OVERMIND_HOME}/.ssh"
   sudo -u overmind ssh-keygen -t ed25519 -N '' -C "overmind-master@$(hostname)" -f "$SSH_KEY"
 }
 
@@ -249,8 +255,7 @@ step_06_systemd_deps() {
 }
 
 # ===== Step 07: Rust toolchain for the overmind user (spec §3 D3) =====
-# shellcheck disable=SC2034  # used by step_08
-CARGO_BIN=/home/overmind/.cargo/bin/cargo
+# CARGO_BIN is set in main() once OVERMIND_HOME is resolved (after step 02).
 
 is_done_07() { [[ -x "$CARGO_BIN" ]]; }
 
@@ -348,7 +353,7 @@ is_done_12() { return 1; }  # informational, runs every invocation
 
 step_12_finalize() {
   local pubkey
-  pubkey="$(cat /home/overmind/.ssh/id_ed25519.pub)"
+  pubkey="$(cat "${OVERMIND_HOME}/.ssh/id_ed25519.pub")"
   cat <<EOF
 
 ================================================================================
@@ -385,6 +390,15 @@ main() {
   step 00 "preflight" step_00_preflight is_done_00
   step 01 "apt-install" step_01_apt is_done_01
   step 02 "user" step_02_user is_done_02
+  # Resolve overmind home from passwd (honors any non-default home a
+  # pre-existing overmind user might have).
+  OVERMIND_HOME="$(getent passwd overmind | cut -d: -f6)"
+  if [[ -z "$OVERMIND_HOME" ]]; then
+    log_err "overmind user has no home directory in passwd; aborting"
+    exit 1
+  fi
+  SSH_KEY="${OVERMIND_HOME}/.ssh/id_ed25519"
+  CARGO_BIN="${OVERMIND_HOME}/.cargo/bin/cargo"
   step 03 "service-dirs" step_03_dirs is_done_03
   step 04 "ssh-key" step_04_ssh is_done_04
   step 05 "nfs-export" step_05_nfs is_done_05

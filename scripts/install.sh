@@ -137,6 +137,7 @@ APT_PACKAGES=(
   jq
   sqlite3
   build-essential
+  rsync
 )
 
 is_done_01() {

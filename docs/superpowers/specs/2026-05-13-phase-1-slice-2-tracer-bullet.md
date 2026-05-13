@@ -80,7 +80,6 @@ overmind/
 │   │   │   ├── protocol.rs                           # NEW: Job, JobResult, JobStatus
 │   │   │   ├── amqp.rs                               # NEW: AmqpClient (lapin thin wrapper)
 │   │   │   ├── main.rs                               # edited: dispatch "submit-test-job", add tokio runtime entry for that subcommand only
-│   │   │   ├── cli.rs                                # existing
 │   │   │   └── submit.rs                             # NEW: submit_test_job() — the master-side flow
 │   │   └── tests/
 │   │       ├── cli.rs                                # edited: add cases for submit-test-job arg parsing + --help
@@ -193,7 +192,7 @@ overmind submit-test-job <worker-id>
 4. **AMQP connect** to `OVERMIND_RABBITMQ_URL` env (default `amqp://localhost:5672`). Connection error → log + exit 1.
 5. **Open channel.** Register a returned-message handler that pushes onto an mpsc channel.
 6. **Declare reply queue** `test.results.<job_id>` (exclusive, auto-delete, non-durable). Start consuming with `prefetch=1`. Lapin returns a consumer stream.
-7. **Build Job payload** (§5.1). Set `submitted_at = now()`, `deadline_at = now() + 30s`, `timeout_ms = 30000`.
+7. **Build Job payload** (§5.1). Set `submitted_at = now()`, `deadline_at = now() + 30s`, `timeout_ms = 30000`. The `cmd` field defaults to `["echo", "hello"]` and `image` to `busybox:latest`. **Test-only env override** `OVERMIND_TEST_CMD` (JSON array of strings) replaces the default `cmd` when present; it exists solely so the worker-kill E2E case (§10.2 case 3) can dispatch a long-running command (`["sleep", "10"]`) and create a deterministic kill window. The env is undocumented for end users — production callers always get the default.
 8. **Publish** to default exchange, routing-key `test.jobs.<worker_id>`, with `mandatory=true` and properties from §5.1.
 9. **Log** `job <job_id> dispatched to <worker_id>` (matches AC #3).
 10. **Compute a single deadline** `deadline = Instant::now() + Duration::from_secs(30)`. Enter a loop that on each iteration races three futures with `tokio::select!`:
@@ -319,16 +318,35 @@ Note on session refresh: a fresh `usermod -aG` does not affect already-running s
 
 ### 10.2 End-to-end script (gated, operator-driven, real binaries)
 
-Bash script `scripts/test/e2e_tracer.sh`, modeled on Slice 1's `smoke.sh`. Gated on `OVERMIND_E2E=1` and tool availability — skips silently otherwise. Three cases run sequentially against a real RabbitMQ + Docker on the installed host:
+Bash script `scripts/test/e2e_tracer.sh`, modeled on Slice 1's `smoke.sh`. Run only when the operator explicitly opts in.
+
+**Opt-in semantics (P2-3 from Codex review):**
+
+- `OVERMIND_E2E` is unset → script exits 0 immediately with `e2e skipped (OVERMIND_E2E not set)` to stderr. This lets CI invoke the script unconditionally without failing.
+- `OVERMIND_E2E=1` is set → enter a **preflight** that checks every prerequisite. Any missing prerequisite is a non-zero exit (`exit 2 — preflight failed: <what>`), **never a silent skip**. Preflight covers:
+  - `command -v overmind` and `command -v overmind-worker` resolve to executables.
+  - `systemctl is-active rabbitmq-server` returns `active`.
+  - `systemctl is-active docker` returns `active`.
+  - `docker info >/dev/null 2>&1` succeeds for the invoking user (catches docker-group issues).
+  - `rabbitmqctl status >/dev/null 2>&1` succeeds.
+- Only after preflight passes does the script run the three cases. A passing exit (0) therefore always means all cases ran and asserted.
+
+**Three cases (sequential):**
 
 1. **Happy path.** Start `overmind-worker --id worker-e2e-<rand>` in the background (tee'd log file). Run `overmind submit-test-job worker-e2e-<rand>`. Assert:
    - Exit code 0 within 30 s.
    - Master log contains `job <uuid> dispatched to worker-e2e-<rand>` and `job <uuid> done exit=0 in <N>ms`.
    - Worker log contains `spawned container <id> for job <uuid>` and `container exited code=0`.
-2. **Unroutable.** No worker started for this case. Run `overmind submit-test-job worker-ghost-<rand>`. Assert exit code 1 in under 2 s (mandatory return is immediate) and stderr contains `unroutable`.
-3. **Worker dies mid-job.** Start worker, submit one job, immediately `kill -KILL` the worker before it can publish a reply. Assert master exits 1 at ~30 s with `timed out` in stderr.
+2. **Unroutable.** No worker started. Run `overmind submit-test-job worker-ghost-<rand>`. Assert exit code 1 in under 2 s (mandatory return is immediate) and stderr contains `unroutable`. Matches the updated issue AC #5 (see issue #2 body).
+3. **Worker dies mid-job (deterministic via slow cmd, P2-2 from Codex review).** Start worker. Export `OVERMIND_TEST_CMD='["sleep","10"]'` (§6 step 7 documents the env). Run `overmind submit-test-job worker-e2e-<rand>` in the background and capture its PID. Poll the worker log for `spawned container .* for job <uuid>` (timeout 5 s) — this confirms the worker is mid-job, holding the container in `wait_container`. Once seen, `kill -KILL` the worker process. Wait for the master CLI to exit. Assert:
+   - Master exit code 1.
+   - Master stderr contains `timed out`.
+   - Total wall time ≥ 25 s and ≤ 35 s (the master's 30 s budget bounds this; we allow slop).
+   - The `sleep 10` command in the slow-cmd payload guarantees the kill window is open for ~10 s after the spawn log, eliminating the race that a fast `echo hello` would create.
 
-The script uses a unique worker-id suffix per run so concurrent runs / leftover queues don't collide. Cleanup: after each case, `rabbitmqctl delete_queue test.jobs.<worker-id>`. Why bash and not a `tests/*.rs` integration test: workspace-root integration tests don't compose cleanly with cargo's per-crate `CARGO_BIN_EXE_*` discovery, and the AC are all observable from process exit codes + log lines — a domain bash already covers. The unit-level coverage for protocol/CLI parsing stays in cargo (§10.1).
+**Hygiene:** unique worker-id suffix per run so concurrent runs / leftover queues don't collide. Cleanup after each case: `rabbitmqctl delete_queue test.jobs.<worker-id>` (idempotent — ignore "no such queue"). Orphan containers from case 3 are reaped on next docker-prune; the slice does not own this.
+
+**Why bash, not `tests/*.rs`:** workspace-root integration tests don't compose cleanly with cargo's per-crate `CARGO_BIN_EXE_*` discovery, and the AC are all observable from process exit codes + log lines — a domain bash already covers. The unit-level coverage for protocol/CLI parsing stays in cargo (§10.1).
 
 ### 10.3 CI (`.github/workflows/ci.yml`)
 
@@ -364,6 +382,18 @@ AC #1 (`cargo build --workspace` + `cargo test --workspace` succeed) is satisfie
 - **Tokio runtime for a CLI invocation.** Spinning a current-thread runtime for `submit-test-job` is fine; the master `master` subcommand remains synchronous (no tokio in the idle-stub path). Slice 3+ will likely move the master daemon onto tokio too.
 - **Worker crate `name = "overmind-worker"` vs path `crates/worker`.** Matches Slice 1's pattern (`crates/master` with package name `overmind`). No conflict.
 - **`mandatory=true` semantics with quorum queues / mirroring.** Slice 2 uses classic queues; later auth/HA work in Phase 2 may need to revisit this if we switch queue type.
+- **`OVERMIND_TEST_CMD` as a test surface in production code (Codex P2-2).** The env override lives in `submit.rs` (master CLI), not in a test-only feature flag, because the e2e gate is a bash script and cannot toggle `cfg(test)`. It is undocumented in `--help`, only referenced from this spec and the e2e script. Risk: an operator stumbles on it and ships unintended cmds. Mitigation considered and rejected: a `#[cfg(feature = "test-cmd-env")]` gate would require building a separate binary for the e2e script, which is more invasive than the current narrow surface. Phase 2's config-driven job dispatch will retire this env entirely.
+
+## 13a. Codex adversarial review (2026-05-13)
+
+Tracking the four findings from `/codex:adversarial-review` and how each was resolved.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | P2 | "Preserve the non-existent-worker timeout AC" — `mandatory=true` contradicts issue #2 AC #5's literal "30-second timeout" wording. | User opted to keep `mandatory=true` (per their explicit ask earlier in the brainstorm) and amend the issue. Issue #2 body updated via `gh issue edit 2` on 2026-05-13 so the AC matches the design. §13 row for AC #5 documents the amendment. |
+| 2 | P2 | "Make the mid-job kill test deterministic" — `echo hello` finishes before kill lands, racing the assertion. | E2E case 3 now exports `OVERMIND_TEST_CMD='["sleep","10"]'` to dispatch a long-running container, polls the worker log for the spawn line, then kills. §6 step 7 documents the env override; §10.2 case 3 documents the new sequencing. |
+| 3 | P2 | "Fail opted-in E2E when prerequisites are missing" — `OVERMIND_E2E=1` with missing broker/docker silently skipped, producing false positives. | §10.2 split into "skip when env unset" vs "preflight-then-fail-loudly when env set". Preflight checks enumerated. |
+| 4 | P3 | "Remove the nonexistent cli.rs from the implementation plan" — `crates/master/src/cli.rs` does not exist; only `crates/master/tests/cli.rs` does. | §4 layout tree and responsibility table no longer reference `src/cli.rs`. Verified against `find crates/master -type f -name '*.rs'`. |
 
 ## 13. Acceptance criteria mapping (issue #2)
 
@@ -373,5 +403,5 @@ AC #1 (`cargo build --workspace` + `cargo test --workspace` succeed) is satisfie
 | `overmind submit-test-job worker-01` exits 0 within 30 s on host with worker | §6 flow, happy path. §10.2 case 1. |
 | Master logs include `job <id> dispatched to worker-01` and `job <id> done exit=0 in <ms>ms` | §6 step 9 + §6 outcome table. §10.2 case 1 asserts the log lines. |
 | Worker logs include `spawned container <docker-id> for job <id>` and `container exited code=0` | §7 pipeline + §10.2 case 1. |
-| Submitting to non-existent worker-id → 30-s timeout, exit 1, no crash | **Stronger than required by design.** `mandatory=true` (D3) makes this case fail immediately (≤2 s), not after 30 s. The AC's "30-s timeout" is satisfied as an upper bound, not as a target. The original AC wording assumes a quieter "silent drop" topology; this design deliberately surfaces the unroutable case earlier for better operator UX. §6 returned-message branch + §10.2 case 2. |
+| Submitting to non-existent worker-id → exit 1 (fail fast), no crash | **Issue AC #5 has been amended to match this design.** The original wording mandated a 30-s timeout; during Slice 2 brainstorming the user explicitly requested `mandatory=true` for better debugging UX, and the issue body was updated (via `gh issue edit`) on 2026-05-13 to read "fails fast with exit code 1 ... within ~2 s". This spec is the authoritative source for the new wording; §3 D3 captures the decision, §6 returned-message branch captures the flow, and §10.2 case 2 asserts the ≤ 2 s upper bound. |
 | Worker killed mid-job → master times out cleanly, clear error | §6 timeout branch + §10.2 case 3. |

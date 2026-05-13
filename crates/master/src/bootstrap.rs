@@ -255,8 +255,10 @@ async fn run_bootstrap_inner(
     let unit_text = render_unit_template(worker_id, &cfg.master.rabbitmq_url)?;
     let unit_sha = sha256_hex(unit_text.as_bytes());
 
-    // 2. sha256 the binary.
-    let bin_bytes = std::fs::read(&bin_path)?;
+    // 2. sha256 the binary. Async read avoids blocking the tokio
+    // current-thread executor; the binary is small (~10 MB) but the
+    // principle still holds.
+    let bin_bytes = tokio::fs::read(&bin_path).await?;
     let bin_sha = sha256_hex(&bin_bytes);
 
     // 3. Write the rendered unit to a local temp file so scp can transfer it.
@@ -265,31 +267,71 @@ async fn run_bootstrap_inner(
     unit_tmp.write_all(unit_text.as_bytes())?;
     unit_tmp.flush()?;
 
-    // 4. Compute unique remote paths.
-    let pid = std::process::id();
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let remote_bin_path = format!("/tmp/overmind-worker.{pid}-{now_ns}");
-    let remote_unit_path = format!("/tmp/overmind-worker.service.{pid}-{now_ns}");
+    // 4. Make a private remote tmpdir via `mktemp -d` on the worker.
+    // `mktemp -d` creates the directory with mode 0700 owned by
+    // `ssh_user`, defeating the symlink-TOCTOU class of attacks that
+    // would otherwise be possible against predictable paths like
+    // `/tmp/overmind-worker.<pid>-<nanos>`.
+    let remote_tmpdir = make_remote_tmpdir(&identity, &worker.ssh_user, &worker.host).await?;
+    let remote_bin_path = format!("{remote_tmpdir}/overmind-worker");
+    let remote_unit_path = format!("{remote_tmpdir}/overmind-worker.service");
 
     // 5. scp the binary.
     scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
     // 6. scp the rendered unit.
     scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
 
-    // 7. ssh + pipe the bash script with positional args.
+    // 7. ssh + pipe the bash script with positional args. The script
+    // derives the per-file tmp paths from `<remote_tmpdir>` and cleans
+    // the directory up via an EXIT trap.
     let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
     let exit = run_remote_script(
         &identity,
         &worker.ssh_user,
         &worker.host,
         script_text,
-        &[worker_id, &bin_sha, &remote_bin_path, &unit_sha, &remote_unit_path],
+        &[worker_id, &bin_sha, &unit_sha, &remote_tmpdir],
     )
     .await?;
     Ok(exit)
+}
+
+/// Allocate a private temporary directory on the worker via `mktemp -d`
+/// and return its absolute path. The directory is mode 0700 owned by the
+/// SSH user, so the master can scp the binary and rendered unit into it
+/// without exposing predictable `/tmp/...` paths to symlink TOCTOU
+/// attacks from other local users on the worker.
+async fn make_remote_tmpdir(
+    identity: &Path,
+    ssh_user: &str,
+    host: &str,
+) -> Result<String, BootstrapError> {
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg(format!("{ssh_user}@{host}"))
+        .arg("mktemp -d -t overmind-bootstrap.XXXXXX");
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(BootstrapError::SshFailure {
+            ssh_user: ssh_user.to_string(),
+            host: host.to_string(),
+            exit_code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(BootstrapError::SshFailure {
+            ssh_user: ssh_user.to_string(),
+            host: host.to_string(),
+            exit_code: out.status.code(),
+            stderr: format!("mktemp returned unexpected path: {path:?}"),
+        });
+    }
+    Ok(path)
 }
 
 /// Compute `sha256(bytes)` and return its lowercase hex encoding.
@@ -382,14 +424,19 @@ async fn run_remote_script(
         }
     });
 
-    // Stream stderr line-by-line to our own stderr AND capture for last-
-    // [STEP] tail-grep on failure.
+    // Stream stderr line-by-line to our own stderr AND keep at most ONE
+    // captured line — the most recent `[STEP] ` line — so a misbehaving
+    // remote script that floods stderr cannot grow this Vec without
+    // bound. `find_last_step` still consumes a slice for testability.
     let stderr_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         let mut captured = Vec::<String>::new();
         while let Ok(Some(line)) = lines.next_line().await {
             eprintln!("{line}");
-            captured.push(line);
+            if line.starts_with("[STEP] ") {
+                captured.clear();
+                captured.push(line);
+            }
         }
         captured
     });

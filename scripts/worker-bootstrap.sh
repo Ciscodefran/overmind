@@ -11,15 +11,20 @@ shopt -s inherit_errexit
 IFS=$'\n\t'
 
 # ===== Positional args =====
-if [[ $# -ne 5 ]]; then
-  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <bin-tmp> <unit-sha> <unit-tmp> (got %d args)\n' "$#" >&2
+if [[ $# -ne 4 ]]; then
+  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <unit-sha> <remote-tmpdir> (got %d args)\n' "$#" >&2
   exit 2
 fi
 WORKER_ID="$1"
 EXPECTED_BIN_SHA="$2"
-REMOTE_TMP_BIN="$3"
-EXPECTED_UNIT_SHA="$4"
-REMOTE_TMP_UNIT="$5"
+EXPECTED_UNIT_SHA="$3"
+REMOTE_TMPDIR="$4"
+# The master `mktemp -d`'s this directory (mode 0700, owned by ssh_user)
+# before scp'ing the binary and rendered unit into it. Files derived
+# from REMOTE_TMPDIR are kept on names the master also knows so the two
+# sides stay in sync without an extra round-trip.
+REMOTE_TMP_BIN="${REMOTE_TMPDIR}/overmind-worker"
+REMOTE_TMP_UNIT="${REMOTE_TMPDIR}/overmind-worker.service"
 
 # ===== Globals =====
 SUDO=""
@@ -28,6 +33,11 @@ UNIT_CHANGED=0
 CURRENT_STEP="(init)"
 INSTALL_BIN=/usr/local/bin/overmind-worker
 INSTALL_UNIT=/etc/systemd/system/overmind-worker.service
+
+# Clean up the master-allocated tmpdir on any exit path (success, ERR
+# trap, or unhandled signal). The `|| true` keeps cleanup non-fatal if
+# the directory was already removed or never created.
+trap 'rm -rf "${REMOTE_TMPDIR:-}" 2>/dev/null || true' EXIT
 
 # ===== Logging =====
 log_step() { printf '[STEP] %02d %s\n' "$1" "$2" >&2; }
@@ -78,13 +88,17 @@ step_00_preflight() {
     log_err 0 preflight "Ubuntu 22.04+ required; detected: ${os_ver:-unknown}"
     exit 1
   fi
-  for arg_name in WORKER_ID EXPECTED_BIN_SHA REMOTE_TMP_BIN EXPECTED_UNIT_SHA REMOTE_TMP_UNIT; do
+  for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA REMOTE_TMPDIR; do
     local v="${!arg_name}"
     if [[ -z "$v" ]]; then
       log_err 0 preflight "positional arg $arg_name is empty"
       exit 1
     fi
   done
+  if [[ ! -d "$REMOTE_TMPDIR" ]]; then
+    log_err 0 preflight "REMOTE_TMPDIR '$REMOTE_TMPDIR' does not exist or is not a directory"
+    exit 1
+  fi
   log_info 0 preflight "ubuntu $os_ver, SUDO='${SUDO:-(none — root)}'"
 }
 

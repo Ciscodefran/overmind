@@ -1,0 +1,20 @@
+# Overmind master config — Phase 1 minimum (PRD §15.1 subset)
+#
+# Only the `master` and `workers` sections are recognized in Phase 1.
+# `accounts`, `projects`, `policies`, `notifications`, and worker
+# `lane_resources` arrive in later phases and are rejected if present.
+
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true

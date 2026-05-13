@@ -1,12 +1,15 @@
 # 🚀 프로젝트 오버마인드 (Overmind) PRD
 
-- **버전**: 2.2 (Grilling + security-review + runtime-review patched)
+- **버전**: 2.5 (Grilling + security-review + runtime-review + Claude runtime policy + Symphony review patched)
 - **상태**: Spec (구현 착수 가능)
 - **작성일**: 2026-05-08
 - **변경 이력**:
   - 2.0: 19개 grilling 분기점 결정사항 통합
   - 2.1: 보안/정합성 리뷰 3건 반영 — (a) workflow YAML shell 인젝션 차단, (b) triage 컨테이너 자격 격리 강화, (c) 계정 셀렉터 atomic lease 도입
   - 2.2: 런타임 리뷰 3건 반영 — (d) PID 1 = tini/`--init` 으로 zombie reap, (e) bind mount 명세 명확화 (overlayfs 아님), (f) UID/GID 1000 일관성 강제
+  - 2.3: Claude Code tmux 공식 권고 반영 — (g) agent image 내 tmux passthrough/extkeys 설정, (h) attach 시 줄바꿈 fallback 및 terminal notification best-effort 명시
+  - 2.4: Claude Code Agent View / agent teams 정책 반영 — (i) Overmind 가 세션/lane/job 의 authoritative scheduler, (j) Agent View/background sessions/agent teams 기본 비활성화, (k) Docker 오버헤드는 warm pool/cache/worker affinity 로 최적화
+  - 2.5: Symphony 리뷰 반영 — (l) repo-owned `OVERMIND_WORKFLOW.md` 계약, (m) dispatch 전 reconciliation, (n) job claim 상태, (o) 단일 GitHub Workpad 댓글, (p) lifecycle hooks, (q) Phase 1 SSH-worker smoke 보강
 
 ---
 
@@ -39,6 +42,8 @@
 | **Worktree** | 작업 단위 git worktree. NFS 위에 위치하여 cross-worker 회복 가능 |
 | **Phase Group** | Plan / Execute / Verify 3단계. 각 group = 한 컨테이너 = 한 Claude 세션 안의 skill chain |
 | **Job** | 한 이슈에 대한 자율 처리의 전체 단위. 3개 phase group으로 구성 |
+| **Project Workflow** | 레포 안의 `OVERMIND_WORKFLOW.md`. 프로젝트별 prompt, validation bar, hook, dispatch 정책을 versioning하는 계약 |
+| **Workpad** | GitHub 이슈에 유지되는 단일 `## Overmind Workpad` 댓글. 사람/agent handoff용 진행 상태 source of truth |
 
 ---
 
@@ -170,6 +175,20 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
   - Docker 실행 시 `--init` 플래그 사용 (Docker 내장 tini), 또는 이미지에 `tini` 설치 후 ENTRYPOINT 첫 단계로 두기
 - 컨테이너 실행 사용자: **`--user 1000:1000`** (UID/GID 고정, NFS 권한 일관성 — §5.1, §7.1 참조)
 - tmux 안에 `claude` 인터랙티브 모드 단일 세션
+  - Agent image 는 Claude Code 호환 tmux 설정을 반드시 포함:
+    ```tmux
+    set -g allow-passthrough on
+    set -s extended-keys on
+    set -as terminal-features 'xterm*:extkeys'
+    ```
+  - 설정 위치는 컨테이너 내부 `/home/agent/.tmux.conf` 또는 고정 설정 파일(`/etc/overmind/tmux.conf`)이며, 워커 데몬은 tmux 시작 시 이 설정이 적용되도록 보장
+  - `allow-passthrough` 는 Claude Code 진행률/터미널 알림 escape sequence 가 tmux 에서 차단되지 않게 하고, `extended-keys` + `extkeys` 는 Shift+Enter 와 Enter 구분을 가능하게 함
+  - 단, 사용자 로컬 터미널/SSH/docker exec 체인에 따라 데스크톱 알림과 Shift+Enter 는 best-effort 이므로 Overmind 의 공식 상태 판정은 항상 Stop hook + `state.json`, 공식 통지는 Telegram 기준
+- **One lane = one primary Claude Code session** 원칙:
+  - Overmind 가 lane/job/stage/account lease/recovery 의 authoritative scheduler 이며, Claude Code Agent View 나 agent teams 는 이 책임을 대체하지 않음
+  - Agent container 는 기본 환경에서 `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` 을 설정하고, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` 를 활성화하지 않음
+  - `/bg`, `claude --bg`, `claude agents`, agent teams 생성은 기본 금지. 이유: Claude 내부 supervisor, `.claude/jobs/`, `.claude/worktrees/`, 팀/tmux 세션 lifecycle 이 Overmind 의 NFS worktree, state machine, account lease, cooldown, cleanup 모델 밖에서 움직이기 때문
+  - 향후 실험적으로 허용할 경우에도 `CLAUDE_CONFIG_DIR` 는 lane-local 경로(`/var/lane/claude-config`)로 격리하고, Overmind 가 생성한 `/work` 밖의 `.claude/worktrees/` 자동 생성은 금지하거나 cleanup 대상에 포함해야 함
 - 슈퍼바이저는 **컨테이너 외부의 워커 데몬** (호스트 Rust 프로세스)
 - 마운트 (stage 별 selective; `~` = `/home/agent`; **모두 Docker bind mount, overlayfs 사용 안 함**):
   - **인증 (stage 의존)**:
@@ -184,6 +203,8 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
   **구체 docker run 형태**:
   ```bash
   docker run --rm --init --user 1000:1000 \
+    -e CLAUDE_CODE_DISABLE_AGENT_VIEW=1 \
+    -e CLAUDE_CONFIG_DIR=/var/lane/claude-config \
     --cpus=2 --memory=8g --pids-limit=2048 --tmpfs /tmp:size=2g \
     -v /srv/overmind/auth/account-b/claude:/home/agent/.claude:rw \
     -v /srv/overmind/auth/account-b/codex:/home/agent/.codex:rw \
@@ -377,6 +398,48 @@ NFS (마스터 호스팅, /srv/overmind/)
 
 각 group = 한 컨테이너 = 한 Claude Code 세션 안의 skill chain. `[STAGE_DONE: ...]` 토큰으로 단계 완료 신호.
 
+### 9.0 Project Workflow 계약 (`OVERMIND_WORKFLOW.md`)
+
+프로젝트별 runtime/prompt 정책은 중앙 `/etc/overmind/config.yaml` 에 박지 않고, 대상 레포의 default branch 에 있는 `OVERMIND_WORKFLOW.md` 로 versioning한다. 중앙 config 는 클러스터/인프라/보안 경계만 담당하고, 프로젝트별 test command, acceptance bar, handoff rule, hook, prompt body 는 repo-owned workflow 가 담당한다.
+
+파일 형식:
+- Markdown 파일이며, 선택적 YAML front matter + prompt body 로 구성
+- front matter top-level 예시: `dispatch`, `workflow`, `hooks`, `agent`, `validation`
+- 알 수 없는 top-level key 는 forward compatibility 를 위해 무시 가능하되, 구현한 extension 은 스키마/기본값/동적 reload 여부를 문서화
+- prompt body 는 strict template 으로 렌더링. unknown variable/filter 는 실패 처리하고 조용히 빈 값으로 대체하지 않음
+
+예시:
+
+```md
+---
+dispatch:
+  active_labels: ["ready-for-agent"]
+  terminal_labels: ["agent-cancelled", "agent-completed"]
+  max_concurrent_jobs: 2
+workflow:
+  test_command: "pnpm test"
+  handoff_label: "needs-review"
+hooks:
+  after_worktree_create: "pnpm install --frozen-lockfile"
+  before_stage_run: null
+  after_stage_run: null
+  before_worktree_remove: null
+agent:
+  max_turns_per_stage: 8
+validation:
+  require_workpad_checklist: true
+---
+You are working on GitHub issue #{{ issue.number }} in {{ repo.full_name }}.
+Follow the Agent Brief and keep the Overmind Workpad current.
+```
+
+로드/검증 규칙:
+- workflow parse 실패, YAML front matter 타입 오류, template parse 오류는 해당 project 의 신규 dispatch 를 막고 운영자에게 노출
+- template render 오류는 해당 job attempt 를 실패 처리
+- workflow 변경은 hot-reload 대상. 유효한 reload 는 future dispatch/retry/hook/prompt 에 적용하고, invalid reload 는 last-known-good workflow 를 유지하면서 에러를 노출
+- dispatch 전 preflight 로 workflow load/parse/render 가능 여부, private repo 여부, 필수 label/handoff/test 설정, hook timeout 을 검증
+- hook 은 worktree cwd 에서 실행하며 timeout 을 가진다. `after_worktree_create` 실패는 worktree 생성 실패로 처리, `before_stage_run` 실패는 stage attempt 실패로 처리, `after_stage_run`/`before_worktree_remove` 실패는 로그로 남기되 cleanup 은 계속 진행
+
 ### 9.1 Plan Group (Claude container)
 
 ```
@@ -406,6 +469,7 @@ Branch: agent/issue-{issue_num}
 Worktree: /work
 
 Steps in this session:
+0. Read and update the single GitHub issue comment headed "## Overmind Workpad"; do not create duplicate progress comments.
 1. Use /superpowers:brainstorming to clarify any ambiguity from the brief.
 2. Use /superpowers:writing-plans to write the plan to .overmind/plan.md, then commit and push.
 3. Use /codex:adversarial-review to critically review the plan; write verdict (approved|revise) and notes to .overmind/plan-review.md, then commit and push.
@@ -582,6 +646,28 @@ jobs:
 
 ## 12. 헬스체크와 회복
 
+### 12.0 Job claim 상태와 reconciliation
+
+Lane 상태는 컨테이너 실행 상태이고, Job claim 상태는 이슈 단위 scheduling 상태다. 마스터는 job claim 의 단일 writer 이며, dispatch/retry/reconciliation 은 이 상태를 기준으로 중복 실행을 막는다.
+
+| 상태 | 의미 |
+|------|------|
+| `unclaimed` | 실행/재시도 예약 없음 |
+| `claimed` | dispatch 예약됨. 아직 lane 실행 전일 수 있음 |
+| `running` | lane 에서 stage 실행 중 |
+| `retry_queued` | retry timer 가 예약됨 |
+| `released` | terminal/cancelled/ineligible 또는 완료로 claim 해제 |
+
+마스터 poll tick 순서:
+1. running jobs 의 GitHub issue/PR/label 상태 refresh
+2. terminal/cancelled/ineligible job 은 lane 중지 + 필요 시 worktree cleanup + `released`
+3. stuck/timeout/retry 대상 job 처리
+4. workflow preflight validation
+5. 신규 candidate issue fetch/sort
+6. `claimed`/`running`/`retry_queued` 가 아닌 eligible issue 만 dispatch
+
+후보 정렬은 프로젝트 workflow 가 override 가능하되 기본값은 priority label, 오래된 issue, issue number 순서다. blocker label 또는 dependency link 가 active 인 이슈는 dispatch 하지 않는다.
+
 ### 12.1 Lane 상태 머신
 
 | 상태 | 정의 | 회복 액션 | 사용자 통지 |
@@ -682,9 +768,43 @@ Cancel: GitHub 이슈에 'agent-cancelled' 라벨 부착
 - 통지 트리거: `pending_user`, `stuck`, `failed`, `host_unreachable`, all-cooldown 30분 초과
 - 자동 복구 시나리오(`pending_token`, `crashed_*`, grace 내 회복)는 통지 안 함
 
+### 13.2.1 GitHub Workpad 댓글
+
+각 GitHub 이슈에는 마스터가 관리하는 단일 `## Overmind Workpad` 댓글을 유지한다. Agent 는 이 댓글을 읽고 갱신하되, 진행 상황용 top-level 댓글을 새로 만들지 않는다.
+
+Workpad 용도:
+- Plan / Acceptance Criteria / Validation / Notes / Blockers 를 사람과 agent 가 공유
+- recovery 시 `.overmind/state-history.jsonl` 과 함께 읽어 이전 진행을 재구성
+- pending_user, validation evidence, PR feedback resolution 을 한 곳에 축적
+- 완료 전 `require_workpad_checklist=true` 이면 acceptance/validation 체크리스트가 모두 반영되어야 handoff 가능
+
+기본 템플릿:
+
+```md
+## Overmind Workpad
+
+### Plan
+- [ ] ...
+
+### Acceptance Criteria
+- [ ] ...
+
+### Validation
+- [ ] ...
+
+### Notes
+- ...
+
+### Blockers
+- None
+```
+
 ### 13.3 사용자 attach UX
 
 - tmux 안의 Claude 세션 그대로 진입
+- 컨테이너 내부 tmux 는 Claude Code 호환 설정(`allow-passthrough`, `extended-keys`, `xterm*:extkeys`)으로 실행되어야 함
+- Shift+Enter 줄바꿈은 사용자 로컬 터미널 설정에 의존할 수 있으므로, 공식 fallback 으로 `Ctrl+J` 또는 `\` 입력 후 Enter 를 안내
+- Claude Code `/terminal-setup` 이 필요한 로컬 터미널에서는 tmux/컨테이너 안이 아니라 사용자의 호스트 터미널에서 실행해야 함
 - 사용자 입력 후 detach (Ctrl+b d) → Claude 자동 재개 → Stop hook 다시 발화
 - pending 24h 초과 시 자동 cancel (Telegram + `agent-cancelled` 라벨)
 
@@ -721,6 +841,17 @@ Cancel: GitHub 이슈에 'agent-cancelled' 라벨 부착
 ### 14.5 GPU (opt-in)
 - 워커 설정에 `gpu: true`, 컨테이너에 `--gpus=all`
 - 큐 메시지에 `requires_gpu: true` 매칭
+
+### 14.6 컨테이너 시작 오버헤드 최적화
+
+Agent View/background sessions 로 컨테이너 하나 안에 여러 Claude 세션을 몰아넣는 방식은 기본 전략으로 사용하지 않음. 컨테이너 수는 줄지만 stage 별 권한, account lease, 네트워크 격리, worktree 회복, pending/cleanup 판정이 Claude 내부 supervisor 로 분산되어 운영 불확실성이 커진다.
+
+오버헤드 최적화는 Overmind 통제권을 유지하는 방식으로 단계적 적용:
+- Agent image pre-pull 및 레이어 최적화
+- worker-local build cache (`node_modules`, `target`, `.next`, `dist`) 유지
+- 같은 job 의 다음 stage 를 가능하면 같은 worker 에 배치하는 worker affinity
+- idle 상태의 pre-warmed container pool (opt-in): 컨테이너 격리와 lane 단위 state ownership 은 유지하되 spawn latency 만 줄임
+- 장기 실험 옵션: 같은 job 의 plan→execute→verify 를 하나의 컨테이너에서 이어가는 mode. 단, stage 별 account diversity/lease/권한 분리가 약해지므로 기본값 금지
 
 ---
 
@@ -771,6 +902,7 @@ projects:
     visibility: private                 # private 강제 (public repo 차단)
     volume_path: /srv/overmind/projects/p1
     default_branch: main
+    workflow_file: "OVERMIND_WORKFLOW.md"
     test_command: "pnpm test"
     overlays: [node_modules, .next, dist]
     triage:
@@ -786,6 +918,9 @@ projects:
         completed: "agent-completed"
         cancelled: "agent-cancelled"
     max_concurrent_jobs: 2
+    workflow_reload:
+      enabled: true
+      invalid_reload: keep_last_good     # keep_last_good | block_dispatch
 
 policies:
   grace_window_seconds: 120
@@ -818,8 +953,9 @@ RABBITMQ_PASSWORD=...
 
 ### 15.3 Hot-reload
 
-- **Hot-reloadable**: workers, accounts, projects, policies (SIGHUP)
+- **Hot-reloadable**: workers, accounts, projects, policies (SIGHUP), project `OVERMIND_WORKFLOW.md` future dispatch/retry policy
 - **Restart-required**: master.bind_addr, nfs_export, rabbitmq_url, database_url
+- invalid workflow reload 는 프로세스를 죽이지 않고 last-known-good workflow 를 유지하며 신규 dispatch 를 차단하거나 설정된 정책에 따라 keep-last-good 으로 운영
 
 ---
 
@@ -833,7 +969,12 @@ RABBITMQ_PASSWORD=...
 - 마스터: config 로더, SSH bootstrap 오케스트레이터, RabbitMQ + NFS server, Docker registry:2
 - 워커 데몬 (Rust): heartbeat publisher, 컨테이너 spawner
 - 부트스트랩 스크립트 (Ubuntu only)
-- **검증**: `overmind submit-test-job` → 워커가 hello-world 컨테이너 실행 → heartbeat 흐름 확인
+- Worker container spawner 는 Phase 1 의 hello-world 만 실행하더라도 env vars, bind mounts, user/group, `--init`, resource limits, deterministic lane-local directory 를 받을 수 있는 구조
+- **검증**:
+  - `overmind submit-test-job --worker local` → 로컬 워커가 hello-world 컨테이너 실행 → exit/status/heartbeat 흐름 확인
+  - `overmind submit-test-job --worker ssh://worker-01` → SSH 워커에 동일 작업 실행
+  - CI/로컬 smoke 에서는 docker compose 로 disposable SSH worker 2대를 띄워 실제 SSH transport 를 검증
+  - Fresh Ubuntu VM smoke 는 별도 manual gate 로 유지
 
 ### Phase 2 — AFK Agent Cluster (4-6주, 4 sub-milestones)
 
@@ -841,8 +982,11 @@ RABBITMQ_PASSWORD=...
 
 **2a — Single-Account Pipeline (1-2주)**
 - 인증/프로젝트 볼륨 + worktree NFS 마운트
+- repo-owned `OVERMIND_WORKFLOW.md` load/validate/render + last-known-good reload
+- GitHub `## Overmind Workpad` 단일 댓글 생성/갱신
 - Agent 컨테이너 이미지 (Claude+Codex+표준 플러그인)
-- tmux + Claude PID 1, 외부 슈퍼바이저
+- tmux + Claude 세션 호스팅, Claude Code 호환 tmux 설정(`allow-passthrough`, `extended-keys`, `xterm*:extkeys`), PID 1 init(`--init`/tini), 외부 슈퍼바이저
+- Agent View/background sessions/agent teams 기본 비활성화. 한 lane 은 정확히 하나의 primary Claude Code 세션만 호스팅
 - 3 phase group 큐 + skill chain 슈퍼바이저 (영문 prompt)
 - self-hosted runner 수동 셋업
 - 수동 ready-for-agent → Plan/Execute/Verify → PR
@@ -856,6 +1000,7 @@ RABBITMQ_PASSWORD=...
 
 **2c — Recovery + Pending (1-1.5주)**
 - Lane 상태 머신 + 2-tier heartbeat
+- Job claim 상태(`claimed`/`running`/`retry_queued`/`released`) + reconciliation-first dispatch loop
 - Grace window same-worker 회복
 - Zero-loss 재개
 - Pending 감지 + Telegram attach 가이드
@@ -864,6 +1009,7 @@ RABBITMQ_PASSWORD=...
 - macOS 부트스트랩 분기
 - 자원 격리 (cgroups, tmpfs, 디스크 quota)
 - LRU 빌드 캐시 청소
+- 컨테이너 시작 오버헤드 측정 및 pre-warmed container pool feasibility 검증
 
 ### Phase 3 — Triage Automation + Multi-Project (1-2주)
 
@@ -877,6 +1023,8 @@ RABBITMQ_PASSWORD=...
 ### Phase 4 — Operational Polish (시간 무제한)
 
 - 웹 대시보드
+- Agent View UX 를 참고한 lane 목록/peek/reply/attach/stop/respawn TUI 또는 dashboard
+- 컨테이너 warm pool 정식화 (Phase 2d 측정 결과가 유효할 경우)
 - Telegram 양방향 명령
 - Prometheus 메트릭
 - GPU opt-in
@@ -902,8 +1050,9 @@ control.cleanup           # 마스터 → 워커 cleanup 명령
 
 ```
 .overmind/
-├── job.json                    # job_id, account_history, retry_count (master 발행 시 생성)
+├── job.json                    # job_id, claim_state, account_history, retry_count (master 발행 시 생성)
 ├── issue.json                  # GitHub 이슈 페이로드 전체
+├── workflow.json               # 렌더링에 사용된 OVERMIND_WORKFLOW.md config snapshot
 ├── agent-brief.md              # /triage 가 생성한 Agent Brief 코멘트 (contract)
 ├── plan.md                     # Plan group 산출물
 ├── plan-review.md              # adversarial-review verdict + critique
@@ -957,6 +1106,12 @@ control.cleanup           # 마스터 → 워커 cleanup 명령
 | R4 | 컨테이너 PID 1 zombie reap (post-review) | `tini` 또는 `--init` 으로 init 의 reap 의무 수행, tmux 는 자식으로 |
 | R5 | Bind mount 명세 명확화 (post-review) | overlayfs 아님 — Docker bind mount 의 inner-on-outer layering 으로 NFS worktree + worker-local node_modules 결합 |
 | R6 | UID/GID 일관성 (post-review) | overmind 사용자 UID/GID = 1000 고정 (Linux), 컨테이너 `--user 1000:1000`, NFS export 소유자 1000:1000, 부트스트랩이 검증 |
+| R7 | Claude Code tmux 호환성 (post-review) | agent image 가 tmux passthrough/extkeys 설정을 포함하고, attach UX 는 Shift+Enter fallback 및 Telegram/state.json authoritative 원칙을 명시 |
+| R8 | Claude Agent View / agent teams 경계 (post-review) | Overmind 가 세션/lane/job 의 authoritative scheduler. Claude Agent View/background sessions/agent teams 는 기본 비활성화하고, UX 패턴만 dashboard/TUI 에 차용 |
+| R9 | 컨테이너 오버헤드 최적화 방향 (post-review) | 컨테이너 통합 대신 image pre-pull, worker-local cache, worker affinity, pre-warmed container pool 로 spawn latency 를 줄임 |
+| R10 | Repo-owned workflow contract (Symphony review) | 프로젝트별 prompt/runtime/hook/validation 정책은 `OVERMIND_WORKFLOW.md` 에 versioning 하고 strict template validation + last-known-good reload 를 적용 |
+| R11 | Reconciliation-first scheduler (Symphony review) | 신규 dispatch 전에 running job 의 GitHub 상태와 claim 상태를 먼저 reconcile 하여 terminal/cancelled/ineligible 작업을 중지 |
+| R12 | Single Workpad comment (Symphony review) | GitHub 이슈당 단일 `## Overmind Workpad` 댓글을 progress/handoff source of truth 로 사용하고 중복 진행 댓글을 만들지 않음 |
 
 ---
 

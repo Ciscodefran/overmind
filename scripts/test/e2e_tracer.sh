@@ -5,13 +5,12 @@
 # prerequisites are loud preflight failures, never silent skips.
 #
 # See docs/superpowers/specs/2026-05-13-phase-1-slice-2-tracer-bullet.md §10.2.
+# shellcheck disable=SC2317
 set -Eeuo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'
 
 # ===== Globals =====
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SUITE_RAND="$(date +%s)-$$"
 WORK_DIR="$(mktemp -d -t overmind-e2e.XXXXXX)"
 WORKER_PIDS=()

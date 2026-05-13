@@ -330,6 +330,17 @@ async fn scp_file(
     Ok(())
 }
 
+/// Scan captured stderr lines (typically streamed from `worker-bootstrap.sh`)
+/// for the last line beginning with `[STEP] ` and return the text after the
+/// prefix. Returns `None` when no `[STEP]` line is present.
+fn find_last_step(captured: &[String]) -> Option<String> {
+    captured
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("[STEP] "))
+        .map(|l| l.trim_start_matches("[STEP] ").to_string())
+}
+
 async fn run_remote_script(
     identity: &Path,
     ssh_user: &str,
@@ -338,7 +349,7 @@ async fn run_remote_script(
     positional: &[&str],
 ) -> Result<ExitCode, BootstrapError> {
     use std::process::Stdio;
-    use tokio::io::{AsyncWriteExt as _, BufReader, AsyncBufReadExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.arg("-i").arg(identity)
@@ -358,27 +369,39 @@ async fn run_remote_script(
     stdin.write_all(script_text.as_bytes()).await?;
     drop(stdin);
 
-    // Stream stderr line-by-line to our own stderr (preserves [STEP]/[ERR]
-    // markers). Capture lines to memory so we can tail-grep for the last
-    // [STEP] on failure.
+    let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_reader = BufReader::new(stderr);
-    let mut lines = stderr_reader.lines();
-    let mut captured = Vec::<String>::new();
-    while let Some(line) = lines.next_line().await? {
-        eprintln!("{line}");
-        captured.push(line);
-    }
+
+    // Forward stdout verbatim to the master's own stdout. Required for the
+    // bash script's step-11 `bootstrap OK worker=...` summary to reach the
+    // operator and the E2E harness's stdout assertions.
+    let stdout_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            println!("{line}");
+        }
+    });
+
+    // Stream stderr line-by-line to our own stderr AND capture for last-
+    // [STEP] tail-grep on failure.
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut captured = Vec::<String>::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}");
+            captured.push(line);
+        }
+        captured
+    });
 
     let status = child.wait().await?;
+    let _ = stdout_task.await;
+    let captured = stderr_task.await.unwrap_or_default();
+
     if status.success() {
         return Ok(ExitCode::from(0));
     }
-    let last_step = captured
-        .iter()
-        .rev()
-        .find(|l| l.starts_with("[STEP] "))
-        .map(|l| l.trim_start_matches("[STEP] ").to_string());
+    let last_step = find_last_step(&captured);
     Err(BootstrapError::RemoteStepFailure {
         worker_id: positional.first().copied().unwrap_or("?").to_string(),
         last_step,
@@ -471,5 +494,36 @@ mod tests {
         let want = include_str!("../tests/fixtures/overmind-worker.rendered");
         let got = render_unit_template("worker-test", "amqp://broker:5672").unwrap();
         assert_eq!(got, want, "rendered output drifted from golden fixture");
+    }
+
+    #[test]
+    fn find_last_step_picks_most_recent_step_line() {
+        let lines = vec![
+            "[STEP] 02 apt-install".to_string(),
+            "[INFO] 02 apt-install: installing: docker.io".to_string(),
+            "[STEP] 05 install-worker-binary".to_string(),
+            "[ERR] 05 install-worker-binary: scp'd binary missing at /tmp/x".to_string(),
+        ];
+        let got = find_last_step(&lines);
+        assert_eq!(got.as_deref(), Some("05 install-worker-binary"));
+    }
+
+    #[test]
+    fn find_last_step_returns_none_when_no_step_lines() {
+        let lines = vec![
+            "[INFO] random info".to_string(),
+            "[ERR] something failed".to_string(),
+        ];
+        assert!(find_last_step(&lines).is_none());
+    }
+
+    #[test]
+    fn find_last_step_ignores_non_step_prefixes() {
+        let lines = vec![
+            "[STEP] 00 preflight".to_string(),
+            "[SKIP] 02 apt-install: all packages present".to_string(),
+            "[INFO] 04 var-overmind-layout: done".to_string(),
+        ];
+        assert_eq!(find_last_step(&lines).as_deref(), Some("00 preflight"));
     }
 }

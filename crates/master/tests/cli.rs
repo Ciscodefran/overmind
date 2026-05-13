@@ -131,6 +131,11 @@ fn submit_test_job_with_extra_arg_exits_two() {
         "expected exit 2 when extra positional arg, got {:?}",
         out.status
     );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("worker-id") || stderr.contains("usage"),
+        "stderr should mention worker-id or usage, got: {stderr:?}"
+    );
 }
 
 #[test]

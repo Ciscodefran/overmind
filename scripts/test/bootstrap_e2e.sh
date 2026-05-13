@@ -155,5 +155,98 @@ container_sha=$(container_exec sha256sum /usr/local/bin/overmind-worker | awk '{
   || fail "case 1: installed binary sha mismatch (master=$master_sha worker=$container_sha)"
 ok "case 1 passed"
 
-log "case 1 complete; further cases land in Task 15 (re-run, bin-changed, unit-changed)"
+# ===== Helper: capture MainPID from systemctl show =====
+container_main_pid() {
+  container_exec systemctl show -p MainPID --value overmind-worker.service | tr -d '\r'
+}
+
+# ===== Case 2: re-run no-op =====
+log "case 2: re-run no-op"
+case1_main_pid=$(container_main_pid)
+case2_stdout="$WORK_DIR/case2.stdout"
+case2_stderr="$WORK_DIR/case2.stderr"
+set +e
+run_bootstrap_worker "$case2_stdout" "$case2_stderr"
+case2_exit=$?
+set -e
+[[ "$case2_exit" -eq 0 ]] || fail "case 2: exit=$case2_exit
+--- stderr ---
+$(cat "$case2_stderr")"
+grep -Eq "bin_changed=0 unit_changed=0" "$case2_stdout" \
+  || fail "case 2: expected 'bin_changed=0 unit_changed=0', stdout:
+$(cat "$case2_stdout")"
+case2_main_pid=$(container_main_pid)
+[[ "$case1_main_pid" == "$case2_main_pid" ]] \
+  || fail "case 2: MainPID changed ($case1_main_pid -> $case2_main_pid); service was restarted unexpectedly"
+ok "case 2 passed (MainPID unchanged: $case2_main_pid)"
+
+# ===== Case 3: binary changed =====
+log "case 3: binary changed → service restarts"
+real_bin=/usr/local/bin/overmind-worker
+backup_bin="$WORK_DIR/overmind-worker.real"
+fake_bin="$WORK_DIR/overmind-worker.fake"
+sudo cp "$real_bin" "$backup_bin"
+# Build a bytewise-different binary that still execs cleanly: append a
+# harmless byte. Modern Linux ELF loaders ignore appended bytes outside
+# the program headers, so the resulting file boots the same code path
+# but has a different sha256.
+cp "$backup_bin" "$fake_bin"
+printf 'X' >>"$fake_bin"
+sudo install -m 0755 "$fake_bin" "$real_bin"
+case3_stdout="$WORK_DIR/case3.stdout"
+case3_stderr="$WORK_DIR/case3.stderr"
+set +e
+run_bootstrap_worker "$case3_stdout" "$case3_stderr"
+case3_exit=$?
+set -e
+# Restore the real binary regardless of test outcome.
+sudo install -m 0755 "$backup_bin" "$real_bin"
+[[ "$case3_exit" -eq 0 ]] || fail "case 3: exit=$case3_exit
+--- stderr ---
+$(cat "$case3_stderr")"
+grep -Eq "bin_changed=1" "$case3_stdout" \
+  || fail "case 3: expected 'bin_changed=1', stdout:
+$(cat "$case3_stdout")"
+case3_main_pid=$(container_main_pid)
+[[ "$case2_main_pid" != "$case3_main_pid" ]] \
+  || fail "case 3: MainPID unchanged ($case2_main_pid); restart did not happen"
+ok "case 3 passed (MainPID $case2_main_pid -> $case3_main_pid)"
+
+# Bring the container's installed binary back into sync with the
+# now-restored master binary so subsequent cases compare against the
+# real binary.
+log "case 3: re-bootstrap to re-sync container binary"
+case3b_stdout="$WORK_DIR/case3b.stdout"
+case3b_stderr="$WORK_DIR/case3b.stderr"
+set +e
+run_bootstrap_worker "$case3b_stdout" "$case3b_stderr"
+case3b_exit=$?
+set -e
+[[ "$case3b_exit" -eq 0 ]] || fail "case 3b: resync exit=$case3b_exit
+$(cat "$case3b_stderr")"
+
+# ===== Case 4: unit changed =====
+log "case 4: unit changed → service restarts"
+container_exec rm -f /etc/systemd/system/overmind-worker.service
+case4_stdout="$WORK_DIR/case4.stdout"
+case4_stderr="$WORK_DIR/case4.stderr"
+case4_pre_pid=$(container_main_pid)
+set +e
+run_bootstrap_worker "$case4_stdout" "$case4_stderr"
+case4_exit=$?
+set -e
+[[ "$case4_exit" -eq 0 ]] || fail "case 4: exit=$case4_exit
+--- stderr ---
+$(cat "$case4_stderr")"
+grep -Eq "unit_changed=1" "$case4_stdout" \
+  || fail "case 4: expected 'unit_changed=1', stdout:
+$(cat "$case4_stdout")"
+case4_post_pid=$(container_main_pid)
+[[ "$case4_pre_pid" != "$case4_post_pid" ]] \
+  || fail "case 4: MainPID unchanged after unit replace"
+container_exec systemctl is-active --quiet overmind-worker.service \
+  || fail "case 4: service not active after restart"
+ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
+
+log "cases 1-4 complete; cases 5/6/7 land in Task 16"
 exit 0

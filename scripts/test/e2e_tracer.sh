@@ -79,9 +79,55 @@ wait_for_log_line() {
 }
 
 run_submit() {
-  local worker_id=$1 stdout_file=$2 stderr_file=$3
-  shift 3
-  "$overmind_bin" submit-test-job "$worker_id" "$@" >"$stdout_file" 2>"$stderr_file"
+  local config=$1 worker_id=$2 stdout_file=$3 stderr_file=$4
+  shift 4
+  "$overmind_bin" --config "$config" submit-test-job "$worker_id" "$@" >"$stdout_file" 2>"$stderr_file"
+}
+
+# Write a temp config naming a single worker, return its path.
+write_case_config() {
+  local worker_id=$1 path
+  path="$WORK_DIR/$(basename "$worker_id").config.yaml"
+  cat >"$path" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ${worker_id}
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+EOF
+  printf '%s' "$path"
+}
+
+# Write a temp config that contains a placeholder worker but NOT the
+# given id — used by Case 4 to prove fast-fail when an id is absent.
+write_case_config_without() {
+  local missing_id=$1 path placeholder
+  placeholder="present-${missing_id}"
+  path="$WORK_DIR/no-${missing_id}.config.yaml"
+  cat >"$path" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ${placeholder}
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+EOF
+  printf '%s' "$path"
 }
 
 # ===== Case 1: happy path =====
@@ -91,6 +137,7 @@ case1_worker_log="$WORK_DIR/case1-worker.log"
 case1_master_stderr="$WORK_DIR/case1-master.stderr"
 case1_master_stdout="$WORK_DIR/case1-master.stdout"
 case1_pid=$(start_worker "$case1_id" "$case1_worker_log")
+case1_config=$(write_case_config "$case1_id")
 
 # Wait until the worker has declared its queue (consumer is registered).
 end=$((SECONDS + 10))
@@ -104,7 +151,7 @@ rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.
   || fail "case 1: worker did not register as consumer within 10 s"
 
 set +e
-run_submit "$case1_id" "$case1_master_stdout" "$case1_master_stderr"
+run_submit "$case1_config" "$case1_id" "$case1_master_stdout" "$case1_master_stderr"
 case1_exit=$?
 set -e
 
@@ -131,9 +178,10 @@ log "case 2: unroutable"
 case2_id="worker-e2e-ghost-$SUITE_RAND"
 case2_stderr="$WORK_DIR/case2-master.stderr"
 case2_stdout="$WORK_DIR/case2-master.stdout"
+case2_config=$(write_case_config "$case2_id")
 case2_start=$SECONDS
 set +e
-run_submit "$case2_id" "$case2_stdout" "$case2_stderr"
+run_submit "$case2_config" "$case2_id" "$case2_stdout" "$case2_stderr"
 case2_exit=$?
 set -e
 case2_dur=$((SECONDS - case2_start))
@@ -153,6 +201,7 @@ case3_worker_log="$WORK_DIR/case3-worker.log"
 case3_master_stderr="$WORK_DIR/case3-master.stderr"
 case3_master_stdout="$WORK_DIR/case3-master.stdout"
 case3_pid=$(start_worker "$case3_id" "$case3_worker_log")
+case3_config=$(write_case_config "$case3_id")
 
 end=$((SECONDS + 10))
 while (( SECONDS < end )); do
@@ -166,7 +215,7 @@ rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.
 
 case3_start=$SECONDS
 set +e
-OVERMIND_TEST_CMD='["sleep","10"]' run_submit "$case3_id" "$case3_master_stdout" "$case3_master_stderr" &
+OVERMIND_TEST_CMD='["sleep","10"]' run_submit "$case3_config" "$case3_id" "$case3_master_stdout" "$case3_master_stderr" &
 case3_master_pid=$!
 set -e
 
@@ -190,6 +239,28 @@ case3_dur=$((SECONDS - case3_start))
 grep -Eq "timed out" "$case3_master_stderr" || fail "case 3: master stderr missing 'timed out'. got:
 $(cat "$case3_master_stderr")"
 ok "case 3 passed (${case3_dur}s, exit=${case3_exit})"
+
+# ===== Case 4: unknown worker-id fast-fails before AMQP =====
+log "case 4: unknown worker-id fast-fail"
+case4_missing_id="worker-e2e-ghost-${SUITE_RAND}"
+case4_config=$(write_case_config_without "$case4_missing_id")
+case4_stderr="$WORK_DIR/case4-master.stderr"
+case4_stdout="$WORK_DIR/case4-master.stdout"
+case4_start=$SECONDS
+set +e
+run_submit "$case4_config" "$case4_missing_id" "$case4_stdout" "$case4_stderr"
+case4_exit=$?
+set -e
+case4_dur=$((SECONDS - case4_start))
+
+[[ "$case4_exit" -eq 1 ]] || fail "case 4: expected exit 1, got ${case4_exit}"
+# $SECONDS has 1-second resolution; the new code path completes in
+# under a second wall-clock, so 0 or 1 here is correct.
+(( case4_dur <= 2 )) || fail "case 4: took ${case4_dur}s (expected ≤ 2 s)"
+grep -Eq "unknown worker-id" "$case4_stderr" \
+  || fail "case 4: master stderr missing 'unknown worker-id'. got:
+$(cat "$case4_stderr")"
+ok "case 4 passed (${case4_dur}s, exit=${case4_exit})"
 
 log "all cases passed"
 exit 0

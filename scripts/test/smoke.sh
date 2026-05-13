@@ -61,17 +61,41 @@ check "overmind-worker on PATH"        'test -x /usr/local/bin/overmind-worker'
 # docker group. This preserves the privilege boundary install.sh sets up.
 # May take up to ~30 s on first run if busybox:latest still needs pulling.
 live_ping() {
-  local worker_id worker_log stdout_file stderr_file
+  local worker_id worker_log stdout_file stderr_file config_file
   local worker_pid=""
   local exit_code=0
   worker_id="smoke-ping-$$-$(date +%s)"
   worker_log="$(mktemp -t overmind-smoke-worker.XXXXXX)"
   stdout_file="$(mktemp -t overmind-smoke-out.XXXXXX)"
   stderr_file="$(mktemp -t overmind-smoke-err.XXXXXX)"
+  config_file="$(mktemp -t overmind-smoke-config.XXXXXX.yaml)"
 
-  # SC2024: redirect is intentionally evaluated by root so the child
-  # (overmind) inherits an already-open fd into /tmp. The file ends up
-  # owned by root; overmind only needs the fd, not write access.
+  cat >"$config_file" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ${worker_id}
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+EOF
+  # The 'overmind' user has to read this file from its own process.
+  chmod a+r "$config_file"
+
+  # Positive smoke check: status loads + validates the temp config.
+  if ! sudo -u overmind /usr/local/bin/overmind --config "$config_file" status >/dev/null 2>"$stderr_file"; then
+    printf 'live_ping: status failed against tmp config\n--- stderr ---\n' >&2
+    cat "$stderr_file" >&2
+    rm -f "$worker_log" "$stdout_file" "$stderr_file" "$config_file"
+    return 1
+  fi
+
   # shellcheck disable=SC2024
   sudo -u overmind /usr/local/bin/overmind-worker --id "$worker_id" \
     >"$worker_log" 2>&1 &
@@ -94,7 +118,7 @@ live_ping() {
   else
     set +e
     # shellcheck disable=SC2024
-    sudo -u overmind /usr/local/bin/overmind submit-test-job "$worker_id" \
+    sudo -u overmind /usr/local/bin/overmind --config "$config_file" submit-test-job "$worker_id" \
       >"$stdout_file" 2>"$stderr_file"
     exit_code=$?
     set -e
@@ -118,7 +142,7 @@ live_ping() {
   if command -v rabbitmqctl >/dev/null 2>&1; then
     rabbitmqctl delete_queue "test.jobs.${worker_id}" >/dev/null 2>&1 || true
   fi
-  rm -f "$worker_log" "$stdout_file" "$stderr_file"
+  rm -f "$worker_log" "$stdout_file" "$stderr_file" "$config_file"
 
   return "$exit_code"
 }

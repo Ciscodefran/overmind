@@ -1,4 +1,31 @@
+use std::io::Write as _;
 use std::process::Command;
+use std::time::Instant;
+
+use tempfile::NamedTempFile;
+
+fn write_tmp_config(body: &str) -> NamedTempFile {
+    let mut f = NamedTempFile::new().expect("tmp file");
+    f.write_all(body.as_bytes()).expect("write");
+    f
+}
+
+const MINIMAL_CONFIG: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
 
 fn bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_overmind"))
@@ -92,9 +119,10 @@ fn unknown_subcommand_exits_two_with_error_on_stderr() {
         out.status
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    // clap derive emits "unrecognized subcommand 'bogus'".
     assert!(
-        stderr.contains("unknown subcommand"),
-        "stderr should mention 'unknown subcommand', got: {stderr:?}"
+        stderr.contains("unrecognized subcommand"),
+        "stderr should mention 'unrecognized subcommand', got: {stderr:?}"
     );
     assert!(
         stderr.contains("bogus"),
@@ -132,9 +160,10 @@ fn submit_test_job_with_extra_arg_exits_two() {
         out.status
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    // clap derive emits "unexpected argument 'extra' found".
     assert!(
-        stderr.contains("worker-id") || stderr.contains("usage"),
-        "stderr should mention worker-id or usage, got: {stderr:?}"
+        stderr.contains("unexpected argument") || stderr.contains("worker-id"),
+        "stderr should mention extra-arg failure, got: {stderr:?}"
     );
 }
 
@@ -147,4 +176,139 @@ fn help_mentions_submit_test_job() {
         stdout.contains("submit-test-job"),
         "--help should list submit-test-job, got: {stdout:?}"
     );
+}
+
+#[test]
+fn status_prints_yaml_and_exits_0() {
+    let f = write_tmp_config(MINIMAL_CONFIG);
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "expected exit 0, got {:?}; stderr={}", out.status,
+        String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("worker-01"), "stdout did not contain worker-01: {stdout}");
+    assert!(stdout.contains("rabbitmq_url"), "stdout did not look like YAML: {stdout}");
+}
+
+#[test]
+fn status_missing_file_exits_2() {
+    let path = "/tmp/overmind-status-missing-9b8c-1234.yaml";
+    let out = Command::new(bin())
+        .args(["--config", path, "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "expected exit 2, got {:?}", out.status);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(path), "stderr should mention path, got: {stderr}");
+    assert!(stderr.contains("failed to read") || stderr.contains("No such file"),
+        "stderr should describe the io error, got: {stderr}");
+}
+
+#[test]
+fn status_malformed_yaml_exits_2() {
+    let f = write_tmp_config("not: valid: yaml::\n  - [oops");
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("failed to parse"), "stderr should describe parse error, got: {stderr}");
+}
+
+#[test]
+fn help_mentions_config() {
+    let out = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("--config"), "--help should list --config, got: {stdout}");
+}
+
+#[test]
+fn submit_test_job_unknown_worker_id_exits_1_fast() {
+    let f = write_tmp_config(MINIMAL_CONFIG);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1), "expected exit 1, got {:?}; stderr={}",
+        out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown worker-id 'ghost'"),
+        "stderr should name the missing worker, got: {stderr}");
+    assert!(stderr.contains(f.path().to_str().unwrap()),
+        "stderr should name the config path, got: {stderr}");
+}
+
+#[test]
+fn submit_test_job_disabled_worker_exits_1_fast() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ghost
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("worker 'ghost' is disabled"),
+        "stderr should report the disabled worker, got: {stderr}");
+}
+
+#[test]
+fn submit_test_job_ignores_rabbitmq_env_var() {
+    // Regression test for the silent-divergence failure mode that drove
+    // the env-override removal. The config points at a port nothing is
+    // listening on; the env var points at a poison URL. The connect
+    // attempt MUST target the config URL.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://127.0.0.1:1"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let f = write_tmp_config(body);
+    let out = Command::new(bin())
+        .env("OVERMIND_RABBITMQ_URL", "amqp://poison-broker-must-not-be-used:5672")
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "worker-01"])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("127.0.0.1:1"),
+        "stderr should reveal the config URL was used, got: {stderr}");
+    assert!(!stderr.contains("poison-broker-must-not-be-used"),
+        "stderr leaked the env var URL — env override is still active: {stderr}");
 }

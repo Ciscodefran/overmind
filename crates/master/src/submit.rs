@@ -1,9 +1,9 @@
 //! Master-side `submit-test-job` flow — spec §6.
 
 use crate::amqp::{
-    channel_has_unroutable_returns, declare_reply_queue, publish_job_mandatory, resolve_amqp_url,
-    AmqpClient, AMQP_URL_ENV,
+    channel_has_unroutable_returns, declare_reply_queue, publish_job_mandatory, AmqpClient,
 };
+use crate::config::MasterConfig;
 use crate::protocol::{Job, JobResult, JobStatus};
 use anyhow::{Context, Result};
 use chrono::{SecondsFormat, Utc};
@@ -63,9 +63,34 @@ fn now_unix_secs() -> u64 {
 }
 
 /// Master-side flow. Returns the ExitCode that `main()` should
-/// propagate.
-pub async fn submit_test_job(worker_id: &str) -> ExitCode {
-    match submit_test_job_inner(worker_id).await {
+/// propagate. `config_path` is included in unknown/disabled error
+/// messages so stderr names the file at fault.
+pub async fn submit_test_job(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &std::path::Path,
+) -> ExitCode {
+    // Pre-AMQP fast-fail: unknown / disabled worker → exit 1 without any
+    // broker connection. Spec §8 step 3.
+    let worker = match cfg.find_worker(worker_id) {
+        None => {
+            tracing::error!(
+                "unknown worker-id '{worker_id}' in {}",
+                config_path.display()
+            );
+            return ExitCode::from(1);
+        }
+        Some(w) => w,
+    };
+    if !worker.enabled {
+        tracing::error!(
+            "worker '{worker_id}' is disabled in {}",
+            config_path.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url).await {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("submit failed: {e:#}");
@@ -74,15 +99,14 @@ pub async fn submit_test_job(worker_id: &str) -> ExitCode {
     }
 }
 
-async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
+async fn submit_test_job_inner(worker_id: &str, amqp_url: &str) -> Result<ExitCode> {
     let start = Instant::now();
     let job_id = Uuid::new_v4().to_string();
-    let amqp_url = resolve_amqp_url(std::env::var(AMQP_URL_ENV).ok().as_deref());
 
     let cmd = effective_cmd(std::env::var(TEST_CMD_ENV).ok().as_deref())
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let client = AmqpClient::connect(&amqp_url).await?;
+    let client = AmqpClient::connect(amqp_url).await?;
     // `open_channel` enables publisher confirms — required for the
     // mandatory-returns detection we do after publishing.
     let channel = client.open_channel().await?;

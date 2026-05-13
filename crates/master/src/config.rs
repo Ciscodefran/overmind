@@ -1,0 +1,608 @@
+//! Master configuration loader — PRD §15.1 (Phase 1 subset).
+//!
+//! Only the `master` and `workers` sections are recognized in Phase 1.
+//! See `docs/superpowers/specs/2026-05-13-phase-1-slice-3-yaml-config.md`.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Compile-time default path used by the `--config` CLI flag and shown in
+/// `--help`.
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/overmind/config.yaml";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasterConfig {
+    pub master: MasterSection,
+    pub workers: Vec<WorkerEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MasterSection {
+    pub bind_addr: String,
+    pub rabbitmq_url: String,
+    pub database_url: String,
+    pub docker_registry: String,
+    pub nfs_export: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerEntry {
+    pub id: String,
+    pub host: String,
+    pub ssh_user: String,
+    pub os: WorkerOs,
+    pub max_lanes: u32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerOs {
+    Ubuntu,
+    Macos,
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error, PathBuf),
+    Parse(serde_yml::Error, PathBuf),
+    Validate(String, PathBuf),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e, p) => {
+                write!(f, "error: failed to read {}: {e}", p.display())
+            }
+            ConfigError::Parse(e, p) => {
+                write!(f, "error: failed to parse {}: {e}", p.display())
+            }
+            ConfigError::Validate(msg, p) => {
+                write!(f, "error: invalid config {}: {msg}", p.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::Io(e, _) => Some(e),
+            ConfigError::Parse(e, _) => Some(e),
+            ConfigError::Validate(_, _) => None,
+        }
+    }
+}
+
+/// Read and parse the master config at `path`. Does NOT run `validate()`;
+/// callers compose the two steps. `load_from_path` is the convenience
+/// wrapper that does both and is what `main.rs` calls.
+pub fn read_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
+    let bytes = std::fs::read(path).map_err(|e| ConfigError::Io(e, path.to_path_buf()))?;
+    let cfg: MasterConfig = serde_yml::from_slice(&bytes)
+        .map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
+    Ok(cfg)
+}
+
+/// Read, parse, and validate the master config at `path`. This is the
+/// entry point used by the CLI.
+pub fn load_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
+    let cfg = read_from_path(path)?;
+    validate(&cfg, path)?;
+    Ok(cfg)
+}
+
+/// Post-deserialize validation. See spec §12.
+pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
+    let to_err = |msg: String| ConfigError::Validate(msg, path.to_path_buf());
+
+    let master_fields = [
+        ("bind_addr", &cfg.master.bind_addr),
+        ("rabbitmq_url", &cfg.master.rabbitmq_url),
+        ("database_url", &cfg.master.database_url),
+        ("docker_registry", &cfg.master.docker_registry),
+        ("nfs_export", &cfg.master.nfs_export),
+    ];
+    for (name, value) in master_fields {
+        if value.trim().is_empty() {
+            return Err(to_err(format!("master.{name} is empty")));
+        }
+    }
+
+    let mut seen = std::collections::HashSet::<&str>::new();
+    for (idx, w) in cfg.workers.iter().enumerate() {
+        if w.id.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].id is empty")));
+        }
+        if w.host.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].host is empty")));
+        }
+        if w.ssh_user.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].ssh_user is empty")));
+        }
+        if w.max_lanes == 0 {
+            return Err(to_err(format!(
+                "workers[{idx}] '{}' has max_lanes=0",
+                w.id
+            )));
+        }
+        if !seen.insert(w.id.as_str()) {
+            return Err(to_err(format!("duplicate worker id '{}'", w.id)));
+        }
+    }
+    Ok(())
+}
+
+impl MasterConfig {
+    pub fn find_worker(&self, id: &str) -> Option<&WorkerEntry> {
+        self.workers.iter().find(|w| w.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL_VALID: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+
+    #[test]
+    fn minimal_valid_config_parses() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse minimal");
+        assert_eq!(cfg.master.rabbitmq_url, "amqp://localhost:5672");
+        assert_eq!(cfg.workers.len(), 1);
+        assert_eq!(cfg.workers[0].id, "worker-01");
+        assert_eq!(cfg.workers[0].os, WorkerOs::Ubuntu);
+        assert_eq!(cfg.workers[0].max_lanes, 1);
+        assert!(cfg.workers[0].enabled);
+    }
+
+    const UNKNOWN_TOP_LEVEL: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+notifications:
+  telegram: {}
+"#;
+
+    const UNKNOWN_MASTER_FIELD: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  bogus_field: "x"
+workers: []
+"#;
+
+    const UNKNOWN_WORKER_FIELD_LANE_RESOURCES: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+    lane_resources:
+      cpus: "2"
+"#;
+
+    #[test]
+    fn unknown_top_level_field_rejected() {
+        let err = serde_yml::from_str::<MasterConfig>(UNKNOWN_TOP_LEVEL).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("notifications"),
+            "expected error mentioning 'notifications', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_master_field_rejected() {
+        let err = serde_yml::from_str::<MasterConfig>(UNKNOWN_MASTER_FIELD).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bogus_field"),
+            "expected error mentioning 'bogus_field', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_worker_field_rejected() {
+        let err =
+            serde_yml::from_str::<MasterConfig>(UNKNOWN_WORKER_FIELD_LANE_RESOURCES).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lane_resources"),
+            "expected error mentioning 'lane_resources', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn os_ubuntu_and_macos_both_accepted() {
+        let yaml = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-02
+    host: b
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: true
+"#;
+        let cfg: MasterConfig = serde_yml::from_str(yaml).expect("parse");
+        assert_eq!(cfg.workers[0].os, WorkerOs::Ubuntu);
+        assert_eq!(cfg.workers[1].os, WorkerOs::Macos);
+    }
+
+    #[test]
+    fn unknown_os_variant_rejected() {
+        let yaml = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: freebsd
+    max_lanes: 1
+    enabled: true
+"#;
+        let err = serde_yml::from_str::<MasterConfig>(yaml).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("freebsd") || msg.contains("variant"),
+            "expected error mentioning 'freebsd' or 'variant', got: {msg}"
+        );
+    }
+
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn write_tmp_yaml(body: &str) -> NamedTempFile {
+        let mut f = NamedTempFile::new().expect("tmp file");
+        f.write_all(body.as_bytes()).expect("write");
+        f
+    }
+
+    #[test]
+    fn load_missing_file_returns_io_error() {
+        let path = std::path::Path::new("/tmp/overmind-config-does-not-exist.yaml.does-not-exist");
+        let err = load_from_path(path).unwrap_err();
+        match err {
+            ConfigError::Io(_, p) => assert_eq!(p, path),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_malformed_yaml_returns_parse_error() {
+        let f = write_tmp_yaml("not: valid: yaml::\n  - [oops");
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Parse(_, p) => assert_eq!(p, f.path()),
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_missing_required_field_returns_parse_error() {
+        // rabbitmq_url is missing
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Parse(inner, _) => {
+                assert!(
+                    inner.to_string().contains("rabbitmq_url"),
+                    "expected missing-field error mentioning 'rabbitmq_url', got: {inner}"
+                );
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_worker_id_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-01
+    host: b
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, p) => {
+                assert_eq!(p, f.path());
+                assert!(
+                    msg.contains("duplicate worker id 'worker-01'"),
+                    "expected duplicate-id message, got: {msg}"
+                );
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    fn body_with_master_field(field: &str, value: &str) -> String {
+        // Replace the named master field's value with `value`.
+        let mut out = String::from(
+            r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#,
+        );
+        // crude but sufficient: replace `field: "<old>"` with `field: "<value>"`.
+        let needle_prefix = format!("  {field}: \"");
+        let start = out
+            .find(&needle_prefix)
+            .unwrap_or_else(|| panic!("field '{field}' not found in template"));
+        let value_start = start + needle_prefix.len();
+        let value_end = out[value_start..].find('"').unwrap() + value_start;
+        out.replace_range(value_start..value_end, value);
+        out
+    }
+
+    #[test]
+    fn empty_master_rabbitmq_url_rejected() {
+        let body = body_with_master_field("rabbitmq_url", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.rabbitmq_url is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_master_bind_addr_rejected() {
+        let body = body_with_master_field("bind_addr", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.bind_addr is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whitespace_only_master_field_rejected() {
+        let body = body_with_master_field("rabbitmq_url", "   ");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.rabbitmq_url is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_id_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ""
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].id is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_host_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: ""
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].host is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_ssh_user_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: ""
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].ssh_user is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_lanes_zero_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 0
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("workers[0] 'worker-01' has max_lanes=0"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn find_worker_returns_some_for_present_id() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        let w = cfg.find_worker("worker-01").expect("worker-01 present");
+        assert_eq!(w.host, "localhost");
+    }
+
+    #[test]
+    fn find_worker_returns_none_for_absent_id() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        assert!(cfg.find_worker("ghost").is_none());
+    }
+
+    #[test]
+    fn enabled_false_worker_passes_validation() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+        let f = write_tmp_yaml(body);
+        let cfg = load_from_path(f.path()).expect("disabled workers are valid");
+        assert!(!cfg.workers[0].enabled);
+    }
+}

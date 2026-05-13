@@ -15,6 +15,12 @@ WORKER_HOST="127.0.0.1"
 WORKER_SSH_USER="overmind"
 WORKER_SSH_PORT="2222"
 WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
+# When the script is invoked by root (the typical case on a Slice-1
+# host), mktemp -d makes WORK_DIR mode 0700 root:root, which blocks the
+# subsequent `sudo -u overmind --config "$WORK_DIR/..."` reads from
+# traversing it. Make the directory world-traversable; individual files
+# inside get their own `chmod a+r` as they are created.
+chmod 0755 "$WORK_DIR"
 CONFIG_FILE="$WORK_DIR/config.yaml"
 SSH_CONFIG=/home/overmind/.ssh/config
 SSH_CONFIG_BACKUP=""
@@ -348,8 +354,12 @@ sudo -u overmind "$overmind_bin" \
 case5_exit=$?
 set -e
 
-# Restore the alias for subsequent cases.
+# Restore the alias for subsequent cases. The backup may pre-date the
+# port-2222 alias added by ensure_ssh_port_alias (e.g. on a clean host
+# where the original config was empty), so re-run the alias setup to
+# guarantee Cases 6-7 still resolve 127.0.0.1 to port 2222.
 sudo -u overmind cp "$SSH_CONFIG_BACKUP" "$SSH_CONFIG"
+ensure_ssh_port_alias
 sudo -u overmind docker rm -f "$case5_container" >/dev/null 2>&1 || true
 
 [[ "$case5_exit" -eq 1 ]] || fail "case 5: expected exit 1, got $case5_exit

@@ -24,14 +24,14 @@ fn no_args_exits_nonzero_and_mentions_id() {
 }
 
 #[test]
-fn help_flag_lists_id_and_rabbitmq_url() {
+fn help_flag_lists_id_and_master_amqp() {
     let out = Command::new(bin()).arg("--help").output().unwrap();
     assert!(out.status.success(), "--help should exit 0");
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("--id"), "--help should mention --id, got: {stdout}");
     assert!(
-        stdout.contains("--rabbitmq-url"),
-        "--help should mention --rabbitmq-url, got: {stdout}"
+        stdout.contains("--master-amqp"),
+        "--help should mention --master-amqp, got: {stdout}"
     );
 }
 

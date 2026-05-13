@@ -19,10 +19,10 @@ struct Cli {
     #[arg(long, value_name = "ID")]
     id: String,
 
-    /// Override the AMQP URL. Falls back to the `OVERMIND_RABBITMQ_URL`
-    /// env var, then to `amqp://localhost:5672`.
-    #[arg(long, value_name = "URL")]
-    rabbitmq_url: Option<String>,
+    /// Master broker URL (AMQP). Falls back to the
+    /// `OVERMIND_RABBITMQ_URL` env var, then to `amqp://localhost:5672`.
+    #[arg(long = "master-amqp", value_name = "URL")]
+    master_amqp: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 }
 
 async fn async_main(cli: Cli) -> ExitCode {
-    let amqp_url = if let Some(u) = cli.rabbitmq_url {
+    let amqp_url = if let Some(u) = cli.master_amqp {
         u
     } else if let Ok(env_u) = std::env::var(overmind::amqp::AMQP_URL_ENV) {
         overmind::amqp::resolve_amqp_url(Some(&env_u))

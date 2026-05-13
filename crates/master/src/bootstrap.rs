@@ -129,4 +129,52 @@ mod tests {
         assert!(s.contains("Slice 4 supports Ubuntu only"), "{s}");
         assert!(s.contains("mac-01"), "{s}");
     }
+
+    #[test]
+    fn render_unit_template_substitutes_placeholders() {
+        let out = render_unit_template("worker-01", "amqp://m:5672").unwrap();
+        assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
+        assert!(!out.contains("__OVERMIND_MASTER_AMQP__"), "marker leaked: {out}");
+        assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
+        assert!(out.contains("--master-amqp amqp://m:5672"), "missing amqp substitution: {out}");
+    }
+
+    #[test]
+    fn render_unit_template_rejects_unsubstituted_marker() {
+        let template = "Foo=__OVERMIND_WORKER_ID__\nBar=__OVERMIND_LEFTOVER__\n";
+        let err = render_unit_template_from(template, "wid", "url").unwrap_err();
+        let s = format!("{err}");
+        assert!(s.contains("__OVERMIND_LEFTOVER__"), "{s}");
+    }
+
+    #[test]
+    fn render_unit_template_escapes_percent_in_amqp() {
+        let out = render_unit_template("worker-01", "amqp://u:p@h:5672/%2f").unwrap();
+        assert!(
+            out.contains("--master-amqp amqp://u:p@h:5672/%%2f"),
+            "expected %%2f (systemd-escaped), got: {out}"
+        );
+        let execstart = out.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        for w in execstart.as_bytes().windows(2) {
+            if w[0] == b'%' && w[1].is_ascii_alphabetic() {
+                panic!("unescaped systemd specifier '%{}' in: {execstart}", w[1] as char);
+            }
+        }
+    }
+
+    #[test]
+    fn render_unit_template_passes_through_amqp_without_percent_unchanged() {
+        let out = render_unit_template("worker-01", "amqp://localhost:5672").unwrap();
+        assert!(
+            out.contains("--master-amqp amqp://localhost:5672"),
+            "expected literal pass-through, got: {out}"
+        );
+    }
+
+    #[test]
+    fn render_unit_template_matches_vendored_file() {
+        let want = include_str!("../tests/fixtures/overmind-worker.rendered");
+        let got = render_unit_template("worker-test", "amqp://broker:5672").unwrap();
+        assert_eq!(got, want, "rendered output drifted from golden fixture");
+    }
 }

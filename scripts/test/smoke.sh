@@ -29,6 +29,7 @@ check "docker active"                 'systemctl is-active --quiet docker'
 check "overmind user exists"          'getent passwd overmind >/dev/null'
 check "overmind group exists"         'getent group  overmind >/dev/null'
 check "/home/overmind owned"          'test "$(stat -c "%U:%G" /home/overmind)" = "overmind:overmind"'
+check "overmind in docker group"      'id -nG overmind | tr " " "\n" | grep -qx docker'
 
 # --- service directories ---
 check "/srv/overmind owner+mode"      'test "$(stat -c "%U:%G %a" /srv/overmind)" = "overmind:overmind 750"'

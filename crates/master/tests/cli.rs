@@ -101,3 +101,45 @@ fn unknown_subcommand_exits_two_with_error_on_stderr() {
         "stderr should mention the bad subcommand name, got: {stderr:?}"
     );
 }
+
+
+#[test]
+fn submit_test_job_without_worker_id_exits_two() {
+    let out = Command::new(bin()).arg("submit-test-job").output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 when worker-id missing, got {:?}",
+        out.status
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("worker-id") || stderr.contains("usage"),
+        "stderr should mention worker-id or usage, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn submit_test_job_with_extra_arg_exits_two() {
+    let out = Command::new(bin())
+        .args(["submit-test-job", "worker-01", "extra"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 when extra positional arg, got {:?}",
+        out.status
+    );
+}
+
+#[test]
+fn help_mentions_submit_test_job() {
+    let out = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("submit-test-job"),
+        "--help should list submit-test-job, got: {stdout:?}"
+    );
+}

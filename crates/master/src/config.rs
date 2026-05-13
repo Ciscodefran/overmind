@@ -125,6 +125,12 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         if w.ssh_user.trim().is_empty() {
             return Err(to_err(format!("workers[{idx}].ssh_user is empty")));
         }
+        if w.max_lanes == 0 {
+            return Err(to_err(format!(
+                "workers[{idx}] '{}' has max_lanes=0",
+                w.id
+            )));
+        }
         if !seen.insert(w.id.as_str()) {
             return Err(to_err(format!("duplicate worker id '{}'", w.id)));
         }

@@ -122,6 +122,8 @@ async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
     };
     let payload = serde_json::to_vec(&job).context("serializing job payload")?;
 
+    let deadline = Instant::now() + SUBMIT_TIMEOUT;
+
     publish_job_mandatory(
         &channel,
         worker_id,
@@ -142,7 +144,6 @@ async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
         return Ok(ExitCode::from(1));
     }
 
-    let deadline = Instant::now() + SUBMIT_TIMEOUT;
     let exit = loop {
         tokio::select! {
             biased;
@@ -162,9 +163,9 @@ async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
                     HandleReply::Done(code) => break code,
                     HandleReply::WrongCorrelation => {
                         // Ack and keep waiting until the deadline.
-                        let _ = delivery
-                            .ack(BasicAckOptions::default())
-                            .await;
+                        if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+                            tracing::warn!("ack failed for wrong-correlation delivery: {e}");
+                        }
                         continue;
                     }
                 }
@@ -209,7 +210,9 @@ async fn handle_reply(
         );
         return HandleReply::WrongCorrelation;
     }
-    let _ = delivery.ack(BasicAckOptions::default()).await;
+    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+        tracing::warn!("ack failed for matched delivery {job_id}: {e}");
+    }
     let elapsed_ms = start.elapsed().as_millis();
     let result: JobResult = match serde_json::from_slice(&delivery.data) {
         Ok(r) => r,

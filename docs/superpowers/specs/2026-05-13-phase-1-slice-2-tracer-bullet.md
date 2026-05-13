@@ -1,0 +1,377 @@
+# Phase 1 / Slice 2 — Tracer Bullet Design
+
+**Status:** Approved (brainstorming complete)
+**Issue:** [#2 — Phase 1 / Slice 2: Tracer bullet — master submits hello, worker spawns container, reports done](https://github.com/Ciscodefran/overmind/issues/2)
+**Parent:** PRD §16 Phase 1 (Cluster Foundation), see `Brainstorming.md`
+**Blocked by:** [#1](https://github.com/Ciscodefran/overmind/issues/1) (closed — Slice 1 master self-install)
+**Authors:** Cisco (jsktec@gmail.com), Claude (Opus 4.7)
+**Date:** 2026-05-13
+
+---
+
+## 1. Goal
+
+Wire the thinnest possible end-to-end path through the master ↔ worker control plane. On a host where Slice 1 is installed, after manually starting `overmind-worker --id worker-01`:
+
+```
+overmind submit-test-job worker-01
+  → master publishes a Job to RabbitMQ queue test.jobs.worker-01
+  → worker daemon consumes the Job, runs busybox:latest with `echo hello`
+  → worker publishes a JobResult to test.results.<job-id> (the reply queue)
+  → master receives the result, logs round-trip time, exits 0 (≤30 s)
+```
+
+By the time this slice exits, the project has:
+
+- Cargo workspace with **two member crates**: `overmind` (master CLI + protocol/AMQP library) and `overmind-worker` (worker daemon binary).
+- Async stack: tokio + lapin (AMQP) + bollard (Docker).
+- Per-worker durable queues with default-exchange routing.
+- Per-submit exclusive auto-delete reply queues using AMQP `correlation-id` and `reply-to`.
+- `mandatory=true` publish so an unroutable Job fails fast instead of waiting 30 s.
+- Job payload TTL via AMQP per-message `expiration` plus a `deadline_at` field re-checked by the worker.
+- `overmind` system user added to the `docker` group via a Slice 1 installer amendment.
+
+The Slice 1 master daemon (`overmind master`) remains an idle stub; `submit-test-job` is a short-lived CLI command that does not go through the systemd service.
+
+## 2. Non-goals (scope discipline)
+
+- **Config file** (`/etc/overmind/master.yaml`). Slice 3 introduces the YAML loader. All Slice 2 values are hardcoded with env overrides where useful.
+- **SSH worker bootstrap.** Slice 4. Slice 2 ships with a manually-started worker on the same host.
+- **NFS bind-mounts, auth volume, projects volume.** Slice 5+.
+- **Heartbeats, lane lifecycle, job claim state machine.** Slice 6+.
+- **Multiple concurrent jobs per worker (`max_lanes`).** Slice 7+. The worker uses `prefetch=1` and processes one job at a time.
+- **Retry / dead-letter / cooldown logic.** Phase 2.
+- **AMQP user/vhost separation.** Stay on default `guest@localhost`. Auth hardening is Slice 5/6.
+- **Container resource limits, bind mounts, `--init` PID 1, env vars beyond the image's defaults.** Phase 2 wraps these into the agent container.
+- **Persistent master-side job log / SQLite state.** Phase 2.
+- **macOS host support.** Phase 1 is Ubuntu-only.
+- **CI-side end-to-end tests with broker + Docker.** GitHub Actions runs unit + build only; the end-to-end smoke is operator-driven on a real host.
+
+## 3. Architectural decisions
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Rust async stack? | tokio (current stable) + lapin (AMQP) + bollard (Docker SDK). Synchronous alternatives would force a rewrite around Slice 6 when heartbeats, lane state, and concurrency arrive. Abstractions stay thin: three boundaries only — `AmqpClient`, `WorkerRuntime`, `DockerSpawner`. |
+| D2 | Worker-id message routing? | Per-worker durable queue named `test.jobs.<worker-id>`, declared by the worker daemon. Master publishes via the AMQP default exchange (`""`) with routing-key equal to the queue name. Non-existent worker-id → no queue → mandatory return (see D3). |
+| D3 | Detect unroutable jobs? | `mandatory=true` on master publish. RabbitMQ delivers a `basic.return` for unroutable messages; lapin surfaces this via a returned-message handler. Master treats a return as immediate failure (exit 1) instead of waiting for the 30 s timeout. |
+| D4 | Job TTL? | AMQP per-message `expiration` property (milliseconds). Slice 2 default: 30000 ms, matched to the master timeout. Expired messages are dropped by the broker (no dead-letter exchange configured for this slice). |
+| D5 | Late-binding worker pickup? | The Job payload also carries `deadline_at` (RFC3339 UTC). On receipt, the worker re-checks `now > deadline_at`; if expired, it publishes a `status=Expired` JobResult and acks **without** running the container. Defends against clock skew that lets a message slip past AMQP expiration. |
+| D6 | Reply pattern? | Per-submit exclusive auto-delete reply queue `test.results.<job-id>`, declared by master before publishing. Master sets AMQP `reply-to = test.results.<job-id>` and `correlation-id = <job-id>` on the outbound Job. Worker reads `reply-to` from the delivery and publishes the result there with the same correlation-id. Auto-delete cleans the queue up on master disconnect — no orphan queues even on crash. |
+| D7 | Correlation-id format? | `job_id` is UUIDv4, generated by master. Same value in payload `job_id`, AMQP `correlation-id`, and reply-queue name suffix. Master verifies `delivery.properties.correlation_id == job_id` on the reply and ignores mismatches. |
+| D8 | Worker reply publish failure policy? | Log + ack the original Job. Do **not** nack/requeue: the master is already going to time out on its own, and requeue creates a poison-message loop with no consumer that can recover. The worker side of the failure is observable in the worker log; the master side surfaces as a 30 s timeout. |
+| D9 | Docker socket access for the worker? | Slice 1 amendment: add `overmind` to the `docker` group via a new idempotent step in `scripts/install.sh`. The worker daemon connects through `unix:///var/run/docker.sock`. No `sudo`, no custom socket. |
+| D10 | Where does the master daemon fit? | Unchanged from Slice 1 — `overmind master` remains an idle systemd-hosted stub. `submit-test-job` is a one-shot CLI that connects to RabbitMQ directly. Daemon-side state lands in Slice 6. |
+| D11 | Message format? | JSON via serde + serde_json. The payloads are small and human-readable, easing debugging with `rabbitmqctl get_messages`. Versioning / schema migration is a Phase 2 concern. |
+| D12 | Workspace layout for shared types? | Issue mandates "overmind (master CLI + daemon library) and overmind-worker (worker daemon binary)". Realize this by making `crates/master` a mixed bin+lib crate (`[[bin]]` + `[lib]` in the same Cargo.toml). The library exposes `protocol` (types) and `amqp` (lapin wrapper); the worker crate depends on it via `path = "../master"`. No third protocol crate. |
+| D13 | CLI parsing for the worker daemon? | clap v4 (derive). The master CLI keeps its hand-rolled dispatch (only three subcommands so far); switching it to clap is deferred until more flags accumulate. Worker has `--id` plus near-future `--rabbitmq-url`, `--max-lanes`, so clap is the right starting point on that side. |
+
+## 4. Repository layout (post-Slice-2)
+
+```
+overmind/
+├── Brainstorming.md                                  # existing
+├── Cargo.toml                                        # existing, edited: add "crates/worker" to members
+├── Cargo.lock                                        # existing, regenerated
+├── crates/
+│   ├── master/
+│   │   ├── Cargo.toml                                # edited: add [lib], add deps (tokio, lapin, serde, serde_json, uuid, anyhow, tracing, tracing-subscriber, chrono)
+│   │   ├── src/
+│   │   │   ├── lib.rs                                # NEW: pub mod protocol; pub mod amqp;
+│   │   │   ├── protocol.rs                           # NEW: Job, JobResult, JobStatus
+│   │   │   ├── amqp.rs                               # NEW: AmqpClient (lapin thin wrapper)
+│   │   │   ├── main.rs                               # edited: dispatch "submit-test-job", add tokio runtime entry for that subcommand only
+│   │   │   ├── cli.rs                                # existing
+│   │   │   └── submit.rs                             # NEW: submit_test_job() — the master-side flow
+│   │   └── tests/
+│   │       ├── cli.rs                                # edited: add cases for submit-test-job arg parsing + --help
+│   │       └── protocol.rs                           # NEW: serde round-trip for Job + JobResult
+│   └── worker/                                       # NEW crate
+│       ├── Cargo.toml                                # bin "overmind-worker"; deps: overmind (path), tokio, bollard, clap, serde_json, anyhow, tracing, tracing-subscriber, chrono
+│       └── src/
+│           ├── main.rs                               # NEW: clap CLI + tokio main + signal handlers
+│           ├── runtime.rs                            # NEW: WorkerRuntime (consume loop + deadline check + reply publish)
+│           └── docker.rs                             # NEW: DockerSpawner (bollard thin wrapper)
+├── scripts/
+│   ├── install.sh                                    # edited: add idempotent step "docker group" (see §9)
+│   └── test/
+│       ├── smoke.sh                                  # edited: add assertion that overmind ∈ docker group
+│       └── e2e_tracer.sh                             # NEW: gated by OVERMIND_E2E=1, exercises AC #2/#3/#4/#5/#6 against a real broker + Docker
+├── systemd/
+│   └── overmind.service                              # unchanged
+└── docs/superpowers/specs/
+    ├── 2026-05-09-master-self-install-design.md      # existing
+    └── 2026-05-13-phase-1-slice-2-tracer-bullet.md   # this document
+```
+
+**File responsibilities:**
+
+| File | Responsibility |
+|---|---|
+| `Cargo.toml` (workspace) | Add `crates/worker` to `members`. Keep `resolver = "2"`. |
+| `crates/master/Cargo.toml` | Declare `[lib] name = "overmind"` and `[[bin]] name = "overmind"` over the same crate root. Add async stack deps. |
+| `crates/master/src/lib.rs` | `pub mod protocol;` and `pub mod amqp;` — the surface the worker crate imports. Nothing else lives here. |
+| `crates/master/src/protocol.rs` | `Job`, `JobResult`, `JobStatus` enum (`Success` / `Failure` / `Expired`), with serde derives. Single source of truth for the wire format. |
+| `crates/master/src/amqp.rs` | `AmqpClient` — thin wrapper exposing `connect`, `open_channel`, `declare_reply_queue`, `declare_worker_queue`, `publish_job_mandatory`, `consume`, `register_return_handler`. Goal: lapin types do not leak past this module. |
+| `crates/master/src/submit.rs` | `pub async fn submit_test_job(worker_id: &str) -> ExitCode`. The Master-side flow from §6. |
+| `crates/master/src/main.rs` | Add a `submit-test-job` arm that spins a tokio current-thread runtime, awaits `submit_test_job`, returns its ExitCode. `master` arm stays synchronous (idle stub). |
+| `crates/worker/Cargo.toml` | bin `overmind-worker`. `overmind = { path = "../master" }`. Async stack deps. |
+| `crates/worker/src/main.rs` | clap CLI (`--id`, `--rabbitmq-url`), tokio main, tracing subscriber init, SIGTERM/SIGINT handlers, calls `WorkerRuntime::run`. |
+| `crates/worker/src/runtime.rs` | `WorkerRuntime::run(worker_id, amqp_url)` — declare queue, prefetch=1 consume loop, deadline check, DockerSpawner call, JobResult publish, ack. |
+| `crates/worker/src/docker.rs` | `DockerSpawner::run(image, cmd)` — connect to docker.sock, explicit image pull, create+start container, wait for exit, capture container id + exit code, rely on `HostConfig::auto_remove=true` for cleanup. |
+| `scripts/install.sh` (edited) | New idempotent step that runs `usermod -aG docker overmind` only if overmind is not already in the docker group. |
+| `scripts/test/smoke.sh` (edited) | Add `id -nG overmind \| tr ' ' '\n' \| grep -qx docker`. |
+| `scripts/test/e2e_tracer.sh` | Operator-driven E2E gated on `OVERMIND_E2E=1` and broker/docker availability. Asserts AC #2–#6 against real binaries on a real host. |
+
+## 5. Message schema (JSON over AMQP)
+
+### 5.1 `Job` — master → worker
+
+Exchange: `""` (default). Routing key: `test.jobs.<worker_id>`.
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "worker_id": "worker-01",
+  "image": "busybox:latest",
+  "cmd": ["echo", "hello"],
+  "submitted_at": "2026-05-13T10:00:00Z",
+  "deadline_at": "2026-05-13T10:00:30Z",
+  "timeout_ms": 30000
+}
+```
+
+AMQP properties on the publish:
+
+| Property | Value |
+|---|---|
+| `content_type` | `application/json` |
+| `content_encoding` | `utf-8` |
+| `correlation_id` | `<job_id>` |
+| `reply_to` | `test.results.<job_id>` |
+| `expiration` | `"30000"` (string-encoded ms, per AMQP spec) |
+| `delivery_mode` | `2` (persistent) |
+| `timestamp` | publish time (Unix seconds) |
+
+Publish call: `mandatory=true`, `immediate=false`.
+
+### 5.2 `JobResult` — worker → master
+
+Exchange: `""` (default). Routing key: the value of the delivered Job's `reply_to` property.
+
+```json
+{
+  "job_id": "550e8400-e29b-41d4-a716-446655440000",
+  "worker_id": "worker-01",
+  "status": "Success",
+  "exit_code": 0,
+  "container_id": "abcdef0123456789...",
+  "started_at": "2026-05-13T10:00:00.123Z",
+  "ended_at":   "2026-05-13T10:00:00.456Z",
+  "error": null
+}
+```
+
+Field semantics:
+
+- `status`: `"Success"` (container ran, regardless of its exit code), `"Failure"` (Docker error before/around the container — pull failure, daemon error, etc.), `"Expired"` (deadline passed before execution; container never started).
+- `exit_code`: integer when `status == "Success"`; `null` for `Failure` and `Expired`.
+- `container_id`: docker container id when `status == "Success"`; `null` for `Failure` and `Expired`.
+- `started_at` / `ended_at`: present whenever the container actually ran; `null` for `Expired`; for `Failure`, `started_at` is set if the create call succeeded, `ended_at` is the failure timestamp.
+- `error`: human-readable string when `status != "Success"`; `null` otherwise.
+
+AMQP properties: `content_type=application/json`, `correlation_id=<job_id>`, `delivery_mode=1` (transient — the reply queue is auto-delete anyway).
+
+## 6. Master `submit-test-job` flow
+
+```
+overmind submit-test-job <worker-id>
+```
+
+1. **Parse args.** Worker-id empty or absent → exit 2 with usage.
+2. **Generate `job_id` = UUIDv4.** Record `start = Instant::now()`.
+3. **Init tracing subscriber** (env-filter `info` default).
+4. **AMQP connect** to `OVERMIND_RABBITMQ_URL` env (default `amqp://localhost:5672`). Connection error → log + exit 1.
+5. **Open channel.** Register a returned-message handler that pushes onto an mpsc channel.
+6. **Declare reply queue** `test.results.<job_id>` (exclusive, auto-delete, non-durable). Start consuming with `prefetch=1`. Lapin returns a consumer stream.
+7. **Build Job payload** (§5.1). Set `submitted_at = now()`, `deadline_at = now() + 30s`, `timeout_ms = 30000`.
+8. **Publish** to default exchange, routing-key `test.jobs.<worker_id>`, with `mandatory=true` and properties from §5.1.
+9. **Log** `job <job_id> dispatched to <worker_id>` (matches AC #3).
+10. **Compute a single deadline** `deadline = Instant::now() + Duration::from_secs(30)`. Enter a loop that on each iteration races three futures with `tokio::select!`:
+    - The reply consumer's `next()`.
+    - The returned-message mpsc receiver.
+    - `tokio::time::sleep_until(deadline)`.
+
+    The deadline is shared across iterations, so wrong-correlation-id replies cannot extend the overall budget.
+
+11. **Dispatch on whichever finishes first.** Exit outcomes terminate the loop; the wrong-correlation-id case continues it.
+
+    | Outcome | Log | Loop / Exit |
+    |---|---|---|
+    | Returned message (mandatory failure) | `job <id> unroutable: no queue for worker-<id>` | exit 1 |
+    | Reply with `status=Success`, `exit_code=0` | `job <id> done exit=0 in <ms>ms` (AC #3) | exit 0 |
+    | Reply with `status=Success`, `exit_code=N` | `job <id> done exit=N in <ms>ms` | exit 1 |
+    | Reply with `status=Failure` | `job <id> failed: <error> in <ms>ms` | exit 1 |
+    | Reply with `status=Expired` | `job <id> expired before execution in <ms>ms` | exit 1 |
+    | Reply with wrong `correlation_id` | log warning with both ids | ack + continue loop |
+    | `sleep_until(deadline)` wins | `job <id> timed out after 30s waiting for worker-<id>` (AC #5, #6) | exit 1 |
+
+12. Close channel + connection on exit (auto-delete reply queue is reaped by the broker automatically).
+
+Total operations performed by master: one queue declare, one consume start, one publish, one read. No persistence on the master side.
+
+## 7. Worker daemon flow
+
+```
+overmind-worker --id <worker-id> [--rabbitmq-url <url>]
+```
+
+1. **Parse args** (clap derive). `--rabbitmq-url` defaults to `OVERMIND_RABBITMQ_URL` env, then `amqp://localhost:5672`.
+2. **Init tracing subscriber.**
+3. **Install signal handlers** with `tokio::signal::unix` for SIGTERM/SIGINT — set an `AtomicBool` "shutdown requested" flag and signal a watch channel.
+4. **AMQP connect** + open channel + `basic_qos(prefetch=1)`.
+5. **Declare queue** `test.jobs.<worker_id>` (`durable=true`, `exclusive=false`, `auto_delete=false`). Binding is implicit via the default exchange.
+6. **Start consuming.** For each delivery, run the per-job pipeline in a non-spawned async block (sequential — `prefetch=1` enforces serialization):
+
+    ```
+    parse Job from delivery.data
+      └─ parse error  → log "poison message: <err>", basic_ack, continue
+    check deadline:
+      now > deadline_at?
+        → build JobResult { status=Expired, exit_code=None, container_id=None,
+                            started_at=None, ended_at=now,
+                            error="deadline exceeded before execution" }
+        → publish_reply(delivery.reply_to, correlation_id, result)
+        → basic_ack
+        → continue
+    DockerSpawner::run(image, cmd):
+      log "spawned container <docker-id> for job <job_id>"     (AC #4)
+      wait for exit → log "container exited code=<n>"          (AC #4)
+      on bollard error → JobResult { status=Failure, error=msg, started_at, ended_at }
+      on success      → JobResult { status=Success, exit_code, container_id, started_at, ended_at }
+    publish_reply(delivery.reply_to, correlation_id, result):
+      on publish error → log warning, treat as completed (D8)
+    basic_ack
+    ```
+
+7. **Shutdown:** when the watch channel fires, stop pulling new deliveries (drop the consumer), wait for the in-flight pipeline (if any) to finish, close channel + connection, exit 0.
+
+`DockerSpawner` details:
+
+- `Docker::connect_with_unix_defaults` (uses `/var/run/docker.sock`).
+- Explicit `create_image` call (bollard does not auto-pull during `create_container`); image existence check first via `inspect_image`, pull only on `NotFound`.
+- `create_container` with `Config { image, cmd, host_config: Some(HostConfig { auto_remove: Some(true), .. }), .. }`.
+- `start_container`.
+- `wait_container` stream → take first `WaitContainerResponse`, read `status_code`.
+- Return `(container_id, exit_code)`.
+- `auto_remove=true` makes Docker delete the container after exit; if it fails for any reason, the slice does not actively reap. Phase 2 will own real cleanup.
+
+## 8. Error handling matrix
+
+| Scenario | Master behavior | Worker behavior |
+|---|---|---|
+| RabbitMQ down at startup | connect error → log + exit 1 | connect error → log + exit 1 |
+| Worker offline (no queue declared) | `mandatory=true` → `basic.return` → exit 1 immediately | n/a (no worker process) |
+| Worker queue exists but no consumer | message expires after 30 s in the queue; master times out | n/a |
+| Worker killed mid-job | reply never arrives → 30 s timeout → exit 1 (AC #6) | process exits; unacked job remains in queue, will be redelivered when the worker restarts |
+| Docker daemon down | n/a | DockerSpawner fails → `status=Failure` reply + ack |
+| Image pull failure | n/a | `status=Failure` reply + ack |
+| Container exit code != 0 | log `done exit=N in <ms>ms`, exit 1 | `status=Success` reply (exit_code propagated) + ack |
+| Reply publish fails (transient broker issue) | master times out at 30 s → exit 1 | log warning + ack (D8) |
+| Job arrives after deadline | receives `status=Expired` reply → exit 1 | log + Expired reply + ack, no container started (D5) |
+| Job payload fails to deserialize | n/a | log "poison message" + ack + skip |
+| Reply arrives with wrong correlation-id | log warning, keep waiting on consumer | n/a |
+
+## 9. `install.sh` amendment (Slice 1 delta)
+
+Add a new step between current step 06 (`systemctl enable/start rabbitmq+nfs+docker`) and step 07 (`rustup`). The step is idempotent and adds the `overmind` system user to the `docker` group so the worker daemon can talk to `/var/run/docker.sock` without `sudo`.
+
+```bash
+# step 06.5: ensure overmind user is in the docker group (Slice 2 prerequisite)
+is_done_065() {
+    id -nG overmind 2>/dev/null | tr ' ' '\n' | grep -qx docker
+}
+
+step_065() {
+    log "step 06.5: adding overmind to docker group"
+    usermod -aG docker overmind
+}
+```
+
+Wired into the orchestrator the same way as the other 13 steps: `is_done_065 || step_065`.
+
+Smoke test (`scripts/test/smoke.sh`) gains one assertion:
+
+```bash
+id -nG overmind | tr ' ' '\n' | grep -qx docker || fail "overmind is not in docker group"
+```
+
+Note on session refresh: a fresh `usermod -aG` does not affect already-running shells or services. The worker daemon is started manually in Slice 2; the operator simply opens a new login shell or uses `sg docker -c overmind-worker ...`. This is documented in README, not enforced by the installer. SSH bootstrap in Slice 4 will pick up the new group naturally because each SSH session re-reads group membership.
+
+## 10. Testing strategy
+
+### 10.1 Unit tests (CI-runnable, no broker, no Docker)
+
+- `crates/master/tests/protocol.rs` — JSON round-trip for `Job` and `JobResult`; verify `status` enum is tagged correctly (`{"status": "Success", ...}` not `{"status": {"Success": ...}}`); verify `null`-able fields (`exit_code`, `container_id`, `started_at`, `ended_at`, `error`) survive round-trip.
+- `crates/master/tests/cli.rs` — existing tests retained. Add:
+  - `overmind submit-test-job` (no arg) → exit 2.
+  - `overmind submit-test-job worker-01 extra-arg` → exit 2.
+  - `overmind --help` mentions `submit-test-job`.
+
+### 10.2 End-to-end script (gated, operator-driven, real binaries)
+
+Bash script `scripts/test/e2e_tracer.sh`, modeled on Slice 1's `smoke.sh`. Gated on `OVERMIND_E2E=1` and tool availability — skips silently otherwise. Three cases run sequentially against a real RabbitMQ + Docker on the installed host:
+
+1. **Happy path.** Start `overmind-worker --id worker-e2e-<rand>` in the background (tee'd log file). Run `overmind submit-test-job worker-e2e-<rand>`. Assert:
+   - Exit code 0 within 30 s.
+   - Master log contains `job <uuid> dispatched to worker-e2e-<rand>` and `job <uuid> done exit=0 in <N>ms`.
+   - Worker log contains `spawned container <id> for job <uuid>` and `container exited code=0`.
+2. **Unroutable.** No worker started for this case. Run `overmind submit-test-job worker-ghost-<rand>`. Assert exit code 1 in under 2 s (mandatory return is immediate) and stderr contains `unroutable`.
+3. **Worker dies mid-job.** Start worker, submit one job, immediately `kill -KILL` the worker before it can publish a reply. Assert master exits 1 at ~30 s with `timed out` in stderr.
+
+The script uses a unique worker-id suffix per run so concurrent runs / leftover queues don't collide. Cleanup: after each case, `rabbitmqctl delete_queue test.jobs.<worker-id>`. Why bash and not a `tests/*.rs` integration test: workspace-root integration tests don't compose cleanly with cargo's per-crate `CARGO_BIN_EXE_*` discovery, and the AC are all observable from process exit codes + log lines — a domain bash already covers. The unit-level coverage for protocol/CLI parsing stays in cargo (§10.1).
+
+### 10.3 CI (`.github/workflows/ci.yml`)
+
+Current CI runs shellcheck + `cargo build` + `cargo test` + cidr tests. After Slice 2, the cargo steps naturally expand to `--workspace`. Explicit additions:
+
+- `cargo build --workspace --release` (was: master crate only).
+- `cargo test --workspace` (was: master crate only).
+- shellcheck continues to cover `install.sh` and `smoke.sh`.
+- **No broker-backed E2E in CI.** GitHub Actions docker-in-docker for RabbitMQ + busybox would be slow and flaky for the value it provides. The E2E gate is operator-driven, run on a real installed host.
+
+AC #1 (`cargo build --workspace` + `cargo test --workspace` succeed) is satisfied by CI.
+
+## 11. Operational notes
+
+- **Bringing up Slice 2 on a fresh master:**
+  ```
+  sudo ./scripts/install.sh            # adds overmind to docker group via step 06.5
+  sudo -u overmind sg docker -c '/usr/local/bin/overmind-worker --id worker-01'
+  /usr/local/bin/overmind submit-test-job worker-01
+  ```
+  Only the worker process needs `docker` group membership; the master CLI talks to RabbitMQ only. `sg docker -c` forces the spawned `overmind-worker` to pick up the newly-added group without requiring a logout/login on the operator's shell.
+- **Logs**: both binaries use `tracing` with the env-filter default `info`. Operator can override via `RUST_LOG=overmind=debug,overmind_worker=debug`.
+- **Queue inspection while debugging**:
+  ```
+  sudo rabbitmqctl list_queues name messages consumers
+  ```
+  Per-worker job queue should show `consumers=1` while the worker is running. Reply queues are transient and rarely visible.
+
+## 12. Risks / open questions
+
+- **bollard image pull latency.** `busybox:latest` is small (~5 MB) but the first run on a clean host has cold-cache latency. 30 s budget is comfortable on any reasonable home connection; flaky DNS could push it over. Acceptable for Slice 2; Phase 2 will pre-pull images into a warm pool.
+- **`auto_remove=true` race.** If bollard's `wait_container` future drops at the wrong moment, Docker may remove the container before we read the exit code. Mitigation: take the `wait_container` future to completion before relying on `auto_remove`; bollard documents this pattern.
+- **Tokio runtime for a CLI invocation.** Spinning a current-thread runtime for `submit-test-job` is fine; the master `master` subcommand remains synchronous (no tokio in the idle-stub path). Slice 3+ will likely move the master daemon onto tokio too.
+- **Worker crate `name = "overmind-worker"` vs path `crates/worker`.** Matches Slice 1's pattern (`crates/master` with package name `overmind`). No conflict.
+- **`mandatory=true` semantics with quorum queues / mirroring.** Slice 2 uses classic queues; later auth/HA work in Phase 2 may need to revisit this if we switch queue type.
+
+## 13. Acceptance criteria mapping (issue #2)
+
+| AC from issue | How this design satisfies it |
+|---|---|
+| `cargo build --workspace` and `cargo test --workspace` succeed | New `crates/worker` member; both crates build cleanly; CI runs both. §4, §10.3. |
+| `overmind submit-test-job worker-01` exits 0 within 30 s on host with worker | §6 flow, happy path. §10.2 case 1. |
+| Master logs include `job <id> dispatched to worker-01` and `job <id> done exit=0 in <ms>ms` | §6 step 9 + §6 outcome table. §10.2 case 1 asserts the log lines. |
+| Worker logs include `spawned container <docker-id> for job <id>` and `container exited code=0` | §7 pipeline + §10.2 case 1. |
+| Submitting to non-existent worker-id → 30-s timeout, exit 1, no crash | **Stronger than required by design.** `mandatory=true` (D3) makes this case fail immediately (≤2 s), not after 30 s. The AC's "30-s timeout" is satisfied as an upper bound, not as a target. The original AC wording assumes a quieter "silent drop" topology; this design deliberately surfaces the unroutable case earlier for better operator UX. §6 returned-message branch + §10.2 case 2. |
+| Worker killed mid-job → master times out cleanly, clear error | §6 timeout branch + §10.2 case 3. |

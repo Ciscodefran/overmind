@@ -99,13 +99,34 @@ pub fn load_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
 
 /// Post-deserialize validation. See spec §12.
 pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
+    let to_err = |msg: String| ConfigError::Validate(msg, path.to_path_buf());
+
+    let master_fields = [
+        ("bind_addr", &cfg.master.bind_addr),
+        ("rabbitmq_url", &cfg.master.rabbitmq_url),
+        ("database_url", &cfg.master.database_url),
+        ("docker_registry", &cfg.master.docker_registry),
+        ("nfs_export", &cfg.master.nfs_export),
+    ];
+    for (name, value) in master_fields {
+        if value.trim().is_empty() {
+            return Err(to_err(format!("master.{name} is empty")));
+        }
+    }
+
     let mut seen = std::collections::HashSet::<&str>::new();
-    for w in &cfg.workers {
+    for (idx, w) in cfg.workers.iter().enumerate() {
+        if w.id.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].id is empty")));
+        }
+        if w.host.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].host is empty")));
+        }
+        if w.ssh_user.trim().is_empty() {
+            return Err(to_err(format!("workers[{idx}].ssh_user is empty")));
+        }
         if !seen.insert(w.id.as_str()) {
-            return Err(ConfigError::Validate(
-                format!("duplicate worker id '{}'", w.id),
-                path.to_path_buf(),
-            ));
+            return Err(to_err(format!("duplicate worker id '{}'", w.id)));
         }
     }
     Ok(())

@@ -191,6 +191,75 @@ fn default_ssh_identity() -> Result<PathBuf, BootstrapError> {
     Ok(PathBuf::from(home).join(".ssh").join("id_ed25519"))
 }
 
+use crate::config::MasterConfig;
+use std::process::ExitCode;
+
+/// Path to the master-side overmind-worker binary that we scp to the
+/// worker. Hardcoded for Slice 4; a future slice can make it configurable.
+pub const MASTER_WORKER_BIN: &str = "/usr/local/bin/overmind-worker";
+
+/// Master-side entry point for `overmind bootstrap-worker <id>`. Returns
+/// the `ExitCode` `main()` should propagate. Master-side fast-fail (no
+/// SSH attempt) for unknown / disabled / non-Ubuntu / missing-identity /
+/// missing-binary. The actual SSH/scp orchestration is wired in Task 12.
+pub async fn run_bootstrap(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &Path,
+    ssh_identity: Option<&Path>,
+) -> ExitCode {
+    match run_bootstrap_inner(cfg, worker_id, config_path, ssh_identity).await {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_bootstrap_inner(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &Path,
+    ssh_identity: Option<&Path>,
+) -> Result<ExitCode, BootstrapError> {
+    let worker = match cfg.find_worker(worker_id) {
+        None => {
+            return Err(BootstrapError::UnknownWorker {
+                id: worker_id.to_string(),
+                config_path: config_path.to_path_buf(),
+            });
+        }
+        Some(w) => w,
+    };
+    if !worker.enabled {
+        return Err(BootstrapError::DisabledWorker {
+            id: worker_id.to_string(),
+            config_path: config_path.to_path_buf(),
+        });
+    }
+    if worker.os != crate::config::WorkerOs::Ubuntu {
+        return Err(BootstrapError::NonUbuntuConfig {
+            id: worker_id.to_string(),
+            os: worker.os,
+            config_path: config_path.to_path_buf(),
+        });
+    }
+    let _identity = resolve_ssh_identity(ssh_identity)?;
+    let bin_path = PathBuf::from(MASTER_WORKER_BIN);
+    if !bin_path.exists() {
+        return Err(BootstrapError::MasterWorkerBinaryMissing { path: bin_path });
+    }
+    // SSH/scp orchestration is wired in Task 12. For now, return error
+    // for the path that reaches this point so the CLI compiles and the
+    // fast-fail tests assert their exit codes correctly. Operators who
+    // reach this branch will see a follow-up "not yet implemented" line.
+    let _ = worker;
+    Err(BootstrapError::SshIdentityResolutionFailed {
+        reason: "bootstrap-worker SSH/scp orchestration is wired in Task 12 of the Slice 4 plan; this build does not yet execute remote steps".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

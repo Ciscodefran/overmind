@@ -43,6 +43,18 @@ enum Commands {
         #[arg(value_name = "worker-id")]
         worker_id: String,
     },
+    /// Bootstrap an Ubuntu worker over SSH (idempotent). Resolves the
+    /// worker from --config, scps the worker binary and rendered systemd
+    /// unit, and runs scripts/worker-bootstrap.sh remotely.
+    BootstrapWorker {
+        /// Worker id, must be present in the config's workers[]
+        #[arg(value_name = "worker-id")]
+        worker_id: String,
+        /// Override the SSH private key path. Default: the `overmind`
+        /// system user's ~/.ssh/id_ed25519 (resolved via `getent passwd`).
+        #[arg(long = "ssh-identity", value_name = "PATH")]
+        ssh_identity: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -70,6 +82,9 @@ fn main() -> ExitCode {
         Some(Commands::Status) => run_status(&cli.config),
         Some(Commands::SubmitTestJob { worker_id }) => {
             run_submit_test_job(&cli.config, &worker_id)
+        }
+        Some(Commands::BootstrapWorker { worker_id, ssh_identity }) => {
+            run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
         }
     }
 }
@@ -145,4 +160,35 @@ fn install_signal_handlers() {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
     }
+}
+
+fn run_bootstrap_worker(
+    config_path: &std::path::Path,
+    worker_id: &str,
+    ssh_identity: Option<&std::path::Path>,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(overmind::bootstrap::run_bootstrap(
+        &cfg,
+        worker_id,
+        config_path,
+        ssh_identity,
+    ))
 }

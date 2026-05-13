@@ -10,12 +10,14 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/overmind/config.yaml";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MasterConfig {
     pub master: MasterSection,
     pub workers: Vec<WorkerEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MasterSection {
     pub bind_addr: String,
     pub rabbitmq_url: String,
@@ -25,6 +27,7 @@ pub struct MasterSection {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerEntry {
     pub id: String,
     pub host: String,

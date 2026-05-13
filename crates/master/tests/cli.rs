@@ -1,5 +1,6 @@
 use std::io::Write as _;
 use std::process::Command;
+use std::time::Instant;
 
 use tempfile::NamedTempFile;
 
@@ -223,4 +224,91 @@ fn help_mentions_config() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("--config"), "--help should list --config, got: {stdout}");
+}
+
+#[test]
+fn submit_test_job_unknown_worker_id_exits_1_fast() {
+    let f = write_tmp_config(MINIMAL_CONFIG);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1), "expected exit 1, got {:?}; stderr={}",
+        out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown worker-id 'ghost'"),
+        "stderr should name the missing worker, got: {stderr}");
+    assert!(stderr.contains(f.path().to_str().unwrap()),
+        "stderr should name the config path, got: {stderr}");
+}
+
+#[test]
+fn submit_test_job_disabled_worker_exits_1_fast() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ghost
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("worker 'ghost' is disabled"),
+        "stderr should report the disabled worker, got: {stderr}");
+}
+
+#[test]
+fn submit_test_job_ignores_rabbitmq_env_var() {
+    // Regression test for the silent-divergence failure mode that drove
+    // the env-override removal. The config points at a port nothing is
+    // listening on; the env var points at a poison URL. The connect
+    // attempt MUST target the config URL.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://127.0.0.1:1"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let f = write_tmp_config(body);
+    let out = Command::new(bin())
+        .env("OVERMIND_RABBITMQ_URL", "amqp://poison-broker-must-not-be-used:5672")
+        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "worker-01"])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("127.0.0.1:1"),
+        "stderr should reveal the config URL was used, got: {stderr}");
+    assert!(!stderr.contains("poison-broker-must-not-be-used"),
+        "stderr leaked the env var URL — env override is still active: {stderr}");
 }

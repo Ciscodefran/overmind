@@ -46,3 +46,40 @@ fn resolve_ssh_identity_errors_when_flag_path_unreadable() {
         Err(other) => panic!("expected SshIdentityUnreadable or Ok, got {other:?}"),
     }
 }
+
+#[test]
+fn script_does_not_embed_systemd_unit() {
+    // The bash script must NOT contain the unit body — the master renders
+    // the vendored systemd/overmind-worker.service and scp's it. A future
+    // edit re-introducing a heredoc would fail this test on every
+    // `cargo test`, not just under opt-in E2E.
+    let script = include_str!("../../../scripts/worker-bootstrap.sh");
+    let forbidden_markers = [
+        "ExecStart=/usr/local/bin/overmind-worker",
+        "__OVERMIND_WORKER_ID__",
+        "__OVERMIND_MASTER_AMQP__",
+        "WantedBy=multi-user.target",
+    ];
+    for marker in forbidden_markers {
+        assert!(
+            !script.contains(marker),
+            "worker-bootstrap.sh must not embed systemd unit text; found marker '{marker}'.\n\
+             The unit lives in systemd/overmind-worker.service and is rendered by the master.\n\
+             See spec §3 D6, §9, §13.4."
+        );
+    }
+}
+
+#[test]
+fn script_does_not_redirect_into_a_local_unit_file() {
+    // Lexical guard against the obvious "rewrite locally" anti-pattern.
+    let script = include_str!("../../../scripts/worker-bootstrap.sh");
+    let bad_patterns = ["cat > /etc/systemd/system/overmind-worker.service", "cat >overmind-worker.service"];
+    for pat in bad_patterns {
+        assert!(
+            !script.contains(pat),
+            "worker-bootstrap.sh must not render overmind-worker.service locally; \
+             found '{pat}'. The master renders and scp's it (spec §3 D6)."
+        );
+    }
+}

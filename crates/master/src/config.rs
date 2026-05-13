@@ -566,6 +566,19 @@ workers:
     }
 
     #[test]
+    fn find_worker_returns_some_for_present_id() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        let w = cfg.find_worker("worker-01").expect("worker-01 present");
+        assert_eq!(w.host, "localhost");
+    }
+
+    #[test]
+    fn find_worker_returns_none_for_absent_id() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        assert!(cfg.find_worker("ghost").is_none());
+    }
+
+    #[test]
     fn enabled_false_worker_passes_validation() {
         let body = r#"
 master:

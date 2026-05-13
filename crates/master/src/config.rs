@@ -100,7 +100,7 @@ pub fn load_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
 /// Post-deserialize validation. See spec §12. Currently a stub —
 /// upcoming tasks add rules.
 pub fn validate(_cfg: &MasterConfig, _path: &Path) -> Result<(), ConfigError> {
-    todo!("validate is implemented in Tasks 6–8")
+    Ok(())
 }
 
 #[cfg(test)]

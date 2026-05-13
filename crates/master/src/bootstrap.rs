@@ -201,7 +201,7 @@ pub const MASTER_WORKER_BIN: &str = "/usr/local/bin/overmind-worker";
 /// Master-side entry point for `overmind bootstrap-worker <id>`. Returns
 /// the `ExitCode` `main()` should propagate. Master-side fast-fail (no
 /// SSH attempt) for unknown / disabled / non-Ubuntu / missing-identity /
-/// missing-binary. The actual SSH/scp orchestration is wired in Task 12.
+/// missing-binary.
 pub async fn run_bootstrap(
     cfg: &MasterConfig,
     worker_id: &str,
@@ -245,18 +245,144 @@ async fn run_bootstrap_inner(
             config_path: config_path.to_path_buf(),
         });
     }
-    let _identity = resolve_ssh_identity(ssh_identity)?;
+    let identity = resolve_ssh_identity(ssh_identity)?;
     let bin_path = PathBuf::from(MASTER_WORKER_BIN);
     if !bin_path.exists() {
         return Err(BootstrapError::MasterWorkerBinaryMissing { path: bin_path });
     }
-    // SSH/scp orchestration is wired in Task 12. For now, return error
-    // for the path that reaches this point so the CLI compiles and the
-    // fast-fail tests assert their exit codes correctly. Operators who
-    // reach this branch will see a follow-up "not yet implemented" line.
-    let _ = worker;
-    Err(BootstrapError::SshIdentityResolutionFailed {
-        reason: "bootstrap-worker SSH/scp orchestration is wired in Task 12 of the Slice 4 plan; this build does not yet execute remote steps".to_string(),
+
+    // 1. Render the unit in memory.
+    let unit_text = render_unit_template(worker_id, &cfg.master.rabbitmq_url)?;
+    let unit_sha = sha256_hex(unit_text.as_bytes());
+
+    // 2. sha256 the binary.
+    let bin_bytes = std::fs::read(&bin_path)?;
+    let bin_sha = sha256_hex(&bin_bytes);
+
+    // 3. Write the rendered unit to a local temp file so scp can transfer it.
+    let mut unit_tmp = tempfile::NamedTempFile::new()?;
+    use std::io::Write as _;
+    unit_tmp.write_all(unit_text.as_bytes())?;
+    unit_tmp.flush()?;
+
+    // 4. Compute unique remote paths.
+    let pid = std::process::id();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let remote_bin_path = format!("/tmp/overmind-worker.{pid}-{now_ns}");
+    let remote_unit_path = format!("/tmp/overmind-worker.service.{pid}-{now_ns}");
+
+    // 5. scp the binary.
+    scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
+    // 6. scp the rendered unit.
+    scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
+
+    // 7. ssh + pipe the bash script with positional args.
+    let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
+    let exit = run_remote_script(
+        &identity,
+        &worker.ssh_user,
+        &worker.host,
+        script_text,
+        &[worker_id, &bin_sha, &remote_bin_path, &unit_sha, &remote_unit_path],
+    )
+    .await?;
+    Ok(exit)
+}
+
+/// Compute `sha256(bytes)` and return its lowercase hex encoding.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(out.len() * 2);
+    for b in out.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+async fn scp_file(
+    identity: &Path,
+    local: &Path,
+    ssh_user: &str,
+    host: &str,
+    remote_path: &str,
+) -> Result<(), BootstrapError> {
+    let mut cmd = tokio::process::Command::new("scp");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg(local)
+        .arg(format!("{ssh_user}@{host}:{remote_path}"));
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(BootstrapError::ScpFailure {
+            exit_code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn run_remote_script(
+    identity: &Path,
+    ssh_user: &str,
+    host: &str,
+    script_text: &str,
+    positional: &[&str],
+) -> Result<ExitCode, BootstrapError> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncWriteExt as _, BufReader, AsyncBufReadExt as _};
+
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg("-o").arg("ServerAliveInterval=30")
+        .arg(format!("{ssh_user}@{host}"))
+        .arg("bash").arg("-s").arg("--");
+    for arg in positional {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(BootstrapError::from)?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(script_text.as_bytes()).await?;
+    drop(stdin);
+
+    // Stream stderr line-by-line to our own stderr (preserves [STEP]/[ERR]
+    // markers). Capture lines to memory so we can tail-grep for the last
+    // [STEP] on failure.
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_reader = BufReader::new(stderr);
+    let mut lines = stderr_reader.lines();
+    let mut captured = Vec::<String>::new();
+    while let Some(line) = lines.next_line().await? {
+        eprintln!("{line}");
+        captured.push(line);
+    }
+
+    let status = child.wait().await?;
+    if status.success() {
+        return Ok(ExitCode::from(0));
+    }
+    let last_step = captured
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("[STEP] "))
+        .map(|l| l.trim_start_matches("[STEP] ").to_string());
+    Err(BootstrapError::RemoteStepFailure {
+        worker_id: positional.first().copied().unwrap_or("?").to_string(),
+        last_step,
+        exit_code: status.code(),
     })
 }
 

@@ -18,6 +18,15 @@ static STOP: AtomicBool = AtomicBool::new(false);
     disable_help_subcommand = true
 )]
 struct Cli {
+    /// Path to the master config file
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = overmind::config::DEFAULT_CONFIG_PATH,
+        global = true,
+    )]
+    config: std::path::PathBuf,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -26,9 +35,11 @@ struct Cli {
 enum Commands {
     /// Run the master daemon (Slice 1 stub: idle until SIGTERM)
     Master,
+    /// Load and validate the config, then print it as YAML
+    Status,
     /// Publish a test job to the named worker and wait for the reply
     SubmitTestJob {
-        /// Worker id, e.g. `worker-01`
+        /// Worker id, must be present in the config's workers[]
         #[arg(value_name = "worker-id")]
         worker_id: String,
     },
@@ -56,7 +67,28 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Master) => run_master(),
+        Some(Commands::Status) => run_status(&cli.config),
         Some(Commands::SubmitTestJob { worker_id }) => run_submit_test_job(&worker_id),
+    }
+}
+
+fn run_status(path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match serde_yml::to_string(&cfg) {
+        Ok(s) => {
+            print!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: failed to serialize config: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 

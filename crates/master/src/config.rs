@@ -147,4 +147,57 @@ workers:
             "expected error mentioning 'lane_resources', got: {msg}"
         );
     }
+
+    #[test]
+    fn os_ubuntu_and_macos_both_accepted() {
+        let yaml = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-02
+    host: b
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: true
+"#;
+        let cfg: MasterConfig = serde_yml::from_str(yaml).expect("parse");
+        assert_eq!(cfg.workers[0].os, WorkerOs::Ubuntu);
+        assert_eq!(cfg.workers[1].os, WorkerOs::Macos);
+    }
+
+    #[test]
+    fn unknown_os_variant_rejected() {
+        let yaml = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: freebsd
+    max_lanes: 1
+    enabled: true
+"#;
+        let err = serde_yml::from_str::<MasterConfig>(yaml).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("freebsd") || msg.contains("variant"),
+            "expected error mentioning 'freebsd' or 'variant', got: {msg}"
+        );
+    }
 }

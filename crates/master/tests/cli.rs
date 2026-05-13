@@ -1,4 +1,30 @@
+use std::io::Write as _;
 use std::process::Command;
+
+use tempfile::NamedTempFile;
+
+fn write_tmp_config(body: &str) -> NamedTempFile {
+    let mut f = NamedTempFile::new().expect("tmp file");
+    f.write_all(body.as_bytes()).expect("write");
+    f
+}
+
+const MINIMAL_CONFIG: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
 
 fn bin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_overmind"))
@@ -149,4 +175,52 @@ fn help_mentions_submit_test_job() {
         stdout.contains("submit-test-job"),
         "--help should list submit-test-job, got: {stdout:?}"
     );
+}
+
+#[test]
+fn status_prints_yaml_and_exits_0() {
+    let f = write_tmp_config(MINIMAL_CONFIG);
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "expected exit 0, got {:?}; stderr={}", out.status,
+        String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("worker-01"), "stdout did not contain worker-01: {stdout}");
+    assert!(stdout.contains("rabbitmq_url"), "stdout did not look like YAML: {stdout}");
+}
+
+#[test]
+fn status_missing_file_exits_2() {
+    let path = "/tmp/overmind-status-missing-9b8c-1234.yaml";
+    let out = Command::new(bin())
+        .args(["--config", path, "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "expected exit 2, got {:?}", out.status);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(path), "stderr should mention path, got: {stderr}");
+    assert!(stderr.contains("failed to read") || stderr.contains("No such file"),
+        "stderr should describe the io error, got: {stderr}");
+}
+
+#[test]
+fn status_malformed_yaml_exits_2() {
+    let f = write_tmp_config("not: valid: yaml::\n  - [oops");
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("failed to parse"), "stderr should describe parse error, got: {stderr}");
+}
+
+#[test]
+fn help_mentions_config() {
+    let out = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("--config"), "--help should list --config, got: {stdout}");
 }

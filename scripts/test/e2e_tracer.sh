@@ -183,8 +183,8 @@ set -e
 case3_dur=$((SECONDS - case3_start))
 
 [[ "$case3_exit" -ne 0 ]] || fail "case 3: expected non-zero exit, got 0"
-(( case3_dur >= 25 && case3_dur <= 40 )) \
-  || fail "case 3: total duration ${case3_dur}s out of range [25, 40] s"
+(( case3_dur >= 25 && case3_dur <= 35 )) \
+  || fail "case 3: total duration ${case3_dur}s out of range [25, 35] s"
 grep -Eq "timed out" "$case3_master_stderr" || fail "case 3: master stderr missing 'timed out'. got:
 $(cat "$case3_master_stderr")"
 ok "case 3 passed (${case3_dur}s, exit=${case3_exit})"

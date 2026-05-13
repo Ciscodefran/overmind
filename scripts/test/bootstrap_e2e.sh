@@ -248,5 +248,224 @@ container_exec systemctl is-active --quiet overmind-worker.service \
   || fail "case 4: service not active after restart"
 ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
 
-log "cases 1-4 complete; cases 5/6/7 land in Task 16"
+# ===== Case 5: UID mismatch =====
+# We can't trivially mutate UID 1000 inside the existing container
+# (changing the active user's uid mid-flight is hostile). Instead, spin
+# up a sibling Ubuntu container with overmind at UID 1010 and point a
+# second config at it. The first container stays running for Case 7.
+log "case 5: UID mismatch"
+case5_config="$WORK_DIR/case5.config.yaml"
+case5_worker_id="worker-slice4-uid-mismatch"
+case5_container="overmind-slice4-uid-mismatch"
+case5_port=2223
+cat >"$case5_config" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ${case5_worker_id}
+    host: 127.0.0.1
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+EOF
+chmod a+r "$case5_config"
+
+sudo -u overmind docker run -d --rm \
+  --name "$case5_container" \
+  -p "127.0.0.1:${case5_port}:22" \
+  -v "/home/overmind/.ssh/id_ed25519.pub:/seed/id_ed25519.pub:ro" \
+  ubuntu:22.04 \
+  bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends openssh-server sudo ca-certificates
+    # UID 1010 (NOT 1000)
+    groupadd -g 1010 overmind
+    useradd -m -u 1010 -g 1010 -s /bin/bash overmind
+    usermod -aG sudo overmind
+    echo "overmind ALL=(ALL) NOPASSWD: ALL" >/etc/sudoers.d/overmind
+    chmod 0440 /etc/sudoers.d/overmind
+    install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+    cp /seed/id_ed25519.pub /home/overmind/.ssh/authorized_keys
+    chown overmind:overmind /home/overmind/.ssh/authorized_keys
+    chmod 0600 /home/overmind/.ssh/authorized_keys
+    mkdir -p /run/sshd && ssh-keygen -A
+    exec /usr/sbin/sshd -D -e
+  ' >/dev/null
+
+# Add port alias for 127.0.0.1:2223 — temporary override file.
+case5_ssh_alias="$WORK_DIR/ssh-alias-case5"
+cat >"$case5_ssh_alias" <<EOF
+Host 127.0.0.1
+  Port ${case5_port}
+EOF
+sudo -u overmind cp /home/overmind/.ssh/config "$WORK_DIR/ssh-config.bak"
+# SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
+# shellcheck disable=SC2024
+sudo -u overmind tee /home/overmind/.ssh/config >/dev/null <"$case5_ssh_alias"
+
+# Wait for sshd.
+end=$((SECONDS + 60))
+while (( SECONDS < end )); do
+  if sudo -u overmind ssh -i /home/overmind/.ssh/id_ed25519 \
+      -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 \
+      -p "$case5_port" "overmind@127.0.0.1" true 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+
+case5_stdout="$WORK_DIR/case5.stdout"
+case5_stderr="$WORK_DIR/case5.stderr"
+set +e
+# SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
+# shellcheck disable=SC2024
+sudo -u overmind "$overmind_bin" \
+  --config "$case5_config" \
+  bootstrap-worker "$case5_worker_id" \
+  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  >"$case5_stdout" 2>"$case5_stderr"
+case5_exit=$?
+set -e
+
+# Restore the alias for subsequent cases.
+sudo -u overmind cp "$WORK_DIR/ssh-config.bak" /home/overmind/.ssh/config
+sudo -u overmind docker rm -f "$case5_container" >/dev/null 2>&1 || true
+
+[[ "$case5_exit" -eq 1 ]] || fail "case 5: expected exit 1, got $case5_exit
+--- stderr ---
+$(cat "$case5_stderr")"
+grep -Eq "step 01" "$case5_stderr" \
+  || fail "case 5: stderr should mention step 01 uid-check, got:
+$(cat "$case5_stderr")"
+grep -Eq "UID/GID 1000:1000" "$case5_stderr" \
+  || fail "case 5: stderr should mention the 1000:1000 contract, got:
+$(cat "$case5_stderr")"
+ok "case 5 passed (UID mismatch fast-fail before any mutation)"
+
+# ===== Case 6: non-Ubuntu =====
+# Master-side fast-fail (config says os: macos). The script never runs.
+log "case 6: non-Ubuntu (master-side fast-fail)"
+case6_config="$WORK_DIR/case6.config.yaml"
+cat >"$case6_config" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: mac-fake
+    host: 127.0.0.1
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: true
+EOF
+chmod a+r "$case6_config"
+case6_start=$SECONDS
+set +e
+# SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
+# shellcheck disable=SC2024
+sudo -u overmind "$overmind_bin" \
+  --config "$case6_config" bootstrap-worker mac-fake \
+  >"$WORK_DIR/case6.stdout" 2>"$WORK_DIR/case6.stderr"
+case6_exit=$?
+set -e
+case6_dur=$((SECONDS - case6_start))
+[[ "$case6_exit" -eq 1 ]] || fail "case 6: expected exit 1, got $case6_exit"
+(( case6_dur <= 2 )) || fail "case 6: took ${case6_dur}s; expected fast-fail (≤2s)"
+grep -Eq "Slice 4 supports Ubuntu only" "$WORK_DIR/case6.stderr" \
+  || fail "case 6: stderr should mention 'Slice 4 supports Ubuntu only', got:
+$(cat "$WORK_DIR/case6.stderr")"
+ok "case 6 passed (${case6_dur}s)"
+
+# ===== Case 7: submit-test-job round-trip against the bootstrapped worker =====
+# The container from Case 1 is still running; the worker daemon is
+# active. Verifying that the Slice 2/3 tracer flow still works against a
+# bootstrap-installed worker is AC #10.
+#
+# The container needs to reach the master's rabbitmq-server. Since
+# rabbitmq listens on 0.0.0.0:5672 and the compose network maps
+# back to the host, the URL inside the container should be
+# `amqp://host.docker.internal:5672`. We rewrite the config for Case 7
+# accordingly.
+log "case 7: submit-test-job after bootstrap"
+case7_config="$WORK_DIR/case7.config.yaml"
+host_gateway=$(sudo -u overmind docker exec overmind-slice4-worker getent hosts host.docker.internal | awk '{print $1}' || true)
+if [[ -z "$host_gateway" ]]; then
+  # On Linux, host.docker.internal isn't always set; fall back to the
+  # docker0 gateway visible from inside the container.
+  host_gateway=$(sudo -u overmind docker exec overmind-slice4-worker bash -c "ip route | awk '/default/ {print \$3}'")
+fi
+[[ -n "$host_gateway" ]] || fail "case 7: could not resolve host gateway from within container"
+log "case 7: using host gateway $host_gateway for amqp URL"
+cat >"$case7_config" <<EOF
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://${host_gateway}:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ${WORKER_ID}
+    host: ${WORKER_HOST}
+    ssh_user: ${WORKER_SSH_USER}
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+EOF
+chmod a+r "$case7_config"
+# Re-bootstrap with the updated URL so the unit's --master-amqp matches.
+# SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
+# shellcheck disable=SC2024
+sudo -u overmind "$overmind_bin" --config "$case7_config" \
+  bootstrap-worker "$WORKER_ID" \
+  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  >"$WORK_DIR/case7-bootstrap.stdout" 2>"$WORK_DIR/case7-bootstrap.stderr" \
+  || fail "case 7: re-bootstrap with updated AMQP URL failed
+$(cat "$WORK_DIR/case7-bootstrap.stderr")"
+
+# Wait for worker consumer registration.
+end=$((SECONDS + 30))
+while (( SECONDS < end )); do
+  if rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.${WORKER_ID}"; then
+    break
+  fi
+  sleep 1
+done
+rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.${WORKER_ID}" \
+  || fail "case 7: worker did not register as consumer within 30 s"
+
+case7_stdout="$WORK_DIR/case7.stdout"
+case7_stderr="$WORK_DIR/case7.stderr"
+case7_start=$SECONDS
+set +e
+# SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
+# shellcheck disable=SC2024
+sudo -u overmind "$overmind_bin" \
+  --config "$case7_config" submit-test-job "$WORKER_ID" \
+  >"$case7_stdout" 2>"$case7_stderr"
+case7_exit=$?
+set -e
+case7_dur=$((SECONDS - case7_start))
+[[ "$case7_exit" -eq 0 ]] || fail "case 7: submit-test-job exit=$case7_exit (${case7_dur}s)
+--- master stderr ---
+$(cat "$case7_stderr")"
+(( case7_dur <= 30 )) || fail "case 7: took ${case7_dur}s; expected ≤ 30 s"
+grep -Eq "done exit=0" "$case7_stderr" \
+  || fail "case 7: master stderr missing 'done exit=0', got:
+$(cat "$case7_stderr")"
+ok "case 7 passed (${case7_dur}s)"
+
+# Clean up the consumer queue.
+rabbitmqctl delete_queue "test.jobs.${WORKER_ID}" >/dev/null 2>&1 || true
+
+log "all cases passed"
 exit 0

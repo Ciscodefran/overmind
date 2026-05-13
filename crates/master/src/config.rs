@@ -4,6 +4,8 @@
 //! See `docs/superpowers/specs/2026-05-13-phase-1-slice-3-yaml-config.md`.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// Compile-time default path used by the `--config` CLI flag and shown in
 /// `--help`.
@@ -42,6 +44,63 @@ pub struct WorkerEntry {
 pub enum WorkerOs {
     Ubuntu,
     Macos,
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io(std::io::Error, PathBuf),
+    Parse(serde_yml::Error, PathBuf),
+    Validate(String, PathBuf),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io(e, p) => {
+                write!(f, "error: failed to read {}: {e}", p.display())
+            }
+            ConfigError::Parse(e, p) => {
+                write!(f, "error: failed to parse {}: {e}", p.display())
+            }
+            ConfigError::Validate(msg, p) => {
+                write!(f, "error: invalid config {}: {msg}", p.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::Io(e, _) => Some(e),
+            ConfigError::Parse(e, _) => Some(e),
+            ConfigError::Validate(_, _) => None,
+        }
+    }
+}
+
+/// Read and parse the master config at `path`. Does NOT run `validate()`;
+/// callers compose the two steps. `load_from_path` is the convenience
+/// wrapper that does both and is what `main.rs` calls.
+pub fn read_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
+    let bytes = std::fs::read(path).map_err(|e| ConfigError::Io(e, path.to_path_buf()))?;
+    let cfg: MasterConfig = serde_yml::from_slice(&bytes)
+        .map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
+    Ok(cfg)
+}
+
+/// Read, parse, and validate the master config at `path`. This is the
+/// entry point used by the CLI.
+pub fn load_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
+    let cfg = read_from_path(path)?;
+    validate(&cfg, path)?;
+    Ok(cfg)
+}
+
+/// Post-deserialize validation. See spec §12. Currently a stub —
+/// upcoming tasks add rules.
+pub fn validate(_cfg: &MasterConfig, _path: &Path) -> Result<(), ConfigError> {
+    todo!("validate is implemented in Tasks 6–8")
 }
 
 #[cfg(test)]
@@ -199,5 +258,58 @@ workers:
             msg.contains("freebsd") || msg.contains("variant"),
             "expected error mentioning 'freebsd' or 'variant', got: {msg}"
         );
+    }
+
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn write_tmp_yaml(body: &str) -> NamedTempFile {
+        let mut f = NamedTempFile::new().expect("tmp file");
+        f.write_all(body.as_bytes()).expect("write");
+        f
+    }
+
+    #[test]
+    fn load_missing_file_returns_io_error() {
+        let path = std::path::Path::new("/tmp/overmind-config-does-not-exist.yaml.does-not-exist");
+        let err = load_from_path(path).unwrap_err();
+        match err {
+            ConfigError::Io(_, p) => assert_eq!(p, path),
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_malformed_yaml_returns_parse_error() {
+        let f = write_tmp_yaml("not: valid: yaml::\n  - [oops");
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Parse(_, p) => assert_eq!(p, f.path()),
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_missing_required_field_returns_parse_error() {
+        // rabbitmq_url is missing
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Parse(inner, _) => {
+                assert!(
+                    inner.to_string().contains("rabbitmq_url"),
+                    "expected missing-field error mentioning 'rabbitmq_url', got: {inner}"
+                );
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
     }
 }

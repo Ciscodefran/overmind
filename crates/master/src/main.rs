@@ -68,7 +68,9 @@ fn main() -> ExitCode {
         }
         Some(Commands::Master) => run_master(),
         Some(Commands::Status) => run_status(&cli.config),
-        Some(Commands::SubmitTestJob { worker_id }) => run_submit_test_job(&worker_id),
+        Some(Commands::SubmitTestJob { worker_id }) => {
+            run_submit_test_job(&cli.config, &worker_id)
+        }
     }
 }
 
@@ -92,7 +94,14 @@ fn run_status(path: &std::path::Path) -> ExitCode {
     }
 }
 
-fn run_submit_test_job(worker_id: &str) -> ExitCode {
+fn run_submit_test_job(config_path: &std::path::Path, worker_id: &str) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
     init_tracing();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -104,7 +113,7 @@ fn run_submit_test_job(worker_id: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    rt.block_on(overmind::submit::submit_test_job(worker_id))
+    rt.block_on(overmind::submit::submit_test_job(&cfg, worker_id, config_path))
 }
 
 fn init_tracing() {

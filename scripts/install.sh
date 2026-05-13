@@ -254,6 +254,16 @@ step_06_systemd_deps() {
   done
 }
 
+# ===== Step 06.5: docker group (Slice 2 prerequisite) =====
+is_done_06_5() {
+  id -nG overmind 2>/dev/null | tr ' ' '\n' | grep -qx docker
+}
+
+step_06_5_docker_group() {
+  log_info "step 06.5: adding overmind to docker group"
+  usermod -aG docker overmind
+}
+
 # ===== Step 07: Rust toolchain for the overmind user (spec §3 D3) =====
 # CARGO_BIN is set in main() once OVERMIND_HOME is resolved (after step 02).
 
@@ -403,6 +413,7 @@ main() {
   step 04 "ssh-key" step_04_ssh is_done_04
   step 05 "nfs-export" step_05_nfs is_done_05
   step 06 "systemd-deps" step_06_systemd_deps is_done_06
+  step 06.5 "docker-group" step_06_5_docker_group is_done_06_5
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09

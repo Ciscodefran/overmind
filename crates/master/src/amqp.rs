@@ -4,12 +4,9 @@
 
 use anyhow::{Context, Result};
 use lapin::{
-    options::{
-        BasicConsumeOptions, BasicPublishOptions, BasicQosOptions, ConfirmSelectOptions,
-        QueueDeclareOptions,
-    },
+    options::{BasicPublishOptions, ConfirmSelectOptions, QueueDeclareOptions},
     types::FieldTable,
-    BasicProperties, Channel, Connection, ConnectionProperties, Consumer,
+    BasicProperties, Channel, Connection, ConnectionProperties,
 };
 
 /// Default broker URL used by every Slice 2 binary unless overridden.
@@ -113,24 +110,6 @@ pub async fn declare_reply_queue(channel: &Channel, job_id: &str) -> Result<Stri
     Ok(name)
 }
 
-/// Start consuming from a queue with `prefetch=1`. Caller drives the
-/// returned `Consumer` stream.
-pub async fn consume(channel: &Channel, queue: &str, tag: &str) -> Result<Consumer> {
-    channel
-        .basic_qos(1, BasicQosOptions::default())
-        .await
-        .context("setting prefetch=1")?;
-    channel
-        .basic_consume(
-            queue,
-            tag,
-            BasicConsumeOptions::default(),
-            FieldTable::default(),
-        )
-        .await
-        .with_context(|| format!("starting consumer on {queue}"))
-}
-
 /// Publish a job payload with `mandatory=true` and the per-message
 /// AMQP properties from spec §5.1. The default exchange routes by
 /// routing-key == queue-name.
@@ -214,7 +193,3 @@ pub async fn channel_has_unroutable_returns(channel: &Channel) -> Result<bool> {
     Ok(!returned.is_empty())
 }
 
-// `ExchangeKind` is re-exported only because future slices may declare
-// exchanges. Slice 2 uses the default exchange exclusively.
-#[allow(dead_code)]
-pub use lapin::ExchangeKind as ReExportedExchangeKind;

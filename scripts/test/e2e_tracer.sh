@@ -139,7 +139,7 @@ set -e
 case2_dur=$((SECONDS - case2_start))
 
 [[ "$case2_exit" -ne 0 ]] || fail "case 2: expected non-zero exit, got 0"
-(( case2_dur <= 5 )) || fail "case 2: took ${case2_dur}s (expected ≤ 5 s — mandatory return is immediate)"
+(( case2_dur <= 2 )) || fail "case 2: took ${case2_dur}s (expected ≤ 2 s — mandatory return is immediate; spec §10.2)"
 grep -Eq "unroutable" "$case2_stderr" || fail "case 2: master stderr missing 'unroutable'. got:
 $(cat "$case2_stderr")"
 ok "case 2 passed (${case2_dur}s, exit=${case2_exit})"

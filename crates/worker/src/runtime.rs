@@ -2,7 +2,7 @@
 
 use crate::docker::{ContainerOutcome, DockerSpawner};
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use lapin::message::Delivery;
 use lapin::options::BasicAckOptions;
@@ -91,10 +91,6 @@ fn spawn_signal_listener(shutdown_tx: watch::Sender<bool>) -> Result<()> {
     Ok(())
 }
 
-fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 async fn handle_delivery(
     channel: &lapin::Channel,
     spawner: &DockerSpawner,
@@ -136,16 +132,16 @@ async fn handle_delivery(
             exit_code: None,
             container_id: None,
             started_at: None,
-            ended_at: Some(now_rfc3339()),
+            ended_at: Some(overmind::protocol::now_rfc3339()),
             error: Some("deadline exceeded before execution".to_string()),
         };
         publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
         return;
     }
 
-    let started_at = Some(now_rfc3339());
+    let started_at = Some(overmind::protocol::now_rfc3339());
     let outcome: Result<ContainerOutcome> = spawner.run(&job.image, &job.cmd).await;
-    let ended_at = Some(now_rfc3339());
+    let ended_at = Some(overmind::protocol::now_rfc3339());
 
     let result = match outcome {
         Ok(out) => {

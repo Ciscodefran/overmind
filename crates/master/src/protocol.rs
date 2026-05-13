@@ -4,6 +4,7 @@
 //! messages. The struct field order matches the spec in
 //! `docs/superpowers/specs/2026-05-13-phase-1-slice-2-tracer-bullet.md`.
 
+use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,12 @@ pub enum JobStatus {
     Success,
     Failure,
     Expired,
+}
+
+/// RFC3339 UTC timestamp with millisecond precision — the format used
+/// throughout the master/worker wire protocol.
+pub fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

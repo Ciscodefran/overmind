@@ -55,10 +55,6 @@ pub fn effective_cmd(env_value: Option<&str>) -> Result<Vec<String>, String> {
     }
 }
 
-fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -105,7 +101,7 @@ async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
         .await
         .with_context(|| format!("consuming reply queue {reply_queue}"))?;
 
-    let submitted_at = now_rfc3339();
+    let submitted_at = crate::protocol::now_rfc3339();
     let deadline_at = Utc::now()
         .checked_add_signed(chrono::Duration::from_std(SUBMIT_TIMEOUT)?)
         .ok_or_else(|| anyhow::anyhow!("deadline overflow"))?
@@ -134,15 +130,15 @@ async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
         now_unix_secs(),
     )
     .await?;
-    tracing::info!("job {job_id} dispatched to {worker_id}");
 
     // Drain publisher confirms once. Because confirms were enabled on
     // the channel and this is the only publish in flight, a non-empty
     // returns list means the broker bounced the message as unroutable.
     if channel_has_unroutable_returns(&channel).await? {
-        tracing::error!("job {job_id} unroutable: no queue for worker-{worker_id}");
+        tracing::error!("job {job_id} unroutable: no queue for {worker_id}");
         return Ok(ExitCode::from(1));
     }
+    tracing::info!("job {job_id} dispatched to {worker_id}");
 
     let exit = loop {
         tokio::select! {

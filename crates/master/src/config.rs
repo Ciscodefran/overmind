@@ -97,9 +97,17 @@ pub fn load_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
     Ok(cfg)
 }
 
-/// Post-deserialize validation. See spec §12. Currently a stub —
-/// upcoming tasks add rules.
-pub fn validate(_cfg: &MasterConfig, _path: &Path) -> Result<(), ConfigError> {
+/// Post-deserialize validation. See spec §12.
+pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
+    let mut seen = std::collections::HashSet::<&str>::new();
+    for w in &cfg.workers {
+        if !seen.insert(w.id.as_str()) {
+            return Err(ConfigError::Validate(
+                format!("duplicate worker id '{}'", w.id),
+                path.to_path_buf(),
+            ));
+        }
+    }
     Ok(())
 }
 

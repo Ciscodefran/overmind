@@ -1,15 +1,36 @@
-//! Master-side `submit-test-job` flow. Full implementation lives in
-//! Task 8; this task only adds the cmd-env parser so it can be TDD'd
-//! against in isolation.
+//! Master-side `submit-test-job` flow — spec §6.
+
+use crate::amqp::{
+    channel_has_unroutable_returns, declare_reply_queue, publish_job_mandatory, resolve_amqp_url,
+    AmqpClient, AMQP_URL_ENV,
+};
+use crate::protocol::{Job, JobResult, JobStatus};
+use anyhow::{Context, Result};
+use chrono::{SecondsFormat, Utc};
+use futures_util::StreamExt;
+use lapin::message::Delivery;
+use lapin::options::{BasicAckOptions, BasicConsumeOptions};
+use lapin::types::FieldTable;
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 /// Default command run inside the busybox container when the operator
 /// does not override `OVERMIND_TEST_CMD`.
 pub const DEFAULT_CMD: &[&str] = &["echo", "hello"];
+/// Hard-coded image for Slice 2. Configurable in Slice 3.
+pub const DEFAULT_IMAGE: &str = "busybox:latest";
+/// Wall-clock budget for the submit operation, matched to the AMQP
+/// per-message expiration in `publish_job_mandatory`.
+pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Test-only env that overrides the default cmd. Documented in spec §6
+/// step 7 and §12. Not advertised in `--help`.
+pub const TEST_CMD_ENV: &str = "OVERMIND_TEST_CMD";
 
 /// Parse `OVERMIND_TEST_CMD` (a JSON array of strings) into an owned
 /// `Vec<String>`. Returns `Ok(None)` when the env is unset or empty,
 /// `Ok(Some(_))` when it parses cleanly, and `Err(_)` on malformed
-/// input. Test-only surface — see spec §6 step 7 and §12.
+/// input.
 pub fn parse_cmd_env(raw: Option<&str>) -> Result<Option<Vec<String>>, String> {
     match raw {
         None => Ok(None),
@@ -26,11 +47,205 @@ pub fn parse_cmd_env(raw: Option<&str>) -> Result<Option<Vec<String>>, String> {
 }
 
 /// Resolve the effective cmd: env override if present, otherwise the
-/// hard-coded default. Used by `submit_test_job` (Task 8).
+/// hard-coded default.
 pub fn effective_cmd(env_value: Option<&str>) -> Result<Vec<String>, String> {
     match parse_cmd_env(env_value)? {
         Some(v) => Ok(v),
         None => Ok(DEFAULT_CMD.iter().map(|s| (*s).to_string()).collect()),
+    }
+}
+
+fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Master-side flow. Returns the ExitCode that `main()` should
+/// propagate.
+pub async fn submit_test_job(worker_id: &str) -> ExitCode {
+    match submit_test_job_inner(worker_id).await {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::error!("submit failed: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn submit_test_job_inner(worker_id: &str) -> Result<ExitCode> {
+    let start = Instant::now();
+    let job_id = Uuid::new_v4().to_string();
+    let amqp_url = resolve_amqp_url(std::env::var(AMQP_URL_ENV).ok().as_deref());
+
+    let cmd = effective_cmd(std::env::var(TEST_CMD_ENV).ok().as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    let client = AmqpClient::connect(&amqp_url).await?;
+    // `open_channel` enables publisher confirms — required for the
+    // mandatory-returns detection we do after publishing.
+    let channel = client.open_channel().await?;
+
+    let reply_queue = declare_reply_queue(&channel, &job_id).await?;
+
+    // Start consuming the reply queue *before* publishing so we cannot
+    // miss a fast reply.
+    let mut reply_consumer = channel
+        .basic_consume(
+            &reply_queue,
+            &format!("submit-{job_id}"),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .with_context(|| format!("consuming reply queue {reply_queue}"))?;
+
+    let submitted_at = now_rfc3339();
+    let deadline_at = Utc::now()
+        .checked_add_signed(chrono::Duration::from_std(SUBMIT_TIMEOUT)?)
+        .ok_or_else(|| anyhow::anyhow!("deadline overflow"))?
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    let job = Job {
+        job_id: job_id.clone(),
+        worker_id: worker_id.to_string(),
+        image: DEFAULT_IMAGE.to_string(),
+        cmd,
+        submitted_at,
+        deadline_at,
+        timeout_ms: SUBMIT_TIMEOUT.as_millis() as u64,
+    };
+    let payload = serde_json::to_vec(&job).context("serializing job payload")?;
+
+    publish_job_mandatory(
+        &channel,
+        worker_id,
+        &payload,
+        &job_id,
+        &reply_queue,
+        SUBMIT_TIMEOUT.as_millis() as u64,
+        now_unix_secs(),
+    )
+    .await?;
+    tracing::info!("job {job_id} dispatched to {worker_id}");
+
+    // Drain publisher confirms once. Because confirms were enabled on
+    // the channel and this is the only publish in flight, a non-empty
+    // returns list means the broker bounced the message as unroutable.
+    if channel_has_unroutable_returns(&channel).await? {
+        tracing::error!("job {job_id} unroutable: no queue for worker-{worker_id}");
+        return Ok(ExitCode::from(1));
+    }
+
+    let deadline = Instant::now() + SUBMIT_TIMEOUT;
+    let exit = loop {
+        tokio::select! {
+            biased;
+            maybe_delivery = reply_consumer.next() => {
+                let delivery = match maybe_delivery {
+                    Some(Ok(d)) => d,
+                    Some(Err(e)) => {
+                        tracing::error!("reply consumer error: {e}");
+                        break ExitCode::from(1);
+                    }
+                    None => {
+                        tracing::error!("reply consumer stream ended unexpectedly");
+                        break ExitCode::from(1);
+                    }
+                };
+                match handle_reply(&delivery, &job_id, worker_id, start).await {
+                    HandleReply::Done(code) => break code,
+                    HandleReply::WrongCorrelation => {
+                        // Ack and keep waiting until the deadline.
+                        let _ = delivery
+                            .ack(BasicAckOptions::default())
+                            .await;
+                        continue;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline.into()) => {
+                tracing::error!(
+                    "job {job_id} timed out after {}s waiting for worker-{worker_id}",
+                    SUBMIT_TIMEOUT.as_secs()
+                );
+                break ExitCode::from(1);
+            }
+        }
+    };
+
+    drop(reply_consumer);
+    drop(channel);
+    drop(client);
+    Ok(exit)
+}
+
+enum HandleReply {
+    Done(ExitCode),
+    WrongCorrelation,
+}
+
+async fn handle_reply(
+    delivery: &Delivery,
+    job_id: &str,
+    worker_id: &str,
+    start: Instant,
+) -> HandleReply {
+    let correlation_ok = delivery
+        .properties
+        .correlation_id()
+        .as_ref()
+        .map(|s| s.as_str() == job_id)
+        .unwrap_or(false);
+    if !correlation_ok {
+        tracing::warn!(
+            "ignoring reply with mismatched correlation-id (expected {job_id}, got {:?})",
+            delivery.properties.correlation_id()
+        );
+        return HandleReply::WrongCorrelation;
+    }
+    let _ = delivery.ack(BasicAckOptions::default()).await;
+    let elapsed_ms = start.elapsed().as_millis();
+    let result: JobResult = match serde_json::from_slice(&delivery.data) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("job {job_id} got unparseable reply: {e}");
+            return HandleReply::Done(ExitCode::from(1));
+        }
+    };
+    match result.status {
+        JobStatus::Success => match result.exit_code {
+            Some(0) => {
+                tracing::info!("job {job_id} done exit=0 in {elapsed_ms}ms");
+                HandleReply::Done(ExitCode::from(0))
+            }
+            Some(n) => {
+                tracing::info!("job {job_id} done exit={n} in {elapsed_ms}ms");
+                HandleReply::Done(ExitCode::from(1))
+            }
+            None => {
+                tracing::error!(
+                    "job {job_id} success reply missing exit_code (worker {worker_id})"
+                );
+                HandleReply::Done(ExitCode::from(1))
+            }
+        },
+        JobStatus::Failure => {
+            tracing::error!(
+                "job {job_id} failed: {} in {elapsed_ms}ms",
+                result.error.unwrap_or_else(|| "<no error>".to_string())
+            );
+            HandleReply::Done(ExitCode::from(1))
+        }
+        JobStatus::Expired => {
+            tracing::error!("job {job_id} expired before execution in {elapsed_ms}ms");
+            HandleReply::Done(ExitCode::from(1))
+        }
     }
 }
 

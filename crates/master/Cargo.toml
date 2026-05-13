@@ -15,11 +15,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+clap.workspace = true
 futures-util.workspace = true
 lapin.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yml.workspace = true
 tokio.workspace = true
 tokio-executor-trait.workspace = true
 tokio-reactor-trait.workspace = true

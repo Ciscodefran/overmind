@@ -46,9 +46,21 @@ impl DockerSpawner {
         Ok(())
     }
 
-    /// Run `cmd` in a fresh container created from `image`. Returns
-    /// when the container has exited.
-    pub async fn run(&self, image: &str, cmd: &[String]) -> Result<ContainerOutcome> {
+    /// Run `cmd` in a fresh container created from `image`. The
+    /// `on_started` callback is invoked synchronously once the
+    /// container has started (between `start_container` and
+    /// `wait_container`), giving the caller a chance to log the
+    /// container id before the function blocks on the wait future.
+    /// Returns when the container has exited.
+    pub async fn run<F>(
+        &self,
+        image: &str,
+        cmd: &[String],
+        on_started: F,
+    ) -> Result<ContainerOutcome>
+    where
+        F: FnOnce(&str),
+    {
         self.ensure_image(image).await?;
 
         let cmd_vec: Vec<String> = cmd.to_vec();
@@ -69,8 +81,8 @@ impl DockerSpawner {
             .context("creating container")?;
         let container_id = created.id;
 
-        // Start `wait_container` BEFORE `start_container` so we can't
-        // miss a fast exit. bollard documents this pattern.
+        // Subscribe to wait_container BEFORE start_container so we
+        // can't miss a fast exit. bollard documents this pattern.
         let mut wait_stream = self.client.wait_container::<String>(
             &container_id,
             None::<WaitContainerOptions<String>>,
@@ -80,6 +92,11 @@ impl DockerSpawner {
             .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
             .await
             .context("starting container")?;
+
+        // Fire the callback now: the container has started, the
+        // caller can log immediately, and we have not yet awaited the
+        // (potentially long) wait future.
+        on_started(&container_id);
 
         let wait_msg = wait_stream
             .next()

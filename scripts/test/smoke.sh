@@ -53,5 +53,6 @@ check "export has no anonuid=1000"    '! overmind_exports | grep -qE "anonuid=10
 # --- binary ---
 check "binary at /usr/local/bin"      'test -x /usr/local/bin/overmind'
 check "binary --version works"        '/usr/local/bin/overmind --version | grep -q "^overmind "'
+check "overmind-worker on PATH"        'test -x /usr/local/bin/overmind-worker'
 
 exit "$fail"

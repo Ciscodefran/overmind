@@ -140,12 +140,16 @@ async fn handle_delivery(
     }
 
     let started_at = Some(overmind::protocol::now_rfc3339());
-    let outcome: Result<ContainerOutcome> = spawner.run(&job.image, &job.cmd).await;
+    let job_id_for_log = job.job_id.clone();
+    let outcome: Result<ContainerOutcome> = spawner
+        .run(&job.image, &job.cmd, |container_id| {
+            tracing::info!("spawned container {container_id} for job {job_id_for_log}");
+        })
+        .await;
     let ended_at = Some(overmind::protocol::now_rfc3339());
 
     let result = match outcome {
         Ok(out) => {
-            tracing::info!("spawned container {} for job {}", out.container_id, job.job_id);
             tracing::info!("container exited code={}", out.exit_code);
             JobResult {
                 job_id: job.job_id.clone(),

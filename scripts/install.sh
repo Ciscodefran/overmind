@@ -285,6 +285,7 @@ step_07_rust() {
 MIRROR_DIR=/var/lib/overmind/source
 BUILD_DIR=/var/lib/overmind/build
 BUILD_ARTIFACT="${BUILD_DIR}/release/overmind"
+WORKER_BUILD_ARTIFACT="${BUILD_DIR}/release/overmind-worker"
 
 is_done_08() { return 1; }  # let cargo's incremental compilation be the idempotency
 
@@ -301,25 +302,36 @@ step_08_build() {
     --manifest-path "${MIRROR_DIR}/Cargo.toml" \
     --target-dir "${BUILD_DIR}"
   if [[ ! -x "$BUILD_ARTIFACT" ]]; then
-    log_err "build artifact not produced at $BUILD_ARTIFACT"
+    log_err "master build artifact not produced at $BUILD_ARTIFACT"
+    exit 1
+  fi
+  if [[ ! -x "$WORKER_BUILD_ARTIFACT" ]]; then
+    log_err "worker build artifact not produced at $WORKER_BUILD_ARTIFACT"
     exit 1
   fi
 }
 
-# ===== Step 09: install /usr/local/bin/overmind =====
+# ===== Step 09: install /usr/local/bin/overmind and /usr/local/bin/overmind-worker =====
 INSTALL_BIN=/usr/local/bin/overmind
+INSTALL_WORKER_BIN=/usr/local/bin/overmind-worker
 
 is_done_09() {
   [[ -x "$INSTALL_BIN" ]] || return 1
+  [[ -x "$INSTALL_WORKER_BIN" ]] || return 1
   [[ -x "$BUILD_ARTIFACT" ]] || return 1
-  local installed_sha artifact_sha
-  installed_sha="$(sha256sum "$INSTALL_BIN"      | awk '{print $1}')"
-  artifact_sha="$(sha256sum  "$BUILD_ARTIFACT"   | awk '{print $1}')"
-  [[ "$installed_sha" == "$artifact_sha" ]]
+  [[ -x "$WORKER_BUILD_ARTIFACT" ]] || return 1
+  local installed_sha artifact_sha worker_installed_sha worker_artifact_sha
+  installed_sha="$(sha256sum "$INSTALL_BIN"             | awk '{print $1}')"
+  artifact_sha="$(sha256sum  "$BUILD_ARTIFACT"          | awk '{print $1}')"
+  worker_installed_sha="$(sha256sum "$INSTALL_WORKER_BIN"      | awk '{print $1}')"
+  worker_artifact_sha="$(sha256sum  "$WORKER_BUILD_ARTIFACT"   | awk '{print $1}')"
+  [[ "$installed_sha" == "$artifact_sha" ]] || return 1
+  [[ "$worker_installed_sha" == "$worker_artifact_sha" ]]
 }
 
 step_09_install_bin() {
   install -m 0755 -o root -g root "$BUILD_ARTIFACT" "$INSTALL_BIN"
+  install -m 0755 -o root -g root "$WORKER_BUILD_ARTIFACT" "$INSTALL_WORKER_BIN"
   OVERMIND_BIN_CHANGED=1
 }
 

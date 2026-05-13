@@ -1,3 +1,20 @@
 [workspace]
-members = ["crates/master"]
+members = ["crates/master", "crates/worker"]
 resolver = "2"
+
+[workspace.dependencies]
+anyhow = "1"
+bollard = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+lapin = "2"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-executor-trait = "2"
+tokio-reactor-trait = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }

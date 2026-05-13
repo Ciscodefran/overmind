@@ -17,11 +17,11 @@ jobs:
       - name: rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: cargo build
-        run: cargo build --release --locked
+      - name: cargo build --workspace
+        run: cargo build --release --locked --workspace
 
-      - name: cargo test
-        run: cargo test --locked
+      - name: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: cidr table tests
         run: bash tests/test_cidr.sh

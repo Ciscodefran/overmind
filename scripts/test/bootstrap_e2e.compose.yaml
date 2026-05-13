@@ -1,0 +1,45 @@
+# Slice 4 e2e — disposable Ubuntu worker.
+# The container runs sshd with the `overmind` user at UID/GID 1000:1000,
+# sudoers NOPASSWD, and the master's public key authorized. Docker is
+# shared from the host (DinD is out of scope for Phase 1).
+services:
+  worker:
+    image: ubuntu:22.04
+    container_name: overmind-slice4-worker
+    privileged: false
+    init: true
+    networks:
+      - overmind-slice4
+    ports:
+      - "127.0.0.1:2222:22"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${OVERMIND_E2E_PUBKEY:-/home/overmind/.ssh/id_ed25519.pub}:/seed/id_ed25519.pub:ro
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends \
+          openssh-server sudo systemd systemd-sysv ca-certificates curl
+        # Create the overmind user at fixed UID/GID 1000:1000.
+        groupadd -g 1000 overmind || true
+        useradd -m -u 1000 -g 1000 -s /bin/bash overmind || true
+        usermod -aG sudo overmind
+        echo 'overmind ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/overmind
+        chmod 0440 /etc/sudoers.d/overmind
+        # Install authorized_keys for the master.
+        install -d -m 0700 -o overmind -g overmind /home/overmind/.ssh
+        cp /seed/id_ed25519.pub /home/overmind/.ssh/authorized_keys
+        chown overmind:overmind /home/overmind/.ssh/authorized_keys
+        chmod 0600 /home/overmind/.ssh/authorized_keys
+        # Start sshd in foreground.
+        mkdir -p /run/sshd
+        ssh-keygen -A
+        exec /usr/sbin/sshd -D -e
+
+networks:
+  overmind-slice4:
+    name: overmind-slice4

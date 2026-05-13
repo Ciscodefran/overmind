@@ -357,4 +357,156 @@ workers:
             other => panic!("expected Validate, got {other:?}"),
         }
     }
+
+    fn body_with_master_field(field: &str, value: &str) -> String {
+        // Replace the named master field's value with `value`.
+        let mut out = String::from(
+            r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#,
+        );
+        // crude but sufficient: replace `field: "<old>"` with `field: "<value>"`.
+        let needle_prefix = format!("  {field}: \"");
+        let start = out
+            .find(&needle_prefix)
+            .unwrap_or_else(|| panic!("field '{field}' not found in template"));
+        let value_start = start + needle_prefix.len();
+        let value_end = out[value_start..].find('"').unwrap() + value_start;
+        out.replace_range(value_start..value_end, value);
+        out
+    }
+
+    #[test]
+    fn empty_master_rabbitmq_url_rejected() {
+        let body = body_with_master_field("rabbitmq_url", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.rabbitmq_url is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_master_bind_addr_rejected() {
+        let body = body_with_master_field("bind_addr", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.bind_addr is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whitespace_only_master_field_rejected() {
+        let body = body_with_master_field("rabbitmq_url", "   ");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.rabbitmq_url is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_id_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ""
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].id is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_host_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: ""
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].host is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_worker_ssh_user_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: ""
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("workers[0].ssh_user is empty"), "got: {msg}")
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
 }

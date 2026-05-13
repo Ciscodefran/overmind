@@ -4,7 +4,7 @@
 
 use crate::config::WorkerOs;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// All errors `run_bootstrap` can yield. Each variant maps to a stderr line
 /// and an exit code in §12 of the spec.
@@ -135,6 +135,60 @@ fn find_overmind_marker(text: &str) -> Option<String> {
     let after_prefix = &tail["__OVERMIND_".len()..];
     let end = after_prefix.find("__")?;
     Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
+/// Resolve the SSH private key path. Precedence: explicit flag > the
+/// `overmind` system user's `~/.ssh/id_ed25519` (located via `getent
+/// passwd overmind`). Verifies the resolved path is readable by the
+/// calling process.
+pub fn resolve_ssh_identity(flag: Option<&Path>) -> Result<PathBuf, BootstrapError> {
+    let candidate = match flag {
+        Some(p) => p.to_path_buf(),
+        None => default_ssh_identity()?,
+    };
+    if !candidate.exists() {
+        return Err(BootstrapError::SshIdentityMissing { path: candidate });
+    }
+    match std::fs::File::open(&candidate) {
+        Ok(_) => Ok(candidate),
+        Err(source) => Err(BootstrapError::SshIdentityUnreadable { path: candidate, source }),
+    }
+}
+
+/// Shell out to `getent passwd overmind` to locate the home directory of
+/// the `overmind` system user, then return `<home>/.ssh/id_ed25519`.
+fn default_ssh_identity() -> Result<PathBuf, BootstrapError> {
+    let out = std::process::Command::new("getent")
+        .args(["passwd", "overmind"])
+        .output()
+        .map_err(|e| BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("getent invocation failed: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(BootstrapError::SshIdentityResolutionFailed {
+            reason: format!(
+                "getent passwd overmind exited with {:?}; stderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ),
+        });
+    }
+    // passwd format: name:passwd:uid:gid:gecos:home:shell
+    let line = String::from_utf8_lossy(&out.stdout);
+    let home = line
+        .split(':')
+        .nth(5)
+        .ok_or_else(|| BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("malformed passwd line: {line:?}"),
+        })?
+        .trim()
+        .to_string();
+    if home.is_empty() {
+        return Err(BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("overmind user has empty home dir: {line:?}"),
+        });
+    }
+    Ok(PathBuf::from(home).join(".ssh").join("id_ed25519"))
 }
 
 #[cfg(test)]

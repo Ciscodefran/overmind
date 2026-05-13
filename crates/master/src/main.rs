@@ -1,56 +1,66 @@
-use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::{CommandFactory, Parser, Subcommand};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "overmind",
+    version,
+    about = "Overmind master CLI",
+    long_about = None,
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the master daemon (Slice 1 stub: idle until SIGTERM)
+    Master,
+    /// Publish a test job to the named worker and wait for the reply
+    SubmitTestJob {
+        /// Worker id, e.g. `worker-01`
+        #[arg(value_name = "worker-id")]
+        worker_id: String,
+    },
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--version") | Some("-V") => {
-            println!("overmind {VERSION}");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            // clap prints errors to stderr and version/help to stdout.
+            // Its exit_code mirrors that distinction: 0 for --help/--version,
+            // 2 for everything else.
+            let code = if e.use_stderr() { 2 } else { 0 };
+            e.print().ok();
+            return ExitCode::from(code);
+        }
+    };
+
+    match cli.command {
+        None => {
+            // Mirror Slice 1/2 behavior: no args → print help, exit 0.
+            let mut cmd = Cli::command();
+            cmd.print_help().ok();
+            println!();
             ExitCode::SUCCESS
         }
-        Some("--help") | Some("-h") | None => {
-            print_help();
-            ExitCode::SUCCESS
-        }
-        Some("master") => run_master(),
-        Some("submit-test-job") => run_submit_test_job(&args[1..]),
-        Some(other) => {
-            let _ = writeln!(io::stderr(), "overmind: unknown subcommand '{other}'");
-            print_help();
-            ExitCode::from(2)
-        }
+        Some(Commands::Master) => run_master(),
+        Some(Commands::SubmitTestJob { worker_id }) => run_submit_test_job(&worker_id),
     }
 }
 
-fn print_help() {
-    println!(
-        "overmind {VERSION}\n\
-         USAGE:\n\
-         \x20   overmind master                          Run the master daemon (Slice 1 stub: idle until SIGTERM)\n\
-         \x20   overmind submit-test-job <worker-id>     Publish a test job to the named worker and wait for the reply (Slice 2)\n\
-         \x20   overmind --version                       Print version and exit\n\
-         \x20   overmind --help                          Print this help"
-    );
-}
-
-fn run_submit_test_job(args: &[String]) -> ExitCode {
-    let worker_id = match args {
-        [w] if !w.is_empty() && !w.starts_with('-') => w.clone(),
-        _ => {
-            let _ = writeln!(
-                io::stderr(),
-                "overmind submit-test-job: missing or extra worker-id\nusage: overmind submit-test-job <worker-id>"
-            );
-            return ExitCode::from(2);
-        }
-    };
+fn run_submit_test_job(worker_id: &str) -> ExitCode {
     init_tracing();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -62,7 +72,7 @@ fn run_submit_test_job(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    rt.block_on(overmind::submit::submit_test_job(&worker_id))
+    rt.block_on(overmind::submit::submit_test_job(worker_id))
 }
 
 fn init_tracing() {

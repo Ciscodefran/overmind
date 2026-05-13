@@ -92,9 +92,10 @@ fn unknown_subcommand_exits_two_with_error_on_stderr() {
         out.status
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    // clap derive emits "unrecognized subcommand 'bogus'".
     assert!(
-        stderr.contains("unknown subcommand"),
-        "stderr should mention 'unknown subcommand', got: {stderr:?}"
+        stderr.contains("unrecognized subcommand"),
+        "stderr should mention 'unrecognized subcommand', got: {stderr:?}"
     );
     assert!(
         stderr.contains("bogus"),
@@ -132,9 +133,10 @@ fn submit_test_job_with_extra_arg_exits_two() {
         out.status
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
+    // clap derive emits "unexpected argument 'extra' found".
     assert!(
-        stderr.contains("worker-id") || stderr.contains("usage"),
-        "stderr should mention worker-id or usage, got: {stderr:?}"
+        stderr.contains("unexpected argument") || stderr.contains("worker-id"),
+        "stderr should mention extra-arg failure, got: {stderr:?}"
     );
 }
 

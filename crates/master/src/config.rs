@@ -72,4 +72,76 @@ workers:
         assert_eq!(cfg.workers[0].max_lanes, 1);
         assert!(cfg.workers[0].enabled);
     }
+
+    const UNKNOWN_TOP_LEVEL: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+notifications:
+  telegram: {}
+"#;
+
+    const UNKNOWN_MASTER_FIELD: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  bogus_field: "x"
+workers: []
+"#;
+
+    const UNKNOWN_WORKER_FIELD_LANE_RESOURCES: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+    lane_resources:
+      cpus: "2"
+"#;
+
+    #[test]
+    fn unknown_top_level_field_rejected() {
+        let err = serde_yml::from_str::<MasterConfig>(UNKNOWN_TOP_LEVEL).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("notifications"),
+            "expected error mentioning 'notifications', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_master_field_rejected() {
+        let err = serde_yml::from_str::<MasterConfig>(UNKNOWN_MASTER_FIELD).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("bogus_field"),
+            "expected error mentioning 'bogus_field', got: {msg}"
+        );
+    }
+
+    #[test]
+    fn unknown_worker_field_rejected() {
+        let err =
+            serde_yml::from_str::<MasterConfig>(UNKNOWN_WORKER_FIELD_LANE_RESOURCES).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lane_resources"),
+            "expected error mentioning 'lane_resources', got: {msg}"
+        );
+    }
 }

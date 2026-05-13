@@ -1,0 +1,30 @@
+[Unit]
+Description=Overmind worker daemon
+Documentation=https://github.com/Ciscodefran/overmind
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=overmind
+Group=overmind
+ExecStart=/usr/local/bin/overmind-worker --id __OVERMIND_WORKER_ID__ --master-amqp __OVERMIND_MASTER_AMQP__
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/overmind
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=overmind-worker
+
+[Install]
+WantedBy=multi-user.target

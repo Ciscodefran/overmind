@@ -22,6 +22,8 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yml.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-executor-trait.workspace = true
 tokio-reactor-trait.workspace = true
@@ -29,5 +31,3 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
-[dev-dependencies]
-tempfile = "3"

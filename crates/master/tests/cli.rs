@@ -312,3 +312,128 @@ workers:
     assert!(!stderr.contains("poison-broker-must-not-be-used"),
         "stderr leaked the env var URL — env override is still active: {stderr}");
 }
+
+#[test]
+fn bootstrap_worker_unknown_id_exits_1_fast() {
+    let f = write_tmp_config(MINIMAL_CONFIG);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1, got {:?}; stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no SSH attempt), took {:?}",
+        elapsed
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown worker-id 'ghost'"),
+        "stderr should name the missing worker, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(f.path().to_str().unwrap()),
+        "stderr should name the config path, got: {stderr}"
+    );
+}
+
+#[test]
+fn bootstrap_worker_disabled_exits_1_fast() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ghost
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ghost"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 1.0, "took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("worker 'ghost' is disabled"),
+        "stderr should mark worker disabled, got: {stderr}"
+    );
+}
+
+#[test]
+fn bootstrap_worker_non_ubuntu_exits_1_fast() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: mac-01
+    host: localhost
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: true
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "mac-01"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 1.0, "took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("Slice 4 supports Ubuntu only"),
+        "stderr should mention Slice 4 Ubuntu-only scope, got: {stderr}"
+    );
+}
+
+#[test]
+fn bootstrap_worker_missing_config_exits_2() {
+    let path = "/tmp/overmind-slice4-does-not-exist.yaml";
+    let _ = std::fs::remove_file(path);
+    let out = Command::new(bin())
+        .args(["--config", path, "bootstrap-worker", "worker-01"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(path), "stderr should name the missing path, got: {stderr}");
+}
+
+#[test]
+fn bootstrap_worker_help_mentions_ssh_identity() {
+    let out = Command::new(bin())
+        .args(["bootstrap-worker", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "expected exit 0, got {:?}", out.status);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("--ssh-identity"),
+        "bootstrap-worker --help should mention --ssh-identity, got: {stdout}"
+    );
+}

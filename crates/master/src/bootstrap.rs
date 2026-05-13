@@ -1,0 +1,576 @@
+//! Master-side SSH worker bootstrap — spec §3 D1-D16.
+//!
+//! See `docs/superpowers/specs/2026-05-13-phase-1-slice-4-ssh-worker-bootstrap.md`.
+
+use crate::config::WorkerOs;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// All errors `run_bootstrap` can yield. Each variant maps to a stderr line
+/// and an exit code in §12 of the spec.
+#[derive(Debug)]
+pub enum BootstrapError {
+    UnknownWorker { id: String, config_path: PathBuf },
+    DisabledWorker { id: String, config_path: PathBuf },
+    NonUbuntuConfig { id: String, os: WorkerOs, config_path: PathBuf },
+    SshIdentityMissing { path: PathBuf },
+    SshIdentityUnreadable { path: PathBuf, source: std::io::Error },
+    SshIdentityResolutionFailed { reason: String },
+    MasterWorkerBinaryMissing { path: PathBuf },
+    ScpFailure { exit_code: Option<i32>, stderr: String },
+    SshFailure { ssh_user: String, host: String, exit_code: Option<i32>, stderr: String },
+    RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
+    UnitTemplate(String),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for BootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BootstrapError::UnknownWorker { id, config_path } => {
+                write!(f, "unknown worker-id '{id}' in {}", config_path.display())
+            }
+            BootstrapError::DisabledWorker { id, config_path } => {
+                write!(f, "worker '{id}' is disabled in {}", config_path.display())
+            }
+            BootstrapError::NonUbuntuConfig { id, os, config_path } => {
+                write!(
+                    f,
+                    "worker '{id}' os={os:?}; Slice 4 supports Ubuntu only ({})",
+                    config_path.display()
+                )
+            }
+            BootstrapError::SshIdentityMissing { path } => {
+                write!(f, "ssh identity '{}' missing", path.display())
+            }
+            BootstrapError::SshIdentityUnreadable { path, source } => {
+                write!(f, "ssh identity '{}' unreadable: {source}", path.display())
+            }
+            BootstrapError::SshIdentityResolutionFailed { reason } => {
+                write!(f, "could not resolve ssh identity: {reason}")
+            }
+            BootstrapError::MasterWorkerBinaryMissing { path } => {
+                write!(f, "master overmind-worker binary at {} is missing", path.display())
+            }
+            BootstrapError::ScpFailure { exit_code, stderr } => {
+                write!(f, "scp failed (exit {exit_code:?}): {}", stderr.trim_end())
+            }
+            BootstrapError::SshFailure { ssh_user, host, exit_code, stderr } => {
+                write!(
+                    f,
+                    "ssh to {ssh_user}@{host} failed (exit {exit_code:?}): {}",
+                    stderr.trim_end()
+                )
+            }
+            BootstrapError::RemoteStepFailure { worker_id, last_step, exit_code } => {
+                write!(
+                    f,
+                    "bootstrap failed for worker '{worker_id}' at step '{}': remote exit {exit_code:?}",
+                    last_step.as_deref().unwrap_or("<unknown>")
+                )
+            }
+            BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
+            BootstrapError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BootstrapError::SshIdentityUnreadable { source, .. } => Some(source),
+            BootstrapError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for BootstrapError {
+    fn from(e: std::io::Error) -> Self {
+        BootstrapError::Io(e)
+    }
+}
+
+/// The vendored systemd unit template (single source of truth — spec §3 D6).
+const UNIT_TEMPLATE: &str = include_str!("../../../systemd/overmind-worker.service");
+
+/// Marker tokens the template uses for substitution.
+const WORKER_ID_MARKER: &str = "__OVERMIND_WORKER_ID__";
+const MASTER_AMQP_MARKER: &str = "__OVERMIND_MASTER_AMQP__";
+
+/// Render the vendored unit template. Substitutes `__OVERMIND_WORKER_ID__`
+/// and `__OVERMIND_MASTER_AMQP__`, percent-escapes the AMQP URL (`%` →
+/// `%%`) so systemd does not interpret encoded URL components like
+/// `/%2f` as unit specifiers. Returns Err if any `__OVERMIND_*__` token
+/// remains in the output.
+pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String, BootstrapError> {
+    render_unit_template_from(UNIT_TEMPLATE, worker_id, master_amqp)
+}
+
+/// Inner helper used by the rendering function and by tests that need to
+/// feed a synthetic template (to exercise the leftover-token detector).
+fn render_unit_template_from(
+    template: &str,
+    worker_id: &str,
+    master_amqp: &str,
+) -> Result<String, BootstrapError> {
+    let escaped_amqp = master_amqp.replace('%', "%%");
+    let rendered = template
+        .replace(WORKER_ID_MARKER, worker_id)
+        .replace(MASTER_AMQP_MARKER, &escaped_amqp);
+    if let Some(remaining) = find_overmind_marker(&rendered) {
+        return Err(BootstrapError::UnitTemplate(format!(
+            "unsubstituted marker '{remaining}' in rendered unit"
+        )));
+    }
+    Ok(rendered)
+}
+
+/// Scan `text` for any remaining `__OVERMIND_*__` token. Returns the token
+/// surrounding string slice if found.
+fn find_overmind_marker(text: &str) -> Option<String> {
+    let needle = "__OVERMIND_";
+    let start = text.find(needle)?;
+    let tail = &text[start..];
+    let after_prefix = &tail["__OVERMIND_".len()..];
+    let end = after_prefix.find("__")?;
+    Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
+/// Resolve the SSH private key path. Precedence: explicit flag > the
+/// `overmind` system user's `~/.ssh/id_ed25519` (located via `getent
+/// passwd overmind`). Verifies the resolved path is readable by the
+/// calling process.
+pub fn resolve_ssh_identity(flag: Option<&Path>) -> Result<PathBuf, BootstrapError> {
+    let candidate = match flag {
+        Some(p) => p.to_path_buf(),
+        None => default_ssh_identity()?,
+    };
+    if !candidate.exists() {
+        return Err(BootstrapError::SshIdentityMissing { path: candidate });
+    }
+    match std::fs::File::open(&candidate) {
+        Ok(_) => Ok(candidate),
+        Err(source) => Err(BootstrapError::SshIdentityUnreadable { path: candidate, source }),
+    }
+}
+
+/// Shell out to `getent passwd overmind` to locate the home directory of
+/// the `overmind` system user, then return `<home>/.ssh/id_ed25519`.
+fn default_ssh_identity() -> Result<PathBuf, BootstrapError> {
+    let out = std::process::Command::new("getent")
+        .args(["passwd", "overmind"])
+        .output()
+        .map_err(|e| BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("getent invocation failed: {e}"),
+        })?;
+    if !out.status.success() {
+        return Err(BootstrapError::SshIdentityResolutionFailed {
+            reason: format!(
+                "getent passwd overmind exited with {:?}; stderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ),
+        });
+    }
+    // passwd format: name:passwd:uid:gid:gecos:home:shell
+    let line = String::from_utf8_lossy(&out.stdout);
+    let home = line
+        .split(':')
+        .nth(5)
+        .ok_or_else(|| BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("malformed passwd line: {line:?}"),
+        })?
+        .trim()
+        .to_string();
+    if home.is_empty() {
+        return Err(BootstrapError::SshIdentityResolutionFailed {
+            reason: format!("overmind user has empty home dir: {line:?}"),
+        });
+    }
+    Ok(PathBuf::from(home).join(".ssh").join("id_ed25519"))
+}
+
+use crate::config::MasterConfig;
+use std::process::ExitCode;
+
+/// Path to the master-side overmind-worker binary that we scp to the
+/// worker. Hardcoded for Slice 4; a future slice can make it configurable.
+pub const MASTER_WORKER_BIN: &str = "/usr/local/bin/overmind-worker";
+
+/// Master-side entry point for `overmind bootstrap-worker <id>`. Returns
+/// the `ExitCode` `main()` should propagate. Master-side fast-fail (no
+/// SSH attempt) for unknown / disabled / non-Ubuntu / missing-identity /
+/// missing-binary.
+pub async fn run_bootstrap(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &Path,
+    ssh_identity: Option<&Path>,
+) -> ExitCode {
+    match run_bootstrap_inner(cfg, worker_id, config_path, ssh_identity).await {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_bootstrap_inner(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &Path,
+    ssh_identity: Option<&Path>,
+) -> Result<ExitCode, BootstrapError> {
+    let worker = match cfg.find_worker(worker_id) {
+        None => {
+            return Err(BootstrapError::UnknownWorker {
+                id: worker_id.to_string(),
+                config_path: config_path.to_path_buf(),
+            });
+        }
+        Some(w) => w,
+    };
+    if !worker.enabled {
+        return Err(BootstrapError::DisabledWorker {
+            id: worker_id.to_string(),
+            config_path: config_path.to_path_buf(),
+        });
+    }
+    if worker.os != crate::config::WorkerOs::Ubuntu {
+        return Err(BootstrapError::NonUbuntuConfig {
+            id: worker_id.to_string(),
+            os: worker.os,
+            config_path: config_path.to_path_buf(),
+        });
+    }
+    let identity = resolve_ssh_identity(ssh_identity)?;
+    let bin_path = PathBuf::from(MASTER_WORKER_BIN);
+    if !bin_path.exists() {
+        return Err(BootstrapError::MasterWorkerBinaryMissing { path: bin_path });
+    }
+
+    // 1. Render the unit in memory.
+    let unit_text = render_unit_template(worker_id, &cfg.master.rabbitmq_url)?;
+    let unit_sha = sha256_hex(unit_text.as_bytes());
+
+    // 2. sha256 the binary. Async read avoids blocking the tokio
+    // current-thread executor; the binary is small (~10 MB) but the
+    // principle still holds.
+    let bin_bytes = tokio::fs::read(&bin_path).await?;
+    let bin_sha = sha256_hex(&bin_bytes);
+
+    // 3. Write the rendered unit to a local temp file so scp can transfer it.
+    let mut unit_tmp = tempfile::NamedTempFile::new()?;
+    use std::io::Write as _;
+    unit_tmp.write_all(unit_text.as_bytes())?;
+    unit_tmp.flush()?;
+
+    // 4. Make a private remote tmpdir via `mktemp -d` on the worker.
+    // `mktemp -d` creates the directory with mode 0700 owned by
+    // `ssh_user`, defeating the symlink-TOCTOU class of attacks that
+    // would otherwise be possible against predictable paths like
+    // `/tmp/overmind-worker.<pid>-<nanos>`.
+    let remote_tmpdir = make_remote_tmpdir(&identity, &worker.ssh_user, &worker.host).await?;
+    let remote_bin_path = format!("{remote_tmpdir}/overmind-worker");
+    let remote_unit_path = format!("{remote_tmpdir}/overmind-worker.service");
+
+    // 5. scp the binary.
+    scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
+    // 6. scp the rendered unit.
+    scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
+
+    // 7. ssh + pipe the bash script with positional args. The script
+    // derives the per-file tmp paths from `<remote_tmpdir>` and cleans
+    // the directory up via an EXIT trap.
+    let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
+    let exit = run_remote_script(
+        &identity,
+        &worker.ssh_user,
+        &worker.host,
+        script_text,
+        &[worker_id, &bin_sha, &unit_sha, &remote_tmpdir],
+    )
+    .await?;
+    Ok(exit)
+}
+
+/// Allocate a private temporary directory on the worker via `mktemp -d`
+/// and return its absolute path. The directory is mode 0700 owned by the
+/// SSH user, so the master can scp the binary and rendered unit into it
+/// without exposing predictable `/tmp/...` paths to symlink TOCTOU
+/// attacks from other local users on the worker.
+async fn make_remote_tmpdir(
+    identity: &Path,
+    ssh_user: &str,
+    host: &str,
+) -> Result<String, BootstrapError> {
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg(format!("{ssh_user}@{host}"))
+        .arg("mktemp -d -t overmind-bootstrap.XXXXXX");
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(BootstrapError::SshFailure {
+            ssh_user: ssh_user.to_string(),
+            host: host.to_string(),
+            exit_code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(BootstrapError::SshFailure {
+            ssh_user: ssh_user.to_string(),
+            host: host.to_string(),
+            exit_code: out.status.code(),
+            stderr: format!("mktemp returned unexpected path: {path:?}"),
+        });
+    }
+    Ok(path)
+}
+
+/// Compute `sha256(bytes)` and return its lowercase hex encoding.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    let out = hasher.finalize();
+    let mut hex = String::with_capacity(out.len() * 2);
+    for b in out.iter() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+async fn scp_file(
+    identity: &Path,
+    local: &Path,
+    ssh_user: &str,
+    host: &str,
+    remote_path: &str,
+) -> Result<(), BootstrapError> {
+    let mut cmd = tokio::process::Command::new("scp");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg(local)
+        .arg(format!("{ssh_user}@{host}:{remote_path}"));
+    let out = cmd.output().await?;
+    if !out.status.success() {
+        return Err(BootstrapError::ScpFailure {
+            exit_code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Scan captured stderr lines (typically streamed from `worker-bootstrap.sh`)
+/// for the last line beginning with `[STEP] ` and return the text after the
+/// prefix. Returns `None` when no `[STEP]` line is present.
+fn find_last_step(captured: &[String]) -> Option<String> {
+    captured
+        .iter()
+        .rev()
+        .find(|l| l.starts_with("[STEP] "))
+        .map(|l| l.trim_start_matches("[STEP] ").to_string())
+}
+
+async fn run_remote_script(
+    identity: &Path,
+    ssh_user: &str,
+    host: &str,
+    script_text: &str,
+    positional: &[&str],
+) -> Result<ExitCode, BootstrapError> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.arg("-i").arg(identity)
+        .arg("-o").arg("BatchMode=yes")
+        .arg("-o").arg("StrictHostKeyChecking=accept-new")
+        .arg("-o").arg("ConnectTimeout=10")
+        .arg("-o").arg("ServerAliveInterval=30")
+        .arg(format!("{ssh_user}@{host}"))
+        .arg("bash").arg("-s").arg("--");
+    for arg in positional {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(BootstrapError::from)?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(script_text.as_bytes()).await?;
+    drop(stdin);
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    // Forward stdout verbatim to the master's own stdout. Required for the
+    // bash script's step-11 `bootstrap OK worker=...` summary to reach the
+    // operator and the E2E harness's stdout assertions.
+    let stdout_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            println!("{line}");
+        }
+    });
+
+    // Stream stderr line-by-line to our own stderr AND keep at most ONE
+    // captured line — the most recent `[STEP] ` line — so a misbehaving
+    // remote script that floods stderr cannot grow this Vec without
+    // bound. `find_last_step` still consumes a slice for testability.
+    let stderr_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        let mut captured = Vec::<String>::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("{line}");
+            if line.starts_with("[STEP] ") {
+                captured.clear();
+                captured.push(line);
+            }
+        }
+        captured
+    });
+
+    let status = child.wait().await?;
+    let _ = stdout_task.await;
+    let captured = stderr_task.await.unwrap_or_default();
+
+    if status.success() {
+        return Ok(ExitCode::from(0));
+    }
+    let last_step = find_last_step(&captured);
+    Err(BootstrapError::RemoteStepFailure {
+        worker_id: positional.first().copied().unwrap_or("?").to_string(),
+        last_step,
+        exit_code: status.code(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unknown_worker_display_names_the_id_and_path() {
+        let e = BootstrapError::UnknownWorker {
+            id: "ghost".into(),
+            config_path: PathBuf::from("/etc/overmind/config.yaml"),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("unknown worker-id 'ghost'"), "{s}");
+        assert!(s.contains("/etc/overmind/config.yaml"), "{s}");
+    }
+
+    #[test]
+    fn disabled_worker_display_names_the_id_and_path() {
+        let e = BootstrapError::DisabledWorker {
+            id: "ghost".into(),
+            config_path: PathBuf::from("/etc/overmind/config.yaml"),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("worker 'ghost' is disabled"), "{s}");
+        assert!(s.contains("/etc/overmind/config.yaml"), "{s}");
+    }
+
+    #[test]
+    fn non_ubuntu_display_mentions_slice_4_scope() {
+        let e = BootstrapError::NonUbuntuConfig {
+            id: "mac-01".into(),
+            os: WorkerOs::Macos,
+            config_path: PathBuf::from("/tmp/cfg.yaml"),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("Slice 4 supports Ubuntu only"), "{s}");
+        assert!(s.contains("mac-01"), "{s}");
+    }
+
+    #[test]
+    fn render_unit_template_substitutes_placeholders() {
+        let out = render_unit_template("worker-01", "amqp://m:5672").unwrap();
+        assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
+        assert!(!out.contains("__OVERMIND_MASTER_AMQP__"), "marker leaked: {out}");
+        assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
+        assert!(out.contains("--master-amqp amqp://m:5672"), "missing amqp substitution: {out}");
+    }
+
+    #[test]
+    fn render_unit_template_rejects_unsubstituted_marker() {
+        let template = "Foo=__OVERMIND_WORKER_ID__\nBar=__OVERMIND_LEFTOVER__\n";
+        let err = render_unit_template_from(template, "wid", "url").unwrap_err();
+        let s = format!("{err}");
+        assert!(s.contains("__OVERMIND_LEFTOVER__"), "{s}");
+    }
+
+    #[test]
+    fn render_unit_template_escapes_percent_in_amqp() {
+        let out = render_unit_template("worker-01", "amqp://u:p@h:5672/%2f").unwrap();
+        assert!(
+            out.contains("--master-amqp amqp://u:p@h:5672/%%2f"),
+            "expected %%2f (systemd-escaped), got: {out}"
+        );
+        let execstart = out.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
+        for w in execstart.as_bytes().windows(2) {
+            if w[0] == b'%' && w[1].is_ascii_alphabetic() {
+                panic!("unescaped systemd specifier '%{}' in: {execstart}", w[1] as char);
+            }
+        }
+    }
+
+    #[test]
+    fn render_unit_template_passes_through_amqp_without_percent_unchanged() {
+        let out = render_unit_template("worker-01", "amqp://localhost:5672").unwrap();
+        assert!(
+            out.contains("--master-amqp amqp://localhost:5672"),
+            "expected literal pass-through, got: {out}"
+        );
+    }
+
+    #[test]
+    fn render_unit_template_matches_vendored_file() {
+        let want = include_str!("../tests/fixtures/overmind-worker.rendered");
+        let got = render_unit_template("worker-test", "amqp://broker:5672").unwrap();
+        assert_eq!(got, want, "rendered output drifted from golden fixture");
+    }
+
+    #[test]
+    fn find_last_step_picks_most_recent_step_line() {
+        let lines = vec![
+            "[STEP] 02 apt-install".to_string(),
+            "[INFO] 02 apt-install: installing: docker.io".to_string(),
+            "[STEP] 05 install-worker-binary".to_string(),
+            "[ERR] 05 install-worker-binary: scp'd binary missing at /tmp/x".to_string(),
+        ];
+        let got = find_last_step(&lines);
+        assert_eq!(got.as_deref(), Some("05 install-worker-binary"));
+    }
+
+    #[test]
+    fn find_last_step_returns_none_when_no_step_lines() {
+        let lines = vec![
+            "[INFO] random info".to_string(),
+            "[ERR] something failed".to_string(),
+        ];
+        assert!(find_last_step(&lines).is_none());
+    }
+
+    #[test]
+    fn find_last_step_ignores_non_step_prefixes() {
+        let lines = vec![
+            "[STEP] 00 preflight".to_string(),
+            "[SKIP] 02 apt-install: all packages present".to_string(),
+            "[INFO] 04 var-overmind-layout: done".to_string(),
+        ];
+        assert_eq!(find_last_step(&lines).as_deref(), Some("00 preflight"));
+    }
+}

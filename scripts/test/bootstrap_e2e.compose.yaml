@@ -1,0 +1,32 @@
+# Slice 4 e2e — disposable Ubuntu worker.
+# The container runs systemd as PID 1 (required so the bootstrap's
+# `systemctl daemon-reload`/`enable`/`is-active` calls work), with sshd
+# enabled as a systemd unit. The `overmind` user is at UID/GID 1000:1000
+# with sudoers NOPASSWD and the master's public key authorized.
+# Docker is shared from the host (DinD is out of scope for Phase 1).
+services:
+  worker:
+    image: ubuntu:22.04
+    container_name: overmind-slice4-worker
+    privileged: true
+    cgroup: host
+    stop_signal: SIGRTMIN+3
+    networks:
+      - overmind-slice4
+    ports:
+      - "127.0.0.1:2222:22"
+    tmpfs:
+      - /run
+      - /run/lock
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${OVERMIND_E2E_PUBKEY:-/home/overmind/.ssh/id_ed25519.pub}:/seed/id_ed25519.pub:ro
+      - ./bootstrap_e2e.entrypoint.sh:/seed/entrypoint.sh:ro
+    command:
+      - /bin/bash
+      - /seed/entrypoint.sh
+
+networks:
+  overmind-slice4:
+    name: overmind-slice4

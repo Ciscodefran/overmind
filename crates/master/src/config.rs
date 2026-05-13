@@ -312,4 +312,41 @@ workers: []
             other => panic!("expected Parse, got {other:?}"),
         }
     }
+
+    #[test]
+    fn duplicate_worker_id_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-01
+    host: b
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, p) => {
+                assert_eq!(p, f.path());
+                assert!(
+                    msg.contains("duplicate worker id 'worker-01'"),
+                    "expected duplicate-id message, got: {msg}"
+                );
+            }
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
 }

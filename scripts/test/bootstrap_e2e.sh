@@ -16,6 +16,8 @@ WORKER_SSH_USER="overmind"
 WORKER_SSH_PORT="2222"
 WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
 CONFIG_FILE="$WORK_DIR/config.yaml"
+SSH_CONFIG=/home/overmind/.ssh/config
+SSH_CONFIG_BACKUP=""
 trap cleanup EXIT
 
 log()  { printf '[e2e] %s\n' "$*" >&2; }
@@ -23,8 +25,12 @@ fail() { printf '[e2e] FAIL %s\n' "$*" >&2; exit 1; }
 ok()   { printf '[e2e] OK   %s\n' "$*" >&2; }
 
 cleanup() {
+  if [[ -n "$SSH_CONFIG_BACKUP" && -f "$SSH_CONFIG_BACKUP" ]]; then
+    sudo -u overmind cp "$SSH_CONFIG_BACKUP" "$SSH_CONFIG" 2>/dev/null || true
+  fi
   if [[ "${KEEP_E2E:-0}" -ne 1 ]]; then
     sudo -u overmind docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
+    sudo -u overmind docker rm -f overmind-slice4-uid-mismatch >/dev/null 2>&1 || true
   fi
   rm -rf "$WORK_DIR"
 }
@@ -111,13 +117,22 @@ run_bootstrap_worker() {
 # master test box so `Host 127.0.0.1` uses `Port 2222`. The first invocation
 # below sets that up if missing.
 ensure_ssh_port_alias() {
-  local cfg=/home/overmind/.ssh/config
-  if ! sudo -u overmind grep -qE '^Host 127\.0\.0\.1$' "$cfg" 2>/dev/null; then
-    sudo -u overmind tee -a "$cfg" >/dev/null <<EOF
+  # Back up the existing config (if any) once for cleanup, then add the
+  # port-2222 alias if not already present.
+  if [[ -z "$SSH_CONFIG_BACKUP" ]]; then
+    SSH_CONFIG_BACKUP="$WORK_DIR/ssh-config.bak"
+    if sudo -u overmind test -f "$SSH_CONFIG"; then
+      sudo -u overmind cp "$SSH_CONFIG" "$SSH_CONFIG_BACKUP"
+    else
+      : >"$SSH_CONFIG_BACKUP"
+    fi
+  fi
+  if ! sudo -u overmind grep -qE '^Host 127\.0\.0\.1$' "$SSH_CONFIG" 2>/dev/null; then
+    sudo -u overmind tee -a "$SSH_CONFIG" >/dev/null <<EOF
 Host 127.0.0.1
   Port ${WORKER_SSH_PORT}
 EOF
-    sudo -u overmind chmod 0600 "$cfg"
+    sudo -u overmind chmod 0600 "$SSH_CONFIG"
   fi
 }
 ensure_ssh_port_alias
@@ -305,10 +320,9 @@ cat >"$case5_ssh_alias" <<EOF
 Host 127.0.0.1
   Port ${case5_port}
 EOF
-sudo -u overmind cp /home/overmind/.ssh/config "$WORK_DIR/ssh-config.bak"
 # SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
 # shellcheck disable=SC2024
-sudo -u overmind tee /home/overmind/.ssh/config >/dev/null <"$case5_ssh_alias"
+sudo -u overmind tee "$SSH_CONFIG" >/dev/null <"$case5_ssh_alias"
 
 # Wait for sshd.
 end=$((SECONDS + 60))
@@ -335,7 +349,7 @@ case5_exit=$?
 set -e
 
 # Restore the alias for subsequent cases.
-sudo -u overmind cp "$WORK_DIR/ssh-config.bak" /home/overmind/.ssh/config
+sudo -u overmind cp "$SSH_CONFIG_BACKUP" "$SSH_CONFIG"
 sudo -u overmind docker rm -f "$case5_container" >/dev/null 2>&1 || true
 
 [[ "$case5_exit" -eq 1 ]] || fail "case 5: expected exit 1, got $case5_exit

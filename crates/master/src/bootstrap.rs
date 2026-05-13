@@ -91,6 +91,52 @@ impl From<std::io::Error> for BootstrapError {
     }
 }
 
+/// The vendored systemd unit template (single source of truth — spec §3 D6).
+const UNIT_TEMPLATE: &str = include_str!("../../../systemd/overmind-worker.service");
+
+/// Marker tokens the template uses for substitution.
+const WORKER_ID_MARKER: &str = "__OVERMIND_WORKER_ID__";
+const MASTER_AMQP_MARKER: &str = "__OVERMIND_MASTER_AMQP__";
+
+/// Render the vendored unit template. Substitutes `__OVERMIND_WORKER_ID__`
+/// and `__OVERMIND_MASTER_AMQP__`, percent-escapes the AMQP URL (`%` →
+/// `%%`) so systemd does not interpret encoded URL components like
+/// `/%2f` as unit specifiers. Returns Err if any `__OVERMIND_*__` token
+/// remains in the output.
+pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String, BootstrapError> {
+    render_unit_template_from(UNIT_TEMPLATE, worker_id, master_amqp)
+}
+
+/// Inner helper used by the rendering function and by tests that need to
+/// feed a synthetic template (to exercise the leftover-token detector).
+fn render_unit_template_from(
+    template: &str,
+    worker_id: &str,
+    master_amqp: &str,
+) -> Result<String, BootstrapError> {
+    let escaped_amqp = master_amqp.replace('%', "%%");
+    let rendered = template
+        .replace(WORKER_ID_MARKER, worker_id)
+        .replace(MASTER_AMQP_MARKER, &escaped_amqp);
+    if let Some(remaining) = find_overmind_marker(&rendered) {
+        return Err(BootstrapError::UnitTemplate(format!(
+            "unsubstituted marker '{remaining}' in rendered unit"
+        )));
+    }
+    Ok(rendered)
+}
+
+/// Scan `text` for any remaining `__OVERMIND_*__` token. Returns the token
+/// surrounding string slice if found.
+fn find_overmind_marker(text: &str) -> Option<String> {
+    let needle = "__OVERMIND_";
+    let start = text.find(needle)?;
+    let tail = &text[start..];
+    let after_prefix = &tail["__OVERMIND_".len()..];
+    let end = after_prefix.find("__")?;
+    Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

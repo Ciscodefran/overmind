@@ -49,7 +49,7 @@ The Slice 1 master daemon (`overmind master`) remains an idle stub; it accepts `
 | D6 | `status` output format? | Re-serialize the loaded `MasterConfig` as YAML through `serde_yml::to_string`. Deterministic, diffable, and proves the loader round-trips. No extra "loaded N workers" header — keep the output a single valid YAML document so it can be piped into another tool. |
 | D7 | Unknown-field handling? | **Strict.** `#[serde(deny_unknown_fields)]` on every struct, including the top-level `MasterConfig`. `accounts`, `projects`, `policies`, `notifications`, and `lane_resources` from the full PRD example are rejected with a clear "unknown field" message. Operators add sections only as they're enabled per slice. Matches the issue's explicit "deny-list extras to catch typos" requirement. |
 | D8 | `os` field type? | `WorkerOs::Ubuntu \| WorkerOs::Macos` enum with `#[serde(rename_all = "lowercase")]`. Unknown variants produce a serde error with the offending value in the message. |
-| D9 | Validation beyond serde? | A post-deserialize `validate(&MasterConfig, &Path)` pass enforces: (a) duplicate worker ids → error citing the duplicated id, (b) empty `id` / `host` / `ssh_user` → error citing the field and worker index, (c) `max_lanes == 0` → error citing the worker id. The `&Path` argument is threaded through so `ConfigError::Validate` carries the source file for stderr. URL / path syntactic validation deliberately omitted. |
+| D9 | Validation beyond serde? | A post-deserialize `validate(&MasterConfig, &Path)` pass enforces: (a) every `master` string field (`bind_addr`, `rabbitmq_url`, `database_url`, `docker_registry`, `nfs_export`) is non-empty after trimming, (b) duplicate worker ids → error citing the duplicated id, (c) empty `id` / `host` / `ssh_user` → error citing the field and worker index, (d) `max_lanes == 0` → error citing the worker id. The `&Path` argument is threaded through so `ConfigError::Validate` carries the source file for stderr. Serde's required-field check only verifies that the key is present, not that the value is non-empty — without (a), `rabbitmq_url: ""` would deserialize fine and the failure would surface later as a less actionable AMQP error. URL / path syntactic validation deliberately omitted. |
 | D10 | Worker CLI rename? | Rename `--rabbitmq-url` → `--master-amqp` per the issue. No alias retained — Phase 1 is pre-1.0 and Slice 2 just shipped, so there are no external consumers. The env var fallback stays `OVERMIND_RABBITMQ_URL` (slice 2's `AMQP_URL_ENV`) for test ergonomics. |
 | D11 | Worker daemon reads master config? | **No.** The worker binary remains config-file-free in Slice 3: `--id` (required), `--master-amqp` (optional, env fallback). SSH bootstrap (Slice 4) will eventually push the master AMQP URL onto worker hosts, removing the manual step. |
 | D12 | How does `submit-test-job` use the config? | 1. Load and validate config from `--config` or default. 2. Look up `worker_id` in `workers[]`. 3. If missing → exit 1 with "unknown worker-id 'X' in <config-path>"; **before** `AmqpClient::connect`. 4. If `enabled: false` → exit 1 with "worker 'X' is disabled in <config-path>"; also before AMQP. 5. Use `master.rabbitmq_url` from the config as the broker URL. Env override `OVERMIND_RABBITMQ_URL` still wins if set (preserves Slice 2 test plumbing). |
@@ -283,15 +283,20 @@ Applied in `validate(&MasterConfig, &Path)` after a successful `serde_yml::from_
 
 | Rule | Error message (Display of `ConfigError::Validate`) |
 |---|---|
+| `master.bind_addr` non-empty after trim | `invalid config <path>: master.bind_addr is empty` |
+| `master.rabbitmq_url` non-empty after trim | `invalid config <path>: master.rabbitmq_url is empty` |
+| `master.database_url` non-empty after trim | `invalid config <path>: master.database_url is empty` |
+| `master.docker_registry` non-empty after trim | `invalid config <path>: master.docker_registry is empty` |
+| `master.nfs_export` non-empty after trim | `invalid config <path>: master.nfs_export is empty` |
 | All `workers[].id` are unique | `invalid config <path>: duplicate worker id '<id>'` |
-| Each `workers[].id` is non-empty | `invalid config <path>: workers[<index>].id is empty` |
-| Each `workers[].host` is non-empty | `invalid config <path>: workers[<index>].host is empty` |
-| Each `workers[].ssh_user` is non-empty | `invalid config <path>: workers[<index>].ssh_user is empty` |
+| Each `workers[].id` is non-empty after trim | `invalid config <path>: workers[<index>].id is empty` |
+| Each `workers[].host` is non-empty after trim | `invalid config <path>: workers[<index>].host is empty` |
+| Each `workers[].ssh_user` is non-empty after trim | `invalid config <path>: workers[<index>].ssh_user is empty` |
 | Each `workers[].max_lanes > 0` | `invalid config <path>: workers[<index>] '<id>' has max_lanes=0` |
 
-`master` section fields are validated as non-empty by serde's required-field check (no `Option`, no `#[serde(default)]`), which is enough for Phase 1.
+Serde's required-field check verifies that each key is **present**, not that its string value is non-empty — `rabbitmq_url: ""` parses fine without the explicit rules above. The non-empty rules in `validate()` close that gap so the operator gets a config error at `status` time rather than an AMQP/path error at runtime.
 
-Required-field absence is surfaced by serde itself with a message like `missing field 'rabbitmq_url' at line N column M`; we route this through `ConfigError::Parse` and prefix the file path. We do not write a custom "required field" check.
+Required-field absence (an entirely missing key) is surfaced by serde itself with a message like `missing field 'rabbitmq_url' at line N column M`; we route this through `ConfigError::Parse` and prefix the file path. We do not write a custom "required field" check.
 
 ## 13. Tests
 
@@ -311,16 +316,23 @@ These exercise the pure parsing layer (string → `MasterConfig` via `serde_yml:
 
 - `duplicate_worker_id_rejected` — two workers with `id: worker-01` produce `ConfigError::Validate` mentioning `worker-01`.
 - `empty_worker_id_rejected`.
+- `empty_worker_host_rejected`.
+- `empty_worker_ssh_user_rejected`.
 - `max_lanes_zero_rejected`.
+- `empty_master_rabbitmq_url_rejected` — confirms serde-parses-but-validate-rejects, with the error message identifying `master.rabbitmq_url`.
+- `empty_master_bind_addr_rejected` — same gap for the other master string fields, one representative test (the rule is symmetrical across all five).
+- `whitespace_only_master_field_rejected` — `rabbitmq_url: "   "` produces the same error (covers the `trim` half of the rule).
 - `enabled_false_worker_passes_validation` — disabled workers are valid; the "disabled" check is at `submit-test-job` time, not at config-load time.
 
 ### 13.3 CLI integration tests (`crates/master/tests/cli.rs`)
 
-- `status_prints_yaml_and_exits_0` — write a tmpdir config, run `overmind --config <tmp>/config.yaml status`, assert exit 0 and stdout contains `worker-01`.
-- `status_missing_file_exits_2` — run against a non-existent path; assert exit 2 and stderr contains the path.
-- `status_malformed_yaml_exits_2` — feed `not: valid: yaml::`; assert exit 2 and stderr mentions parse error.
-- `submit_test_job_unknown_worker_id_exits_1_fast` — write a valid config without `ghost`, run `overmind --config <tmp> submit-test-job ghost`, assert exit 1 within 1.0s wall clock and stderr mentions "unknown worker-id 'ghost'". Proves no AMQP attempt (broker doesn't need to be reachable; the test simply doesn't connect).
-- `submit_test_job_disabled_worker_exits_1_fast` — same but with `enabled: false`.
+In every case below, "the tmp config" refers to a file written at `${tmp}/config.yaml` (the file path, not the directory). Tests invoke the binary with `--config ${tmp}/config.yaml`. Pointing `--config` at a directory would short-circuit into the `ConfigError::Io` path before any of the behavior under test ran.
+
+- `status_prints_yaml_and_exits_0` — write a tmp config, run `overmind --config ${tmp}/config.yaml status`, assert exit 0 and stdout contains `worker-01`.
+- `status_missing_file_exits_2` — run against a non-existent path (e.g. `${tmp}/does-not-exist.yaml`); assert exit 2 and stderr contains the path.
+- `status_malformed_yaml_exits_2` — feed `not: valid: yaml::` written to `${tmp}/config.yaml`; assert exit 2 and stderr mentions parse error.
+- `submit_test_job_unknown_worker_id_exits_1_fast` — write a valid config without `ghost` to `${tmp}/config.yaml`, run `overmind --config ${tmp}/config.yaml submit-test-job ghost`, assert exit 1 within 1.0s wall clock and stderr mentions "unknown worker-id 'ghost'". Proves no AMQP attempt (broker doesn't need to be reachable; the test simply doesn't connect).
+- `submit_test_job_disabled_worker_exits_1_fast` — same as above but the config contains `ghost` with `enabled: false`. Invoke `overmind --config ${tmp}/config.yaml submit-test-job ghost`; assert exit 1 within 1.0s and stderr mentions "worker 'ghost' is disabled".
 - `help_mentions_config` — `overmind --help` output contains `--config`.
 
 ### 13.4 End-to-end (`scripts/test/e2e_tracer.sh`)
@@ -331,7 +343,7 @@ Opt-in via `OVERMIND_E2E=1` (Slice 2 contract preserved). Each existing case is 
 
 ### 13.5 Smoke (`scripts/test/smoke.sh`)
 
-Existing assertions preserved (overmind in docker group, etc.). Adds: write a temp config and run `overmind --config <tmp> status` as the first positive smoke step. Then continue the existing `submit-test-job` flow with the same `--config`.
+Existing assertions preserved (overmind in docker group, etc.). Adds: write a temp config to `${tmp}/config.yaml` and run `overmind --config ${tmp}/config.yaml status` as the first positive smoke step. Then continue the existing `submit-test-job` flow with the same `--config ${tmp}/config.yaml` value.
 
 ## 14. Wire-protocol & broker behavior
 

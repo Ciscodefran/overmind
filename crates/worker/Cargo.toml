@@ -1,0 +1,9 @@
+[package]
+name = "overmind-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "overmind-worker"
+path = "src/main.rs"

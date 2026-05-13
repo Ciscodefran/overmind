@@ -9,13 +9,19 @@ use lapin::{
     BasicProperties, Channel, Connection, ConnectionProperties,
 };
 
-/// Default broker URL used by every Slice 2 binary unless overridden.
+/// Default broker URL for the worker daemon when neither `--master-amqp`
+/// nor the env override is set. The master no longer consults this —
+/// since Slice 3 it reads `master.rabbitmq_url` from the config.
 pub const DEFAULT_AMQP_URL: &str = "amqp://localhost:5672";
-/// Environment variable that overrides `DEFAULT_AMQP_URL`.
+/// Worker-side env override for `--master-amqp`. The master path
+/// deliberately does not honor this (Slice 3 §10): config is the single
+/// source of truth on the master side. The worker keeps the fallback
+/// because it has no config file in Phase 1.
 pub const AMQP_URL_ENV: &str = "OVERMIND_RABBITMQ_URL";
 
-/// Resolve the broker URL: env override if set and non-empty, otherwise
-/// the hard-coded default.
+/// Worker-side broker-URL resolution helper: env override if set and
+/// non-empty, otherwise the hard-coded default. Not used on the master
+/// path.
 pub fn resolve_amqp_url(env_value: Option<&str>) -> String {
     match env_value {
         Some(s) if !s.trim().is_empty() => s.to_string(),

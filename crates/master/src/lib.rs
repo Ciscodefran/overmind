@@ -1,1 +1,3 @@
-//! Overmind master library — modules added by later tasks.
+//! Overmind master library — types and helpers shared with the worker.
+
+pub mod protocol;

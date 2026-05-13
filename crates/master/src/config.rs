@@ -530,4 +530,54 @@ workers:
             other => panic!("expected Validate, got {other:?}"),
         }
     }
+
+    #[test]
+    fn max_lanes_zero_rejected() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 0
+    enabled: true
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("workers[0] 'worker-01' has max_lanes=0"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enabled_false_worker_passes_validation() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+        let f = write_tmp_yaml(body);
+        let cfg = load_from_path(f.path()).expect("disabled workers are valid");
+        assert!(!cfg.workers[0].enabled);
+    }
 }

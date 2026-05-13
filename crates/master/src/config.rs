@@ -138,6 +138,12 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
+impl MasterConfig {
+    pub fn find_worker(&self, id: &str) -> Option<&WorkerEntry> {
+        self.workers.iter().find(|w| w.id == id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

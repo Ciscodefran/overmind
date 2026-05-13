@@ -90,8 +90,7 @@ pub async fn submit_test_job(
         return ExitCode::from(1);
     }
 
-    let amqp_url = cfg.master.rabbitmq_url.clone();
-    match submit_test_job_inner(worker_id, &amqp_url).await {
+    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url).await {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("submit failed: {e:#}");

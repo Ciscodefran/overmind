@@ -152,6 +152,27 @@ fn find_overmind_marker(text: &str) -> Option<String> {
     Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
 }
 
+/// Maximum character count of a `last_error` string surfaced through
+/// `BootstrapError::WorkerNotReady`. Characters, not bytes — see `format_short`.
+const FORMAT_SHORT_MAX_CHARS: usize = 200;
+
+/// Squash an error chain into a single short line for operator display.
+///
+/// Hand-rolled (no `truncate_to_chars` crate) and char-boundary safe:
+/// lapin error text or locale-rendered OS messages can include non-ASCII
+/// chars, and a byte-index slice `&s[..N]` would panic when N lands mid
+/// codepoint. `chars().take(N)` rebuilds the prefix one codepoint at a
+/// time, which is correct for any UTF-8 input.
+fn format_short(e: impl std::fmt::Display) -> String {
+    let s = e.to_string();
+    if s.chars().count() > FORMAT_SHORT_MAX_CHARS {
+        let head: String = s.chars().take(FORMAT_SHORT_MAX_CHARS).collect();
+        format!("{head}…")
+    } else {
+        s
+    }
+}
+
 /// Render the contents of `/etc/overmind/worker.env` for a given AMQP
 /// URL. Output: `"OVERMIND_MASTER_AMQP=<url>\n"` (trailing newline so
 /// systemd's `EnvironmentFile=` parser sees a complete line).
@@ -727,5 +748,36 @@ mod tests {
         assert!(s.contains("15s"), "{s}");
         assert!(!s.contains("(last error:"), "must omit parenthetical when None: {s}");
         assert!(s.contains("journalctl"), "{s}");
+    }
+
+    #[test]
+    fn format_short_truncates_long_messages() {
+        let s = "a".repeat(300);
+        let out = format_short(s);
+        assert_eq!(
+            out.chars().count(),
+            201,
+            "expected 200 chars + ellipsis, got {} chars: {out:?}",
+            out.chars().count()
+        );
+        assert!(out.ends_with('…'), "{out}");
+    }
+
+    #[test]
+    fn format_short_passes_through_short_messages() {
+        let s = "a".repeat(100);
+        let out = format_short(&s);
+        assert_eq!(out, s);
+    }
+
+    #[test]
+    fn format_short_does_not_panic_on_multibyte_boundary() {
+        // 250 multi-byte chars (heart character is 3 bytes in UTF-8). The naive
+        // `&s[..200]` slice would land mid-codepoint and panic. char_indices /
+        // chars().take avoid that.
+        let s = "❤".repeat(250);
+        let out = format_short(&s);
+        assert_eq!(out.chars().count(), 201);
+        assert!(out.ends_with('…'));
     }
 }

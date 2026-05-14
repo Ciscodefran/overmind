@@ -40,7 +40,7 @@ The Slice 1 NFS-export config and Slice 4 worker bootstrap stay unchanged at the
 |-----|-----------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | D1  | Marker generator?                       | `scripts/install.sh` adds `step 06.7 "test-marker"` (between `06.5 docker-group` and `07 rust-toolchain` — chosen over renumbering 07-12 to keep this slice's diff small, matching the precedent set by step 06.5). Step writes `/srv/overmind/test-marker.txt` (content `overmind-master-<unix-ts>\n`, owner `1000:1000`, mode `0644`) when absent. New master CLI `overmind reset-nfs-marker` overwrites with a fresh timestamp every invocation. Rationale: a CLI gives operators a clean reset path for the AC's "removing the marker → 'marker missing' error" scenario.                                                                                                                                                                                       |
 | D2  | New config field for NFS host?          | `MasterSection.nfs_host: String` (required, non-empty). Validated via the existing `validate()` empty-string check. The example `config.minimal.yaml` adds `nfs_host: "localhost"` with an inline comment that for remote workers it must be a private-network-reachable host (PRD §5.2). Deriving from `rabbitmq_url` was rejected — parsing `amqp://user:pw@host:port/vhost` is fragile and conflates broker reachability with NFS reachability (which can legitimately differ).                                                                                                                                                                                                                                                                                 |
-| D3  | Fstab idempotency?                      | Managed-block markers `# >>> overmind nfs <<<` / `# >>> end overmind nfs <<<` in `/etc/fstab`. The new worker-bootstrap step (a) creates `/mnt/overmind` (mode 0755, root:root) idempotently, (b) deletes any existing managed block via `sed -i "/$BEGIN/,/$END/d"`, (c) appends a fresh block with the single fstab line, (d) runs `mount -a`. AC: "exactly one entry for `/mnt/overmind`" verified by grep. Alternate (line-level matching) was rejected because operators may legitimately have other lines mentioning `/mnt/overmind` for unrelated reasons.                                                                                                                                                                                                   |
+| D3  | Fstab idempotency?                      | Managed-block markers `# >>> overmind nfs <<<` / `# >>> end overmind nfs <<<` in `/etc/fstab`. The new worker-bootstrap step (a) creates `/mnt/overmind` (mode 0755, root:root) idempotently, (b) compares the desired block text against the current block (extracted via `sed -n`), (c) ONLY when they differ: deletes the old block via `sed -i` and appends the desired block, (d) runs `mount -a` ONLY when the block changed OR the mountpoint is not yet live, (e) always runs the cheap verification (mountpoint + marker stat). A re-bootstrap of a correctly-mounted worker thus performs zero fstab writes and zero mount syscalls — only the two stat verifications. AC: "exactly one entry for `/mnt/overmind`" verified by grep. Alternate (line-level matching) was rejected because operators may legitimately have other lines mentioning `/mnt/overmind` for unrelated reasons. |
 | D4  | Post-mount marker UID verification?     | After `mount -a` succeeds (verified by `mountpoint -q /mnt/overmind`), bootstrap runs `stat -c '%u' /mnt/overmind/test-marker.txt`. Required: file exists AND owner UID is `1000`. ENOENT → `[ERR] step_NN fstab-mount: marker missing at /mnt/overmind/test-marker.txt — master needs install.sh step 06.7 or 'overmind reset-nfs-marker'`. UID mismatch → `[ERR] ... marker owner UID=X, expected 1000`. This is the AC's "catches numeric UID mismatch early" requirement.                                                                                                                                                                                                                                                                                       |
 | D5  | Worker-bootstrap.sh positional args?    | Positional count goes from 5 → 6. New arg `NFS_HOST` inserted at slot 6 (after `REMOTE_TMPDIR`). The master's `bootstrap.rs` reads `cfg.master.nfs_host` and passes it verbatim. The script's preflight validates `NFS_HOST` is non-empty (same pattern as the other positional args).                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | D6  | `Job` protocol change?                  | `Job` gains `assert_nfs: bool` with `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`. Defaults to `false`; old payloads parse cleanly; new master sending to old worker → worker ignores field, returns no `tracer_stdout`, master diff catches the mismatch. The wire is JSON over AMQP; no schema registry; additive change.                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -48,7 +48,7 @@ The Slice 1 NFS-export config and Slice 4 worker bootstrap stay unchanged at the
 | D8  | Bind-mount delivery to the container?   | When `Job.assert_nfs == true`, `DockerSpawner` runs the variant `run_with_assertions(image, cmd, on_started)` which (a) configures a single read-only bind `Mount { source: "/mnt/overmind", target: "/mnt/overmind", read_only: true, type: Bind, ..Default::default() }`, (b) captures stdout via `attach_container` (see D9), (c) drops `auto_remove=true` and instead `remove_container(id, force=true)` after wait. When `assert_nfs == false`, the existing single-line `run(...)` code path is preserved verbatim — no behavioural diff for non-assertion jobs.                                                                                                                                                                                              |
 | D9  | Container stdout capture?               | bollard's `attach_container` with `AttachContainerOptions { stdout: Some(true), stream: Some(true), logs: Some(true), ..Default::default() }`. We subscribe to attach BEFORE `start_container` (mirroring the existing wait-before-start ordering for fast-exit safety), then drain the multiplexed stream into a `Vec<u8>` up to `MAX_STDOUT_BYTES`. Past the cap we keep draining (so the container is not blocked on stdout backpressure) but discard the bytes. Final string built via `String::from_utf8_lossy`. Stderr is discarded by attach (`stdout: Some(true)` only) — the container's exit code carries error signalling adequately for Slice 5.                                                                                                        |
 | D10 | Worker preflight (assert_nfs=true)?     | Before any container call: `tokio::time::timeout(Duration::from_secs(2), tokio::fs::metadata("/mnt/overmind/test-marker.txt"))`. Outcomes: `Ok(Ok(_))` → continue; `Ok(Err(e)) if e.kind() == NotFound` → publish `JobResult { status: Failure, error: Some("marker missing: /mnt/overmind/test-marker.txt"), tracer_stdout: None, .. }`; `Ok(Err(e))` → `error: NFS unreachable: <kind>`; `Err(_) /* timeout */` → `error: NFS unreachable: metadata timeout after 2s`. No container is spawned in any failure case. Covers the AC's "marker missing" case outright.                                                                                                                                                                                                |
-| D11 | In-flight watchdog?                     | When `assert_nfs == true`, the worker spawns a probe task alongside `wait_container`: every `NFS_PROBE_INTERVAL = 5s`, run `tokio::time::timeout(Duration::from_secs(2), tokio::fs::metadata("/mnt/overmind/test-marker.txt"))`. Track consecutive failures; at `NFS_PROBE_FAILS_BEFORE_KILL = 3` → `docker.kill_container(id, signal: Some("SIGKILL"))`, then drain the wait future and publish `error: "NFS unreachable (in-flight): probe failed 3× over ~15s, container killed"`. Math: worst case 3 × (5 s interval + 2 s timeout) ≈ 21 s, well below the master's 30 s submit deadline. Transient single-probe failures during a healthy NFS do not trip the kill. `hard,intr` mount options are preserved (data integrity); the watchdog is the deadline.   |
+| D11 | In-flight watchdog?                     | When `assert_nfs == true`, the worker spawns a probe task alongside `wait_container`: every `NFS_PROBE_INTERVAL = 5s`, run `tokio::time::timeout(Duration::from_secs(2), tokio::fs::metadata("/mnt/overmind/test-marker.txt"))`. Track consecutive failures; at `NFS_PROBE_FAILS_BEFORE_KILL = 3` → `docker.kill_container(id, signal: Some("SIGKILL"))`, then drain the wait future and publish `error: "NFS unreachable (in-flight): probe failed 3× over ~15s, container killed"`. Math: worst case 3 × (5 s interval + 2 s timeout) ≈ 21 s, well below the master's 30 s submit deadline. Transient single-probe failures during a healthy NFS do not trip the kill. `hard,intr` mount options are preserved (data integrity); the watchdog is the deadline. **Scope note:** Slice 5's default assertion command (`cat /mnt/overmind/test-marker.txt`) returns in well under one probe interval on a healthy NFS, so the watchdog rarely fires in production. Its primary value is for the in-flight surface that grows in Phase 2 (long-running container reads against NFS). E2E Case 3 (§17.4) deliberately exercises the watchdog using a long-running test command injected via the existing `OVERMIND_TEST_CMD` env (defined in `crates/master/src/submit.rs`). |
 | D12 | `reset-nfs-marker` CLI?                 | New `Commands::ResetNfsMarker` on the master CLI. Resolves the marker path from `cfg.master.nfs_export.join("test-marker.txt")` (typically `/srv/overmind/test-marker.txt`). Writes `format!("overmind-master-{}\n", now_unix_secs())`, then `chown` to `1000:1000` and `chmod 0644`. Permission check: requires euid 0 OR ownership of `nfs_export` — error `reset-nfs-marker requires root or ownership of <path>` otherwise. Exit codes: 0 success, 1 IO/permission error, 2 config error.                                                                                                                                                                                                                                                                       |
 | D13 | UID separation policy?                  | Per `[[feedback_uid_separation]]`: the marker file is owned `1000:1000` (cluster runtime UID for NFS file ownership). Slice 1's master `overmind` system user retains its allocator-chosen UID; slice 5 does NOT change that. The marker's `1000:1000` ownership is set explicitly by `install.sh` step 06.7 and `reset-nfs-marker` via `chown`, regardless of who runs them, because the NFS permission contract requires owner=1000 on the wire (workers see numeric UIDs through NFSv4 without idmapd).                                                                                                                                                                                                                                                          |
 | D14 | Provider-neutral language?              | Per `[[feedback_provider_neutral_networking]]`: spec, script, config docs say "the master's private-network-reachable host" — no Tailscale/Headscale/WireGuard bake-in. `master.nfs_host` is operator input.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -266,18 +266,34 @@ step_03_5_fstab_mount() {
   log_step 3 fstab-mount
   $SUDO install -d -m 0755 -o root -g root "$NFS_MOUNTPOINT"
 
-  # Idempotent managed block: nuke existing, append fresh, mount -a.
-  $SUDO sed -i "\|$NFS_FSTAB_BEGIN|,\|$NFS_FSTAB_END|d" /etc/fstab
-  {
-    printf '%s\n' "$NFS_FSTAB_BEGIN"
-    printf '%s:/srv/overmind %s nfs4 _netdev,nfsvers=4.2,hard,intr 0 0\n' \
-      "$NFS_HOST" "$NFS_MOUNTPOINT"
-    printf '%s\n' "$NFS_FSTAB_END"
-  } | $SUDO tee -a /etc/fstab >/dev/null
+  # Idempotency: only mutate /etc/fstab when the existing managed block
+  # differs from the desired one. This honours the slice 5 no-op contract
+  # (the AC's "exactly one entry" check is necessary but not sufficient —
+  # we must also not rewrite when the content is already correct).
+  local desired_block current_block
+  desired_block=$(printf '%s\n%s:/srv/overmind %s nfs4 _netdev,nfsvers=4.2,hard,intr 0 0\n%s' \
+    "$NFS_FSTAB_BEGIN" "$NFS_HOST" "$NFS_MOUNTPOINT" "$NFS_FSTAB_END")
+  current_block=$(sed -n "\|$NFS_FSTAB_BEGIN|,\|$NFS_FSTAB_END|p" /etc/fstab)
 
-  if ! $SUDO mount -a; then
-    log_err 3 fstab-mount "'mount -a' failed; check NFS server reachability at $NFS_HOST"
-    exit 1
+  local fstab_changed=0
+  if [[ "$current_block" != "$desired_block" ]]; then
+    $SUDO sed -i "\|$NFS_FSTAB_BEGIN|,\|$NFS_FSTAB_END|d" /etc/fstab
+    printf '%s\n' "$desired_block" | $SUDO tee -a /etc/fstab >/dev/null
+    fstab_changed=1
+    log_info 3 fstab-mount "fstab block updated"
+  else
+    log_skip 3 fstab-mount "fstab block unchanged"
+  fi
+
+  # Mount only when the block changed or /mnt/overmind is not yet a
+  # mountpoint. A re-bootstrap of a correctly-mounted worker performs
+  # zero mount syscalls; only the cheap mountpoint/stat verifications
+  # below still run.
+  if [[ "$fstab_changed" -eq 1 ]] || ! mountpoint -q "$NFS_MOUNTPOINT"; then
+    if ! $SUDO mount -a; then
+      log_err 3 fstab-mount "'mount -a' failed; check NFS server reachability at $NFS_HOST"
+      exit 1
+    fi
   fi
   if ! mountpoint -q "$NFS_MOUNTPOINT"; then
     log_err 3 fstab-mount "$NFS_MOUNTPOINT did not mount after 'mount -a'"
@@ -419,39 +435,54 @@ const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 const MAX_STDOUT_BYTES: usize = 4096;
 const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 
-async fn preflight_nfs(marker: &Path) -> Result<(), String> {
-    match tokio::time::timeout(PREFLIGHT_TIMEOUT, tokio::fs::metadata(marker)).await {
-        Ok(Ok(_)) => Ok(()),
+async fn preflight_nfs<F, Fut>(
+    marker_display: &str,
+    timeout: Duration,
+    probe: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    match tokio::time::timeout(timeout, probe()).await {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound =>
-            Err(format!("marker missing: {}", marker.display())),
+            Err(format!("marker missing: {marker_display}")),
         Ok(Err(e)) =>
             Err(format!("NFS unreachable: {}", e.kind())),
         Err(_) =>
-            Err(format!("NFS unreachable: metadata timeout after {}s", PREFLIGHT_TIMEOUT.as_secs())),
+            Err(format!("NFS unreachable: metadata timeout after {}s", timeout.as_secs())),
     }
 }
 
-// Production callsite uses the constant:
-//   preflight_nfs(Path::new(NFS_MARKER_HOST_PATH)).await
+// Production callsite:
+//   preflight_nfs(
+//       NFS_MARKER_HOST_PATH,
+//       PREFLIGHT_TIMEOUT,
+//       || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
+//   ).await
 ```
 
-Watchdog (running alongside `wait_container` only when `assert_nfs == true`):
+Watchdog (running alongside `wait_container` only when `assert_nfs == true`). The probe is taken as a closure for the same testability reason as preflight:
 
 ```rust
-async fn watchdog(
+async fn watchdog<F, Fut>(
     docker: Docker,
     container_id: String,
-    cancel: tokio::sync::watch::Receiver<bool>,
-) -> Option<String /* error message */> {
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    mut probe: F,
+) -> Option<String /* error message */>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
     let mut consecutive_fails: u32 = 0;
     loop {
         if *cancel.borrow() { return None; }
         tokio::time::sleep(NFS_PROBE_INTERVAL).await;
-        let probe = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::fs::metadata(NFS_MARKER_HOST_PATH),
-        ).await;
-        let ok = matches!(probe, Ok(Ok(_)));
+        let probe_result =
+            tokio::time::timeout(Duration::from_secs(2), probe()).await;
+        let ok = matches!(probe_result, Ok(Ok(())));
         if ok {
             consecutive_fails = 0;
         } else {
@@ -470,7 +501,7 @@ async fn watchdog(
 }
 ```
 
-The `cancel` channel is flipped to `true` once `wait_container` returns naturally so the watchdog doesn't keep probing on a healthy short-lived job.
+Production callsite passes `|| async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) }`. The `cancel` channel is flipped to `true` once `wait_container` returns naturally so the watchdog doesn't keep probing on a healthy short-lived job (which is the typical Slice 5 outcome — see D11's scope note).
 
 ## 13. Master CLI: `reset-nfs-marker`
 
@@ -571,9 +602,11 @@ Permission errors carry the path: `error: reset-nfs-marker requires root or owne
 
 - `docker::tests::run_with_assertions_captures_stdout` — busybox `echo` cmd, asserts stdout matches.
 - `docker::tests::stdout_truncation_at_max_bytes` — busybox `dd if=/dev/zero` or `yes` cmd, asserts cap + `[truncated]` suffix. Gated behind the existing docker-available env guard.
-- `runtime::tests::preflight_marker_missing_returns_failure_no_spawn` — `preflight_nfs` takes the marker path as an argument so tests pass a tempdir-relative path; the production caller in `handle_delivery` passes the constant `NFS_MARKER_HOST_PATH`.
-- `runtime::tests::preflight_timeout_returns_failure` — test passes a path on a slow filesystem (e.g. a FIFO that never returns metadata).
-- `runtime::tests::watchdog_kills_after_threshold` — uses a Docker stub trait so the real client isn't required.
+- `runtime::tests::preflight_marker_missing_returns_failure_no_spawn` — pass a probe closure that resolves to `Err(io::Error::from(ErrorKind::NotFound))`; expect `"marker missing: <display>"`.
+- `runtime::tests::preflight_other_io_returns_nfs_unreachable` — probe resolves to `Err(io::Error::from(ErrorKind::PermissionDenied))`; expect `"NFS unreachable: permission denied"`.
+- `runtime::tests::preflight_timeout_returns_nfs_unreachable` — probe is `std::future::pending::<io::Result<()>>()`; `timeout = Duration::from_millis(50)`; expect `"NFS unreachable: metadata timeout after 0s"` (a 50 ms timeout is a real wall-clock wait — small enough for fast test suites, reliable in CI). The injected probe avoids fragile filesystem-based timing assumptions (a previous draft proposed using a FIFO, which is wrong because `stat` on a FIFO returns immediately with the FIFO file-type rather than blocking).
+- `runtime::tests::watchdog_kills_after_threshold` — Docker client is wrapped in a small trait (`DockerKill`) implemented for `bollard::Docker` in production and for a test double that records the `kill_container` call. Probe closure returns alternating `Ok(())` then `Err(io::ErrorKind::Other)` to verify the consecutive-failure counter resets on recovery; then returns three consecutive errors and asserts the test double saw exactly one `kill_container("test-id", "SIGKILL")` call.
+- `runtime::tests::watchdog_cancel_returns_none` — cancel signal flipped → watchdog returns `None` even if the probe is failing; ensures healthy short-lived jobs don't get spuriously killed when `wait_container` returns first.
 
 ### 17.4 E2E (opt-in via `OVERMIND_E2E=1`)
 
@@ -583,8 +616,8 @@ Permission errors carry the path: `error: reset-nfs-marker requires root or owne
 - **Setup**: `nfs-server` container starts with `/srv/overmind/test-marker.txt` pre-populated (mirrors `install.sh` step 06.7).
 - **Case 1 — happy path**: `overmind bootstrap-worker worker-01` (re-uses the slice 4 master path with a config that points `nfs_host` at the compose-network address of `nfs-server`). Assert `mountpoint -q /mnt/overmind` + `stat -c '%u' /mnt/overmind/test-marker.txt == 1000` + `overmind submit-test-job --assert-nfs worker-01` exits 0.
 - **Case 2 — marker missing**: remove `/srv/overmind/test-marker.txt` on `nfs-server`. Submit → exit 1, master log contains `marker missing`.
-- **Case 3 — NFS server stopped mid-job**: `docker stop nfs-server` in the background, then submit. Within ≤ 25 s the master returns exit 1 with `NFS unreachable (in-flight)` in the worker journal; worst-case bound asserted explicitly in the test.
-- **Case 4 — re-bootstrap idempotency**: run `bootstrap-worker` twice in a row. Assert `grep -c '/mnt/overmind' /etc/fstab == 1` (exactly one fstab entry mentioning the mountpoint) and `grep -c '>>> overmind nfs <<<' /etc/fstab == 1`.
+- **Case 3 — NFS server stopped mid-job**: this case must exercise the in-flight watchdog rather than the preflight, so the default fast `cat` command will not do — it would have exited before the first 5 s probe. The test sets `OVERMIND_TEST_CMD='["sh","-c","while sleep 1; do cat /mnt/overmind/test-marker.txt >/dev/null; done"]'` to force a long-running NFS-touching container; this also flips Case 3 out of the "diff matches" outcome — Case 3 only asserts the failure path, not the diff. The test launches `submit-test-job --assert-nfs worker-01` in the background, sleeps ~2 s (so the container starts and the first cat succeeds — preflight is past), then `docker stop nfs-server`. Asserts: (a) the master process exits 1 within ≤ 25 s; (b) the worker's journal contains `NFS unreachable (in-flight)`; (c) the worst-case bound (kill ≤ 21 s; master timeout 30 s) is upheld by the actual wall-clock duration measured in the test.
+- **Case 4 — re-bootstrap idempotency**: run `bootstrap-worker` twice in a row. Assert (a) `grep -c '/mnt/overmind' /etc/fstab == 1`; (b) `grep -c '>>> overmind nfs <<<' /etc/fstab == 1`; (c) the second run's `step_03_5_fstab_mount` emits `[SKIP] 3 fstab-mount: fstab block unchanged` (proves no /etc/fstab write happened); (d) the second run's worker journal does NOT contain a fresh `mounting` log line near the second bootstrap timestamp (proves no `mount -a` ran on the no-op path).
 
 Manual fresh-Ubuntu-VM smoke remains the gold standard for the install.sh side (an opt-in path documented in `scripts/test/smoke.sh`).
 

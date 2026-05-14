@@ -189,6 +189,10 @@ const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// `consumer_count >= 1` for the per-worker queue. Any failure
 /// (connect refused, channel error, NOT_FOUND, consumer_count=0)
 /// is bubbled as `Err`; the caller decides whether to retry.
+///
+/// All failure conditions — including queue-not-found — are flattened
+/// to Err so the poll loop in `wait_for_consumer` can treat them
+/// uniformly.
 async fn probe_once(amqp_url: &str, worker_id: &str) -> anyhow::Result<()> {
     let count = crate::amqp::passive_consumer_count(amqp_url, worker_id).await?;
     if count >= 1 {
@@ -227,10 +231,10 @@ pub async fn wait_for_consumer(
 
         match tokio::time::timeout(remaining, probe_once(amqp_url, worker_id)).await {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => last_err = Some(format_short(e)),
+            Ok(Err(e)) => last_err = Some(format_short(format!("{e:#}"))),
             Err(_elapsed) => {
                 last_err = Some(format!(
-                    "probe attempt exceeded remaining deadline ({}ms)",
+                    "probe timed out after {}ms (full attempt budget consumed)",
                     remaining.as_millis()
                 ));
             }
@@ -860,6 +864,11 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn wait_for_consumer_times_out_against_unreachable_broker() {
+        // Port 1 on loopback triggers ECONNREFUSED immediately on
+        // Linux/macOS. If running in a network namespace that drops
+        // SYNs silently, this test would time out via the per-attempt
+        // tokio::time::timeout (covered by the sibling #[ignore]'d
+        // wait_for_consumer_honors_deadline_when_connect_hangs).
         let start = std::time::Instant::now();
         let err = wait_for_consumer(
             "amqp://127.0.0.1:1",

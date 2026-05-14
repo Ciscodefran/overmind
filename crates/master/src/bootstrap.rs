@@ -233,10 +233,10 @@ pub async fn wait_for_consumer(
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => last_err = Some(format_short(format!("{e:#}"))),
             Err(_elapsed) => {
-                last_err = Some(format!(
+                last_err = Some(format_short(format!(
                     "probe timed out after {}ms (full attempt budget consumed)",
                     remaining.as_millis()
-                ));
+                )));
             }
         }
 

@@ -154,7 +154,16 @@ pub async fn declare_worker_queue(channel: &Channel, worker_id: &str) -> Result<
 /// state-tracking complexity we don't need at < 30 attempts per minute.
 pub async fn passive_consumer_count(url: &str, worker_id: &str) -> Result<u32> {
     let client = AmqpClient::connect(url).await?;
-    let channel = client.open_channel().await?;
+    // Bypass `open_channel()`: it enables publisher confirms (an extra
+    // RPC plus tracking state for confirms that will never arrive on
+    // a probe-only channel). Same module, so accessing the private
+    // `conn` field is legal — keeps the "lapin types stay in amqp.rs"
+    // boundary intact while saving a round-trip per probe attempt.
+    let channel = client
+        .conn
+        .create_channel()
+        .await
+        .context("opening AMQP channel for passive probe")?;
     let name = worker_queue_name(worker_id);
     let queue = channel
         .queue_declare(

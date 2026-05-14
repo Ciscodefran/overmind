@@ -139,11 +139,12 @@ fn find_overmind_marker(text: &str) -> Option<String> {
 /// URL. Output: `"OVERMIND_MASTER_AMQP=<url>\n"` (trailing newline so
 /// systemd's `EnvironmentFile=` parser sees a complete line).
 ///
-/// The caller is expected to have validated `master_amqp` via
-/// `validate_amqp_url_for_envfile` first; this function performs no
-/// escaping.
-pub fn render_env_file(master_amqp: &str) -> String {
-    format!("OVERMIND_MASTER_AMQP={master_amqp}\n")
+/// Returns `BootstrapError::AmqpUrlInvalid` if the URL contains
+/// characters unsafe for systemd's `EnvironmentFile=` parser — see
+/// `validate_amqp_url_for_envfile` for the exact char list.
+pub fn render_env_file(master_amqp: &str) -> Result<String, BootstrapError> {
+    validate_amqp_url_for_envfile(master_amqp)?;
+    Ok(format!("OVERMIND_MASTER_AMQP={master_amqp}\n"))
 }
 
 /// Reject URLs containing characters that would break systemd's
@@ -153,15 +154,23 @@ pub fn render_env_file(master_amqp: &str) -> String {
 /// Forbidden: `\n`, `\r`, `\0`, `"`, `'`, `\`. RFC 3986-compliant
 /// AMQP URLs do not contain any of these, so this is a tight,
 /// defensive check rather than a parser.
+///
+/// Returns the first violation found; subsequent ones surface on
+/// re-validation. Per `systemd.exec(5)`, the chars `$`, `=`, `#`,
+/// and `;` are deliberately allowed: `EnvironmentFile=` does NOT
+/// expand `$`, the FIRST `=` is the var/value separator, and `#`/`;`
+/// are comment markers only at line start (the value never starts
+/// a line).
 pub fn validate_amqp_url_for_envfile(url: &str) -> Result<(), BootstrapError> {
-    for (idx, ch) in url.char_indices() {
+    // char_indices() yields the byte offset of the start of each char.
+    for (byte_idx, ch) in url.char_indices() {
         let reason = match ch {
-            '\n' => Some(format!("newline (0x0a) at byte offset {idx}")),
-            '\r' => Some(format!("carriage return (0x0d) at byte offset {idx}")),
-            '\0' => Some(format!("null byte (0x00) at byte offset {idx}")),
-            '"'  => Some(format!("double-quote at byte offset {idx}")),
-            '\'' => Some(format!("single-quote at byte offset {idx}")),
-            '\\' => Some(format!("backslash at byte offset {idx}")),
+            '\n' => Some(format!("newline (0x0a) at byte offset {byte_idx}")),
+            '\r' => Some(format!("carriage return (0x0d) at byte offset {byte_idx}")),
+            '\0' => Some(format!("null byte (0x00) at byte offset {byte_idx}")),
+            '"'  => Some(format!("double-quote at byte offset {byte_idx}")),
+            '\'' => Some(format!("single-quote at byte offset {byte_idx}")),
+            '\\' => Some(format!("backslash at byte offset {byte_idx}")),
             _ => None,
         };
         if let Some(r) = reason {
@@ -285,46 +294,53 @@ async fn run_bootstrap_inner(
         return Err(BootstrapError::MasterWorkerBinaryMissing { path: bin_path });
     }
 
-    // 1. Render the unit in memory.
-    let unit_text = render_unit_template(worker_id, &cfg.master.rabbitmq_url)?;
+    // 1. Render + validate the env file in memory (Issue #14 — URL no
+    // longer flows through the systemd unit). render_env_file returns
+    // BootstrapError::AmqpUrlInvalid if the URL has chars unsafe for
+    // EnvironmentFile=, fast-failing before any SSH attempt.
+    let env_text = render_env_file(&cfg.master.rabbitmq_url)?;
+    let env_sha = sha256_hex(env_text.as_bytes());
+
+    // 2. Render the unit in memory (worker-id only).
+    let unit_text = render_unit_template(worker_id)?;
     let unit_sha = sha256_hex(unit_text.as_bytes());
 
-    // 2. sha256 the binary. Async read avoids blocking the tokio
+    // 3. sha256 the binary. Async read avoids blocking the tokio
     // current-thread executor; the binary is small (~10 MB) but the
     // principle still holds.
     let bin_bytes = tokio::fs::read(&bin_path).await?;
     let bin_sha = sha256_hex(&bin_bytes);
 
-    // 3. Write the rendered unit to a local temp file so scp can transfer it.
-    let mut unit_tmp = tempfile::NamedTempFile::new()?;
+    // 4. Write the rendered unit and env file to local temp files so
+    // scp can transfer them. NamedTempFile defaults to mode 0600.
     use std::io::Write as _;
+    let mut unit_tmp = tempfile::NamedTempFile::new()?;
     unit_tmp.write_all(unit_text.as_bytes())?;
     unit_tmp.flush()?;
+    let mut env_tmp = tempfile::NamedTempFile::new()?;
+    env_tmp.write_all(env_text.as_bytes())?;
+    env_tmp.flush()?;
 
-    // 4. Make a private remote tmpdir via `mktemp -d` on the worker.
-    // `mktemp -d` creates the directory with mode 0700 owned by
-    // `ssh_user`, defeating the symlink-TOCTOU class of attacks that
-    // would otherwise be possible against predictable paths like
-    // `/tmp/overmind-worker.<pid>-<nanos>`.
+    // 5. Make a private remote tmpdir via `mktemp -d` on the worker.
     let remote_tmpdir = make_remote_tmpdir(&identity, &worker.ssh_user, &worker.host).await?;
     let remote_bin_path = format!("{remote_tmpdir}/overmind-worker");
     let remote_unit_path = format!("{remote_tmpdir}/overmind-worker.service");
+    let remote_env_path = format!("{remote_tmpdir}/worker.env");
 
-    // 5. scp the binary.
+    // 6. Three scp transfers.
     scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
-    // 6. scp the rendered unit.
     scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
+    scp_file(&identity, env_tmp.path(), &worker.ssh_user, &worker.host, &remote_env_path).await?;
 
-    // 7. ssh + pipe the bash script with positional args. The script
-    // derives the per-file tmp paths from `<remote_tmpdir>` and cleans
-    // the directory up via an EXIT trap.
+    // 7. ssh + pipe the bash script. Five positional args now (added
+    // env-sha at position 4).
     let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
     let exit = run_remote_script(
         &identity,
         &worker.ssh_user,
         &worker.host,
         script_text,
-        &[worker_id, &bin_sha, &unit_sha, &remote_tmpdir],
+        &[worker_id, &bin_sha, &unit_sha, &env_sha, &remote_tmpdir],
     )
     .await?;
     Ok(exit)
@@ -591,7 +607,7 @@ mod tests {
     #[test]
     fn render_env_file_emits_canonical_line() {
         assert_eq!(
-            render_env_file("amqp://localhost:5672"),
+            render_env_file("amqp://localhost:5672").unwrap(),
             "OVERMIND_MASTER_AMQP=amqp://localhost:5672\n"
         );
     }
@@ -599,9 +615,15 @@ mod tests {
     #[test]
     fn render_env_file_emits_canonical_line_for_credential_url() {
         assert_eq!(
-            render_env_file("amqp://user:pass@host:5672/vhost"),
+            render_env_file("amqp://user:pass@host:5672/vhost").unwrap(),
             "OVERMIND_MASTER_AMQP=amqp://user:pass@host:5672/vhost\n"
         );
+    }
+
+    #[test]
+    fn render_env_file_rejects_invalid_url() {
+        let err = render_env_file("amqp://h\n").unwrap_err();
+        assert!(matches!(err, BootstrapError::AmqpUrlInvalid { .. }));
     }
 
     #[test]

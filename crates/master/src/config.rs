@@ -26,6 +26,7 @@ pub struct MasterSection {
     pub database_url: String,
     pub docker_registry: String,
     pub nfs_export: String,
+    pub nfs_host: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -107,6 +108,7 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         ("database_url", &cfg.master.database_url),
         ("docker_registry", &cfg.master.docker_registry),
         ("nfs_export", &cfg.master.nfs_export),
+        ("nfs_host", &cfg.master.nfs_host),
     ];
     for (name, value) in master_fields {
         if value.trim().is_empty() {
@@ -155,6 +157,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 
 workers:
   - id: worker-01
@@ -183,6 +186,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 notifications:
   telegram: {}
@@ -195,6 +199,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
   bogus_field: "x"
 workers: []
 "#;
@@ -206,6 +211,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -257,6 +263,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: a
@@ -285,6 +292,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -339,6 +347,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 "#;
         let f = write_tmp_yaml(body);
@@ -363,6 +372,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: a
@@ -401,6 +411,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -471,6 +482,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: ""
     host: localhost
@@ -498,6 +510,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: ""
@@ -525,6 +538,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -552,6 +566,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -593,6 +608,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -604,5 +620,57 @@ workers:
         let f = write_tmp_yaml(body);
         let cfg = load_from_path(f.path()).expect("disabled workers are valid");
         assert!(!cfg.workers[0].enabled);
+    }
+
+    #[test]
+    fn nfs_host_missing_field_returns_parse_error() {
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+        let f = write_tmp_yaml(body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Parse(inner, _) => {
+                assert!(
+                    inner.to_string().contains("nfs_host"),
+                    "expected missing-field error mentioning 'nfs_host', got: {inner}"
+                );
+            }
+            other => panic!("expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_master_nfs_host_rejected() {
+        let body = body_with_master_field("nfs_host", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.nfs_host is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whitespace_only_master_nfs_host_rejected() {
+        let body = body_with_master_field("nfs_host", "   ");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.nfs_host is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
     }
 }

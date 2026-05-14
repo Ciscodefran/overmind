@@ -13,6 +13,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 
 workers:
   - id: worker-01
@@ -44,6 +45,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 "#;
     let f = write_tmp_yaml(body);
@@ -60,6 +62,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: a
@@ -93,6 +96,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 policies:
   grace_window_seconds: 120

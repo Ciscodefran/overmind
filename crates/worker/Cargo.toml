@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 overmind = { path = "../master" }
 anyhow.workspace = true
+async-trait.workspace = true
 bollard.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -25,4 +26,4 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }

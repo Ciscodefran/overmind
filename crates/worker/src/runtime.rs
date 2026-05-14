@@ -17,6 +17,19 @@ pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
 #[allow(dead_code)]
 pub const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 
+#[allow(dead_code)]
+pub const NFS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+#[allow(dead_code)]
+pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
+
+/// Slice 5: small surface over Docker's kill semantics, so the watchdog
+/// is testable without bollard. Implemented for `crate::docker::DockerSpawner`
+/// in production (Task 13).
+#[async_trait::async_trait]
+pub trait DockerKill: Send + Sync {
+    async fn kill(&self, container_id: &str) -> anyhow::Result<()>;
+}
+
 /// Slice 5: pre-spawn NFS reachability check. Returns Ok if the marker
 /// exists and metadata returns within `timeout`. The probe is taken as
 /// a closure so tests can inject `pending`, `Err(NotFound)`, etc.,
@@ -41,6 +54,59 @@ where
             "NFS unreachable: metadata timeout after {}s",
             timeout.as_secs()
         )),
+    }
+}
+
+/// Slice 5: in-flight NFS reachability watchdog. Probes `probe` every
+/// `interval`; when `threshold` consecutive probes fail, calls
+/// `killer.kill(container_id)` and returns Some(error_message). Returns
+/// None if cancelled before the threshold. `probe_timeout` bounds each
+/// individual probe.
+#[allow(dead_code)]
+pub async fn watchdog<K, F, Fut>(
+    killer: K,
+    container_id: String,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    mut probe: F,
+    probe_timeout: Duration,
+    interval: Duration,
+    threshold: u32,
+) -> Option<String>
+where
+    K: DockerKill,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut consecutive_fails: u32 = 0;
+    loop {
+        if *cancel.borrow() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    return None;
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+        let probe_result = tokio::time::timeout(probe_timeout, probe()).await;
+        let ok = matches!(probe_result, Ok(Ok(())));
+        if ok {
+            consecutive_fails = 0;
+        } else {
+            consecutive_fails += 1;
+            if consecutive_fails >= threshold {
+                if let Err(e) = killer.kill(&container_id).await {
+                    tracing::warn!("watchdog kill failed for {container_id}: {e:#}");
+                }
+                let approx_secs = interval.as_secs() * u64::from(threshold);
+                return Some(format!(
+                    "NFS unreachable (in-flight): probe failed {threshold}× over ~{approx_secs}s, container killed"
+                ));
+            }
+        }
     }
 }
 
@@ -251,6 +317,106 @@ fn past_deadline(deadline_at: &str) -> bool {
             tracing::warn!("unparseable deadline_at {deadline_at:?}: {e}; treating as not expired");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct RecordingKill {
+        kills: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl DockerKill for RecordingKill {
+        async fn kill(&self, _container_id: &str) -> anyhow::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_kills_after_threshold_consecutive_failures() {
+        let kills = Arc::new(AtomicU32::new(0));
+        let killer = RecordingKill { kills: kills.clone() };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let probe_calls = Arc::new(AtomicU32::new(0));
+        let probe_calls_for_closure = probe_calls.clone();
+        let probe = move || {
+            let calls = probe_calls_for_closure.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), io::Error>(io::Error::from(io::ErrorKind::Other))
+            }
+        };
+
+        let handle = tokio::spawn(watchdog(
+            killer,
+            "test-id".to_string(),
+            cancel_rx,
+            probe,
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            3,
+        ));
+
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_millis(11)).await;
+        }
+        let outcome = handle.await.expect("watchdog joined");
+        assert!(outcome.is_some(), "expected error message on threshold breach");
+        let msg = outcome.unwrap();
+        assert!(msg.starts_with("NFS unreachable (in-flight)"), "got: {msg}");
+        assert!(kills.load(Ordering::SeqCst) >= 1, "expected kill to be called");
+        drop(cancel_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watchdog_recovery_resets_consecutive_counter() {
+        let kills = Arc::new(AtomicU32::new(0));
+        let killer = RecordingKill { kills: kills.clone() };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for_closure = calls.clone();
+        #[allow(clippy::if_same_then_else)]
+        let probe = move || {
+            let calls = calls_for_closure.clone();
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                // Pattern: fail, fail, OK, fail, fail — never 3 consecutive.
+                if n == 2 {
+                    Ok::<(), io::Error>(())
+                } else if n < 5 {
+                    Err::<(), io::Error>(io::Error::from(io::ErrorKind::Other))
+                } else {
+                    Err::<(), io::Error>(io::Error::from(io::ErrorKind::Other))
+                }
+            }
+        };
+
+        let handle = tokio::spawn(watchdog(
+            killer,
+            "test-id".to_string(),
+            cancel_rx,
+            probe,
+            Duration::from_millis(1),
+            Duration::from_millis(10),
+            3,
+        ));
+
+        for _ in 0..6 {
+            tokio::time::advance(Duration::from_millis(11)).await;
+        }
+        let _ = cancel_tx.send(true);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let outcome = handle.await.expect("watchdog joined");
+        assert!(outcome.is_none(), "expected None (cancel before threshold)");
+        assert_eq!(kills.load(Ordering::SeqCst), 0);
     }
 }
 

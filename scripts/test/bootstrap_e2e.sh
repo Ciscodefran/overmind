@@ -494,7 +494,8 @@ workers:
     enabled: true
 EOF
 chmod a+r "$case7_config"
-# Re-bootstrap with the updated URL so the unit's --master-amqp matches.
+# Re-bootstrap with the updated URL so /etc/overmind/worker.env matches
+# the broker URL the in-host RabbitMQ is reachable at (via host network).
 # SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
 # shellcheck disable=SC2024
 sudo -u overmind "$overmind_bin" --config "$case7_config" \

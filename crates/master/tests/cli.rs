@@ -279,7 +279,7 @@ workers:
 }
 
 #[test]
-fn submit_test_job_ignores_rabbitmq_env_var() {
+fn submit_test_job_ignores_master_amqp_env_var() {
     // Regression test for the silent-divergence failure mode that drove
     // the env-override removal. The config points at a port nothing is
     // listening on; the env var points at a poison URL. The connect

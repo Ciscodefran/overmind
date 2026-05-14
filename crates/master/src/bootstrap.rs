@@ -451,15 +451,22 @@ async fn run_bootstrap_inner(
     scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
     scp_file(&identity, env_tmp.path(), &worker.ssh_user, &worker.host, &remote_env_path).await?;
 
-    // 7. ssh + pipe the bash script. Five positional args now (added
-    // env-sha at position 4).
+    // 7. ssh + pipe the bash script. Six positional args now (added
+    // nfs_host at position 6 for Slice 5).
     let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
     let exit = run_remote_script(
         &identity,
         &worker.ssh_user,
         &worker.host,
         script_text,
-        &[worker_id, &bin_sha, &unit_sha, &env_sha, &remote_tmpdir],
+        &[
+            worker_id,
+            &bin_sha,
+            &unit_sha,
+            &env_sha,
+            &remote_tmpdir,
+            &cfg.master.nfs_host,
+        ],
     )
     .await?;
 

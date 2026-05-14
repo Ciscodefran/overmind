@@ -48,8 +48,11 @@ pub fn redact_userinfo(url: &str) -> String {
         None => return url.to_string(),
     };
     let after_scheme = &url[scheme_sep..];
-    // Bound the userinfo search to the authority (before the next '/').
-    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    // Bound the userinfo search to the authority. Per RFC 3986 §3.2 the
+    // authority is terminated by the first `/`, `?`, or `#`.
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     let at_in_authority = match authority.find('@') {
         Some(i) => i,
@@ -279,6 +282,36 @@ mod tests {
         assert_eq!(
             redact_userinfo("amqp://u:p@a/b@c"),
             "amqp://***@a/b@c"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_treats_query_string_as_outside_authority() {
+        // Per RFC 3986 §3.2 the authority ends at `?`. An `@` inside the
+        // query string is not userinfo and must not trigger redaction.
+        assert_eq!(
+            redact_userinfo("amqp://host?user@domain"),
+            "amqp://host?user@domain"
+        );
+        // A genuine userinfo + a credential-free query string still
+        // redacts only the userinfo.
+        assert_eq!(
+            redact_userinfo("amqp://u:p@host?heartbeat=30"),
+            "amqp://***@host?heartbeat=30"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_treats_fragment_as_outside_authority() {
+        // Per RFC 3986 §3.2 the authority also ends at `#`. An `@` inside
+        // the fragment is not userinfo.
+        assert_eq!(
+            redact_userinfo("amqp://host#user@frag"),
+            "amqp://host#user@frag"
+        );
+        assert_eq!(
+            redact_userinfo("amqp://u:p@host#frag"),
+            "amqp://***@host#frag"
         );
     }
 

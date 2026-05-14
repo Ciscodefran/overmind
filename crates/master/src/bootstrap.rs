@@ -21,6 +21,7 @@ pub enum BootstrapError {
     SshFailure { ssh_user: String, host: String, exit_code: Option<i32>, stderr: String },
     RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
     UnitTemplate(String),
+    AmqpUrlInvalid { reason: String },
     Io(std::io::Error),
 }
 
@@ -69,6 +70,9 @@ impl fmt::Display for BootstrapError {
                     last_step.as_deref().unwrap_or("<unknown>")
                 )
             }
+            BootstrapError::AmqpUrlInvalid { reason } => {
+                write!(f, "master.rabbitmq_url contains characters unsafe for systemd EnvironmentFile: {reason}")
+            }
             BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
             BootstrapError::Io(e) => write!(f, "io error: {e}"),
         }
@@ -94,17 +98,15 @@ impl From<std::io::Error> for BootstrapError {
 /// The vendored systemd unit template (single source of truth — spec §3 D6).
 const UNIT_TEMPLATE: &str = include_str!("../../../systemd/overmind-worker.service");
 
-/// Marker tokens the template uses for substitution.
+/// Marker token the template uses for substitution.
 const WORKER_ID_MARKER: &str = "__OVERMIND_WORKER_ID__";
-const MASTER_AMQP_MARKER: &str = "__OVERMIND_MASTER_AMQP__";
 
-/// Render the vendored unit template. Substitutes `__OVERMIND_WORKER_ID__`
-/// and `__OVERMIND_MASTER_AMQP__`, percent-escapes the AMQP URL (`%` →
-/// `%%`) so systemd does not interpret encoded URL components like
-/// `/%2f` as unit specifiers. Returns Err if any `__OVERMIND_*__` token
-/// remains in the output.
-pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String, BootstrapError> {
-    render_unit_template_from(UNIT_TEMPLATE, worker_id, master_amqp)
+/// Render the vendored unit template. Substitutes
+/// `__OVERMIND_WORKER_ID__`. Returns Err if any `__OVERMIND_*__` token
+/// remains in the output. The AMQP URL no longer enters the unit
+/// (Issue #14); it lives in `/etc/overmind/worker.env` instead.
+pub fn render_unit_template(worker_id: &str) -> Result<String, BootstrapError> {
+    render_unit_template_from(UNIT_TEMPLATE, worker_id)
 }
 
 /// Inner helper used by the rendering function and by tests that need to
@@ -112,12 +114,8 @@ pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String
 fn render_unit_template_from(
     template: &str,
     worker_id: &str,
-    master_amqp: &str,
 ) -> Result<String, BootstrapError> {
-    let escaped_amqp = master_amqp.replace('%', "%%");
-    let rendered = template
-        .replace(WORKER_ID_MARKER, worker_id)
-        .replace(MASTER_AMQP_MARKER, &escaped_amqp);
+    let rendered = template.replace(WORKER_ID_MARKER, worker_id);
     if let Some(remaining) = find_overmind_marker(&rendered) {
         return Err(BootstrapError::UnitTemplate(format!(
             "unsubstituted marker '{remaining}' in rendered unit"
@@ -135,6 +133,51 @@ fn find_overmind_marker(text: &str) -> Option<String> {
     let after_prefix = &tail["__OVERMIND_".len()..];
     let end = after_prefix.find("__")?;
     Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
+/// Render the contents of `/etc/overmind/worker.env` for a given AMQP
+/// URL. Output: `"OVERMIND_MASTER_AMQP=<url>\n"` (trailing newline so
+/// systemd's `EnvironmentFile=` parser sees a complete line).
+///
+/// Returns `BootstrapError::AmqpUrlInvalid` if the URL contains
+/// characters unsafe for systemd's `EnvironmentFile=` parser — see
+/// `validate_amqp_url_for_envfile` for the exact char list.
+pub fn render_env_file(master_amqp: &str) -> Result<String, BootstrapError> {
+    validate_amqp_url_for_envfile(master_amqp)?;
+    Ok(format!("OVERMIND_MASTER_AMQP={master_amqp}\n"))
+}
+
+/// Reject URLs containing characters that would break systemd's
+/// `EnvironmentFile=` parser or open quote-injection in the rendered
+/// env file.
+///
+/// Forbidden: `\n`, `\r`, `\0`, `"`, `'`, `\`. RFC 3986-compliant
+/// AMQP URLs do not contain any of these, so this is a tight,
+/// defensive check rather than a parser.
+///
+/// Returns the first violation found; subsequent ones surface on
+/// re-validation. Per `systemd.exec(5)`, the chars `$`, `=`, `#`,
+/// and `;` are deliberately allowed: `EnvironmentFile=` does NOT
+/// expand `$`, the FIRST `=` is the var/value separator, and `#`/`;`
+/// are comment markers only at line start (the value never starts
+/// a line).
+pub fn validate_amqp_url_for_envfile(url: &str) -> Result<(), BootstrapError> {
+    // char_indices() yields the byte offset of the start of each char.
+    for (byte_idx, ch) in url.char_indices() {
+        let reason = match ch {
+            '\n' => Some(format!("newline (0x0a) at byte offset {byte_idx}")),
+            '\r' => Some(format!("carriage return (0x0d) at byte offset {byte_idx}")),
+            '\0' => Some(format!("null byte (0x00) at byte offset {byte_idx}")),
+            '"'  => Some(format!("double-quote at byte offset {byte_idx}")),
+            '\'' => Some(format!("single-quote at byte offset {byte_idx}")),
+            '\\' => Some(format!("backslash at byte offset {byte_idx}")),
+            _ => None,
+        };
+        if let Some(r) = reason {
+            return Err(BootstrapError::AmqpUrlInvalid { reason: r });
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the SSH private key path. Precedence: explicit flag > the
@@ -251,46 +294,53 @@ async fn run_bootstrap_inner(
         return Err(BootstrapError::MasterWorkerBinaryMissing { path: bin_path });
     }
 
-    // 1. Render the unit in memory.
-    let unit_text = render_unit_template(worker_id, &cfg.master.rabbitmq_url)?;
+    // 1. Render + validate the env file in memory (Issue #14 — URL no
+    // longer flows through the systemd unit). render_env_file returns
+    // BootstrapError::AmqpUrlInvalid if the URL has chars unsafe for
+    // EnvironmentFile=, fast-failing before any SSH attempt.
+    let env_text = render_env_file(&cfg.master.rabbitmq_url)?;
+    let env_sha = sha256_hex(env_text.as_bytes());
+
+    // 2. Render the unit in memory (worker-id only).
+    let unit_text = render_unit_template(worker_id)?;
     let unit_sha = sha256_hex(unit_text.as_bytes());
 
-    // 2. sha256 the binary. Async read avoids blocking the tokio
+    // 3. sha256 the binary. Async read avoids blocking the tokio
     // current-thread executor; the binary is small (~10 MB) but the
     // principle still holds.
     let bin_bytes = tokio::fs::read(&bin_path).await?;
     let bin_sha = sha256_hex(&bin_bytes);
 
-    // 3. Write the rendered unit to a local temp file so scp can transfer it.
-    let mut unit_tmp = tempfile::NamedTempFile::new()?;
+    // 4. Write the rendered unit and env file to local temp files so
+    // scp can transfer them. NamedTempFile defaults to mode 0600.
     use std::io::Write as _;
+    let mut unit_tmp = tempfile::NamedTempFile::new()?;
     unit_tmp.write_all(unit_text.as_bytes())?;
     unit_tmp.flush()?;
+    let mut env_tmp = tempfile::NamedTempFile::new()?;
+    env_tmp.write_all(env_text.as_bytes())?;
+    env_tmp.flush()?;
 
-    // 4. Make a private remote tmpdir via `mktemp -d` on the worker.
-    // `mktemp -d` creates the directory with mode 0700 owned by
-    // `ssh_user`, defeating the symlink-TOCTOU class of attacks that
-    // would otherwise be possible against predictable paths like
-    // `/tmp/overmind-worker.<pid>-<nanos>`.
+    // 5. Make a private remote tmpdir via `mktemp -d` on the worker.
     let remote_tmpdir = make_remote_tmpdir(&identity, &worker.ssh_user, &worker.host).await?;
     let remote_bin_path = format!("{remote_tmpdir}/overmind-worker");
     let remote_unit_path = format!("{remote_tmpdir}/overmind-worker.service");
+    let remote_env_path = format!("{remote_tmpdir}/worker.env");
 
-    // 5. scp the binary.
+    // 6. Three scp transfers.
     scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
-    // 6. scp the rendered unit.
     scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
+    scp_file(&identity, env_tmp.path(), &worker.ssh_user, &worker.host, &remote_env_path).await?;
 
-    // 7. ssh + pipe the bash script with positional args. The script
-    // derives the per-file tmp paths from `<remote_tmpdir>` and cleans
-    // the directory up via an EXIT trap.
+    // 7. ssh + pipe the bash script. Five positional args now (added
+    // env-sha at position 4).
     let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
     let exit = run_remote_script(
         &identity,
         &worker.ssh_user,
         &worker.host,
         script_text,
-        &[worker_id, &bin_sha, &unit_sha, &remote_tmpdir],
+        &[worker_id, &bin_sha, &unit_sha, &env_sha, &remote_tmpdir],
     )
     .await?;
     Ok(exit)
@@ -496,50 +546,27 @@ mod tests {
     }
 
     #[test]
-    fn render_unit_template_substitutes_placeholders() {
-        let out = render_unit_template("worker-01", "amqp://m:5672").unwrap();
+    fn render_unit_template_substitutes_worker_id() {
+        // The credential-leak invariants (no --master-amqp, no amqp://, has
+        // EnvironmentFile=) are exercised by the integration-tests drift-guard
+        // `rendered_unit_contains_no_amqp_url` in tests/bootstrap.rs.
+        let out = render_unit_template("worker-01").unwrap();
         assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
-        assert!(!out.contains("__OVERMIND_MASTER_AMQP__"), "marker leaked: {out}");
         assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
-        assert!(out.contains("--master-amqp amqp://m:5672"), "missing amqp substitution: {out}");
     }
 
     #[test]
     fn render_unit_template_rejects_unsubstituted_marker() {
         let template = "Foo=__OVERMIND_WORKER_ID__\nBar=__OVERMIND_LEFTOVER__\n";
-        let err = render_unit_template_from(template, "wid", "url").unwrap_err();
+        let err = render_unit_template_from(template, "wid").unwrap_err();
         let s = format!("{err}");
         assert!(s.contains("__OVERMIND_LEFTOVER__"), "{s}");
     }
 
     #[test]
-    fn render_unit_template_escapes_percent_in_amqp() {
-        let out = render_unit_template("worker-01", "amqp://u:p@h:5672/%2f").unwrap();
-        assert!(
-            out.contains("--master-amqp amqp://u:p@h:5672/%%2f"),
-            "expected %%2f (systemd-escaped), got: {out}"
-        );
-        let execstart = out.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
-        for w in execstart.as_bytes().windows(2) {
-            if w[0] == b'%' && w[1].is_ascii_alphabetic() {
-                panic!("unescaped systemd specifier '%{}' in: {execstart}", w[1] as char);
-            }
-        }
-    }
-
-    #[test]
-    fn render_unit_template_passes_through_amqp_without_percent_unchanged() {
-        let out = render_unit_template("worker-01", "amqp://localhost:5672").unwrap();
-        assert!(
-            out.contains("--master-amqp amqp://localhost:5672"),
-            "expected literal pass-through, got: {out}"
-        );
-    }
-
-    #[test]
     fn render_unit_template_matches_vendored_file() {
         let want = include_str!("../tests/fixtures/overmind-worker.rendered");
-        let got = render_unit_template("worker-test", "amqp://broker:5672").unwrap();
+        let got = render_unit_template("worker-test").unwrap();
         assert_eq!(got, want, "rendered output drifted from golden fixture");
     }
 
@@ -572,5 +599,88 @@ mod tests {
             "[INFO] 04 var-overmind-layout: done".to_string(),
         ];
         assert_eq!(find_last_step(&lines).as_deref(), Some("00 preflight"));
+    }
+
+    #[test]
+    fn render_env_file_emits_canonical_line() {
+        assert_eq!(
+            render_env_file("amqp://localhost:5672").unwrap(),
+            "OVERMIND_MASTER_AMQP=amqp://localhost:5672\n"
+        );
+    }
+
+    #[test]
+    fn render_env_file_emits_canonical_line_for_credential_url() {
+        assert_eq!(
+            render_env_file("amqp://user:pass@host:5672/vhost").unwrap(),
+            "OVERMIND_MASTER_AMQP=amqp://user:pass@host:5672/vhost\n"
+        );
+    }
+
+    #[test]
+    fn render_env_file_rejects_invalid_url() {
+        let err = render_env_file("amqp://h\n").unwrap_err();
+        assert!(matches!(err, BootstrapError::AmqpUrlInvalid { .. }));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_accepts_typical_url() {
+        assert!(validate_amqp_url_for_envfile("amqp://localhost:5672").is_ok());
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_accepts_credential_url() {
+        assert!(validate_amqp_url_for_envfile("amqp://u:p@host:5672/%2fvhost").is_ok());
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_newline() {
+        let err = validate_amqp_url_for_envfile("amqp://h\n").unwrap_err();
+        match err {
+            BootstrapError::AmqpUrlInvalid { reason } => {
+                assert!(reason.contains("newline") || reason.contains("0x0a"), "{reason}");
+            }
+            other => panic!("expected AmqpUrlInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_carriage_return() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\r"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_null() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\0"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_double_quote() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\""),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_single_quote() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h'"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_backslash() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\\"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
     }
 }

@@ -58,6 +58,7 @@ fn script_does_not_embed_systemd_unit() {
         "ExecStart=/usr/local/bin/overmind-worker",
         "__OVERMIND_WORKER_ID__",
         "__OVERMIND_MASTER_AMQP__",
+        "OVERMIND_MASTER_AMQP=",
         "WantedBy=multi-user.target",
     ];
     for marker in forbidden_markers {
@@ -82,4 +83,15 @@ fn script_does_not_redirect_into_a_local_unit_file() {
              found '{pat}'. The master renders and scp's it (spec §3 D6)."
         );
     }
+}
+
+#[test]
+fn rendered_unit_contains_no_amqp_url() {
+    let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();
+    assert!(!rendered.contains("amqp://"),
+        "rendered unit must not contain any AMQP URL substring: {rendered}");
+    assert!(rendered.contains("EnvironmentFile=/etc/overmind/worker.env"),
+        "rendered unit must reference the env file: {rendered}");
+    assert!(!rendered.contains("--master-amqp"),
+        "rendered unit must not have --master-amqp on ExecStart=: {rendered}");
 }

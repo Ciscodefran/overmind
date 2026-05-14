@@ -15,9 +15,11 @@ use lapin::{
 pub const DEFAULT_AMQP_URL: &str = "amqp://localhost:5672";
 /// Worker-side env override for `--master-amqp`. The master path
 /// deliberately does not honor this (Slice 3 §10): config is the single
-/// source of truth on the master side. The worker keeps the fallback
-/// because it has no config file in Phase 1.
-pub const AMQP_URL_ENV: &str = "OVERMIND_RABBITMQ_URL";
+/// source of truth on the master side. The worker reads this env var
+/// from its systemd `EnvironmentFile=/etc/overmind/worker.env` (Issue
+/// #14) — a root-only file the master writes during `bootstrap-worker`.
+/// The same env var name also works for manual / CI invocations.
+pub const MASTER_AMQP_ENV: &str = "OVERMIND_MASTER_AMQP";
 
 /// Worker-side broker-URL resolution helper: env override if set and
 /// non-empty, otherwise the hard-coded default. Not used on the master
@@ -27,6 +29,40 @@ pub fn resolve_amqp_url(env_value: Option<&str>) -> String {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => DEFAULT_AMQP_URL.to_string(),
     }
+}
+
+/// Redact the userinfo component of an AMQP URL for log output.
+///
+/// Returns the input unchanged when no userinfo is present. Returns
+/// `<redacted>` for inputs containing `\n`, `\r`, or `\0` (defensive —
+/// those should never appear in a validated URL).
+///
+/// Hand-rolled (no `url` crate) because the only call site is the
+/// worker's startup log line.
+pub fn redact_userinfo(url: &str) -> String {
+    if url.contains('\n') || url.contains('\r') || url.contains('\0') {
+        return "<redacted>".to_string();
+    }
+    let scheme_sep = match url.find("://") {
+        Some(i) => i + 3,
+        None => return url.to_string(),
+    };
+    let after_scheme = &url[scheme_sep..];
+    // Bound the userinfo search to the authority. Per RFC 3986 §3.2 the
+    // authority is terminated by the first `/`, `?`, or `#`.
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let at_in_authority = match authority.find('@') {
+        Some(i) => i,
+        None => return url.to_string(),
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..scheme_sep]);
+    out.push_str("***");
+    out.push_str(&after_scheme[at_in_authority..]);
+    out
 }
 
 /// Per-worker job queue name. The default exchange routes by queue
@@ -199,3 +235,98 @@ pub async fn channel_has_unroutable_returns(channel: &Channel) -> Result<bool> {
     Ok(!returned.is_empty())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_userinfo_strips_password_from_credential_url() {
+        assert_eq!(
+            redact_userinfo("amqp://user:pass@host:5672/vhost"),
+            "amqp://***@host:5672/vhost"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_handles_amqps_scheme() {
+        assert_eq!(
+            redact_userinfo("amqps://u:p@h:5671"),
+            "amqps://***@h:5671"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_passes_through_credentialless_url() {
+        assert_eq!(
+            redact_userinfo("amqp://localhost:5672"),
+            "amqp://localhost:5672"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_passes_through_credentialless_url_with_path() {
+        assert_eq!(
+            redact_userinfo("amqp://localhost:5672/"),
+            "amqp://localhost:5672/"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_passes_through_non_url_input() {
+        assert_eq!(redact_userinfo("not-a-url"), "not-a-url");
+    }
+
+    #[test]
+    fn redact_userinfo_only_redacts_userinfo_at_authority() {
+        // The `@` after the first `/` is part of the path, not userinfo.
+        assert_eq!(
+            redact_userinfo("amqp://u:p@a/b@c"),
+            "amqp://***@a/b@c"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_treats_query_string_as_outside_authority() {
+        // Per RFC 3986 §3.2 the authority ends at `?`. An `@` inside the
+        // query string is not userinfo and must not trigger redaction.
+        assert_eq!(
+            redact_userinfo("amqp://host?user@domain"),
+            "amqp://host?user@domain"
+        );
+        // A genuine userinfo + a credential-free query string still
+        // redacts only the userinfo.
+        assert_eq!(
+            redact_userinfo("amqp://u:p@host?heartbeat=30"),
+            "amqp://***@host?heartbeat=30"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_treats_fragment_as_outside_authority() {
+        // Per RFC 3986 §3.2 the authority also ends at `#`. An `@` inside
+        // the fragment is not userinfo.
+        assert_eq!(
+            redact_userinfo("amqp://host#user@frag"),
+            "amqp://host#user@frag"
+        );
+        assert_eq!(
+            redact_userinfo("amqp://u:p@host#frag"),
+            "amqp://***@host#frag"
+        );
+    }
+
+    #[test]
+    fn redact_userinfo_returns_redacted_for_input_with_newline() {
+        assert_eq!(redact_userinfo("amqp://u:p@h\n"), "<redacted>");
+    }
+
+    #[test]
+    fn redact_userinfo_returns_redacted_for_input_with_carriage_return() {
+        assert_eq!(redact_userinfo("amqp://u:p@h\r"), "<redacted>");
+    }
+
+    #[test]
+    fn redact_userinfo_returns_redacted_for_input_with_null() {
+        assert_eq!(redact_userinfo("amqp://u:p@h\0"), "<redacted>");
+    }
+}

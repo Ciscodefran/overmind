@@ -11,28 +11,32 @@ shopt -s inherit_errexit
 IFS=$'\n\t'
 
 # ===== Positional args =====
-if [[ $# -ne 4 ]]; then
-  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <unit-sha> <remote-tmpdir> (got %d args)\n' "$#" >&2
+if [[ $# -ne 5 ]]; then
+  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <unit-sha> <env-sha> <remote-tmpdir> (got %d args)\n' "$#" >&2
   exit 2
 fi
 WORKER_ID="$1"
 EXPECTED_BIN_SHA="$2"
 EXPECTED_UNIT_SHA="$3"
-REMOTE_TMPDIR="$4"
+EXPECTED_ENV_SHA="$4"
+REMOTE_TMPDIR="$5"
 # The master `mktemp -d`'s this directory (mode 0700, owned by ssh_user)
-# before scp'ing the binary and rendered unit into it. Files derived
-# from REMOTE_TMPDIR are kept on names the master also knows so the two
-# sides stay in sync without an extra round-trip.
+# before scp'ing the binary, rendered unit, and env file into it. Files
+# derived from REMOTE_TMPDIR are kept on names the master also knows so
+# the two sides stay in sync without an extra round-trip.
 REMOTE_TMP_BIN="${REMOTE_TMPDIR}/overmind-worker"
 REMOTE_TMP_UNIT="${REMOTE_TMPDIR}/overmind-worker.service"
+REMOTE_TMP_ENV="${REMOTE_TMPDIR}/worker.env"
 
 # ===== Globals =====
 SUDO=""
 BIN_CHANGED=0
 UNIT_CHANGED=0
+ENV_CHANGED=0
 CURRENT_STEP="(init)"
 INSTALL_BIN=/usr/local/bin/overmind-worker
 INSTALL_UNIT=/etc/systemd/system/overmind-worker.service
+INSTALL_ENV=/etc/overmind/worker.env
 
 # Clean up the master-allocated tmpdir on any exit path (success, ERR
 # trap, or unhandled signal). The `|| true` keeps cleanup non-fatal if
@@ -88,7 +92,7 @@ step_00_preflight() {
     log_err 0 preflight "Ubuntu 22.04+ required; detected: ${os_ver:-unknown}"
     exit 1
   fi
-  for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA REMOTE_TMPDIR; do
+  for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA EXPECTED_ENV_SHA REMOTE_TMPDIR; do
     local v="${!arg_name}"
     if [[ -z "$v" ]]; then
       log_err 0 preflight "positional arg $arg_name is empty"
@@ -191,85 +195,119 @@ step_05_install_worker_binary() {
   rm -f "$REMOTE_TMP_BIN"
 }
 
-# ===== Step 06: install systemd unit =====
-step_06_install_systemd_unit() {
-  CURRENT_STEP="06 install-systemd-unit"
-  log_step 6 install-systemd-unit
+# ===== Step 06: /etc/overmind layout =====
+step_06_etc_overmind_layout() {
+  CURRENT_STEP="06 etc-overmind-layout"
+  log_step 6 etc-overmind-layout
+  $SUDO install -d -m 0755 -o root -g root /etc/overmind
+}
+
+# ===== Step 07: install systemd unit =====
+step_07_install_systemd_unit() {
+  CURRENT_STEP="07 install-systemd-unit"
+  log_step 7 install-systemd-unit
   if [[ ! -f "$REMOTE_TMP_UNIT" ]]; then
-    log_err 6 install-systemd-unit "scp'd unit missing at $REMOTE_TMP_UNIT"
+    log_err 7 install-systemd-unit "scp'd unit missing at $REMOTE_TMP_UNIT"
     exit 1
   fi
   local candidate_sha installed_sha
   candidate_sha=$(sha256_of "$REMOTE_TMP_UNIT")
   if [[ "$candidate_sha" != "$EXPECTED_UNIT_SHA" ]]; then
-    log_err 6 install-systemd-unit "scp'd unit sha mismatch (expected=$EXPECTED_UNIT_SHA got=$candidate_sha)"
+    log_err 7 install-systemd-unit "scp'd unit sha mismatch (expected=$EXPECTED_UNIT_SHA got=$candidate_sha)"
     exit 1
   fi
   installed_sha=$(sha256_or_empty "$INSTALL_UNIT")
   if [[ "$candidate_sha" == "$installed_sha" ]]; then
-    log_skip 6 install-systemd-unit "unit unchanged ($installed_sha)"
+    log_skip 7 install-systemd-unit "unit unchanged ($installed_sha)"
   else
     $SUDO install -m 0644 -o root -g root "$REMOTE_TMP_UNIT" "$INSTALL_UNIT"
     UNIT_CHANGED=1
-    log_info 6 install-systemd-unit "installed $INSTALL_UNIT"
+    log_info 7 install-systemd-unit "installed $INSTALL_UNIT"
   fi
   rm -f "$REMOTE_TMP_UNIT"
 }
 
-# ===== Step 07: daemon-reload =====
-step_07_daemon_reload() {
-  CURRENT_STEP="07 daemon-reload"
-  log_step 7 daemon-reload
+# ===== Step 08: install env file =====
+step_08_install_env_file() {
+  CURRENT_STEP="08 install-env-file"
+  log_step 8 install-env-file
+  if [[ ! -f "$REMOTE_TMP_ENV" ]]; then
+    log_err 8 install-env-file "scp'd env file missing at $REMOTE_TMP_ENV"
+    exit 1
+  fi
+  local candidate_sha installed_sha
+  candidate_sha=$(sha256_of "$REMOTE_TMP_ENV")
+  if [[ "$candidate_sha" != "$EXPECTED_ENV_SHA" ]]; then
+    log_err 8 install-env-file "scp'd env file sha mismatch (expected=$EXPECTED_ENV_SHA got=$candidate_sha)"
+    exit 1
+  fi
+  installed_sha=$(sha256_or_empty "$INSTALL_ENV")
+  if [[ "$candidate_sha" == "$installed_sha" ]]; then
+    log_skip 8 install-env-file "env file unchanged ($installed_sha)"
+  else
+    $SUDO install -m 0600 -o root -g root "$REMOTE_TMP_ENV" "$INSTALL_ENV"
+    ENV_CHANGED=1
+    log_info 8 install-env-file "installed $INSTALL_ENV"
+  fi
+  rm -f "$REMOTE_TMP_ENV"
+}
+
+# ===== Step 09: daemon-reload =====
+# env-file changes don't require daemon-reload — systemd re-reads
+# EnvironmentFile= on each unit start.
+step_09_daemon_reload() {
+  CURRENT_STEP="09 daemon-reload"
+  log_step 9 daemon-reload
   if [[ "$UNIT_CHANGED" -eq 1 ]]; then
     $SUDO systemctl daemon-reload
-    log_info 7 daemon-reload "reloaded"
+    log_info 9 daemon-reload "reloaded"
   else
-    log_skip 7 daemon-reload "unit unchanged"
+    log_skip 9 daemon-reload "unit unchanged"
   fi
 }
 
-# ===== Step 08: enable =====
-step_08_enable() {
-  CURRENT_STEP="08 enable"
-  log_step 8 enable
+# ===== Step 10: enable =====
+step_10_enable() {
+  CURRENT_STEP="10 enable"
+  log_step 10 enable
   if $SUDO systemctl is-enabled --quiet overmind-worker.service; then
-    log_skip 8 enable "already enabled"
+    log_skip 10 enable "already enabled"
   else
     $SUDO systemctl enable overmind-worker.service
   fi
 }
 
-# ===== Step 09: start-or-restart =====
-step_09_start_or_restart() {
-  CURRENT_STEP="09 start-or-restart"
-  log_step 9 start-or-restart
-  if [[ "$BIN_CHANGED" -eq 1 || "$UNIT_CHANGED" -eq 1 ]]; then
+# ===== Step 11: start-or-restart =====
+step_11_start_or_restart() {
+  CURRENT_STEP="11 start-or-restart"
+  log_step 11 start-or-restart
+  if [[ "$BIN_CHANGED" -eq 1 || "$UNIT_CHANGED" -eq 1 || "$ENV_CHANGED" -eq 1 ]]; then
     $SUDO systemctl restart overmind-worker.service
-    log_info 9 start-or-restart "restarted (bin_changed=$BIN_CHANGED unit_changed=$UNIT_CHANGED)"
+    log_info 11 start-or-restart "restarted (bin_changed=$BIN_CHANGED unit_changed=$UNIT_CHANGED env_changed=$ENV_CHANGED)"
   elif ! $SUDO systemctl is-active --quiet overmind-worker.service; then
     $SUDO systemctl start overmind-worker.service
-    log_info 9 start-or-restart "started cold"
+    log_info 11 start-or-restart "started cold"
   else
-    log_skip 9 start-or-restart "service already active and unchanged; not restarting"
+    log_skip 11 start-or-restart "service already active and unchanged; not restarting"
   fi
 }
 
-# ===== Step 10: verify-active =====
-step_10_verify_active() {
-  CURRENT_STEP="10 verify-active"
-  log_step 10 verify-active
+# ===== Step 12: verify-active =====
+step_12_verify_active() {
+  CURRENT_STEP="12 verify-active"
+  log_step 12 verify-active
   if ! $SUDO systemctl is-active --quiet overmind-worker.service; then
-    log_err 10 verify-active "service is not active; recent journal:"
+    log_err 12 verify-active "service is not active; recent journal:"
     $SUDO journalctl -u overmind-worker.service -n 20 --no-pager >&2 || true
     exit 1
   fi
 }
 
-# ===== Step 11: summary =====
-step_11_summary() {
-  CURRENT_STEP="11 summary"
-  log_step 11 summary
-  printf 'bootstrap OK worker=%s bin_changed=%d unit_changed=%d\n' "$WORKER_ID" "$BIN_CHANGED" "$UNIT_CHANGED"
+# ===== Step 13: summary =====
+step_13_summary() {
+  CURRENT_STEP="13 summary"
+  log_step 13 summary
+  printf 'bootstrap OK worker=%s bin_changed=%d unit_changed=%d env_changed=%d\n' "$WORKER_ID" "$BIN_CHANGED" "$UNIT_CHANGED" "$ENV_CHANGED"
 }
 
 # ===== Main =====
@@ -280,12 +318,14 @@ main() {
   step_03_docker_group
   step_04_var_overmind_layout
   step_05_install_worker_binary
-  step_06_install_systemd_unit
-  step_07_daemon_reload
-  step_08_enable
-  step_09_start_or_restart
-  step_10_verify_active
-  step_11_summary
+  step_06_etc_overmind_layout
+  step_07_install_systemd_unit
+  step_08_install_env_file
+  step_09_daemon_reload
+  step_10_enable
+  step_11_start_or_restart
+  step_12_verify_active
+  step_13_summary
 }
 
 main "$@"

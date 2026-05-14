@@ -15,7 +15,10 @@ pub struct WorkerRuntime;
 
 impl WorkerRuntime {
     pub async fn run(worker_id: &str, amqp_url: &str) -> Result<()> {
-        tracing::info!("overmind-worker starting (id={worker_id}, amqp={amqp_url})");
+        tracing::info!(
+            "overmind-worker starting (id={worker_id}, amqp={})",
+            overmind::amqp::redact_userinfo(amqp_url)
+        );
 
         let client = AmqpClient::connect(amqp_url).await?;
         let channel = client.open_channel().await?;

@@ -22,7 +22,15 @@ WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
 # inside get their own `chmod a+r` as they are created.
 chmod 0755 "$WORK_DIR"
 CONFIG_FILE="$WORK_DIR/config.yaml"
-SSH_CONFIG=/home/overmind/.ssh/config
+# Resolve overmind user's actual home dir — install.sh creates a SYSTEM
+# user via `useradd --system --create-home`, and on some Debian/Ubuntu
+# configs that yields /var/lib/overmind rather than /home/overmind.
+OVERMIND_HOME="$(getent passwd overmind 2>/dev/null | cut -d: -f6)"
+[[ -n "$OVERMIND_HOME" ]] \
+  || { printf '[e2e] FAIL preflight: overmind user not in passwd database (run install.sh)\n' >&2; exit 1; }
+SSH_CONFIG="${OVERMIND_HOME}/.ssh/config"
+MASTER_SSH_KEY="${OVERMIND_HOME}/.ssh/id_ed25519"
+MASTER_SSH_PUBKEY="${OVERMIND_HOME}/.ssh/id_ed25519.pub"
 SSH_CONFIG_BACKUP=""
 trap cleanup EXIT
 
@@ -55,7 +63,7 @@ overmind_bin="$(command -v overmind || true)"
 command -v docker >/dev/null 2>&1 || fail "preflight: docker not on PATH"
 sudo -u overmind docker compose version >/dev/null 2>&1 || fail "preflight: 'docker compose' unavailable to overmind user"
 sudo -u overmind docker info >/dev/null 2>&1 || fail "preflight: 'docker info' failed for overmind user"
-[[ -f /home/overmind/.ssh/id_ed25519.pub ]] || fail "preflight: master pubkey at /home/overmind/.ssh/id_ed25519.pub missing"
+[[ -f "$MASTER_SSH_PUBKEY" ]] || fail "preflight: master pubkey at $MASTER_SSH_PUBKEY missing"
 ok "preflight passed"
 
 # ===== Write tmp config =====
@@ -78,13 +86,13 @@ chmod a+r "$CONFIG_FILE"
 
 # ===== Compose up =====
 log "compose: bringing up disposable worker"
-OVERMIND_E2E_PUBKEY="/home/overmind/.ssh/id_ed25519.pub" \
+OVERMIND_E2E_PUBKEY="$MASTER_SSH_PUBKEY" \
   sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d >/dev/null
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
   if sudo -u overmind ssh \
-      -i /home/overmind/.ssh/id_ed25519 \
+      -i "$MASTER_SSH_KEY" \
       -o BatchMode=yes \
       -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=2 \
@@ -96,7 +104,7 @@ while (( SECONDS < end )); do
   sleep 1
 done
 sudo -u overmind ssh \
-    -i /home/overmind/.ssh/id_ed25519 \
+    -i "$MASTER_SSH_KEY" \
     -o BatchMode=yes \
     -o StrictHostKeyChecking=accept-new \
     -p "$WORKER_SSH_PORT" \
@@ -112,7 +120,7 @@ run_bootstrap_worker() {
   sudo -u overmind "$overmind_bin" \
     --config "$CONFIG_FILE" \
     bootstrap-worker "$WORKER_ID" \
-    --ssh-identity /home/overmind/.ssh/id_ed25519 \
+    --ssh-identity "$MASTER_SSH_KEY" \
     >"$stdout_file" 2>"$stderr_file"
 }
 
@@ -174,6 +182,28 @@ master_sha=$(sha256sum /usr/local/bin/overmind-worker | awk '{print $1}')
 container_sha=$(container_exec sha256sum /usr/local/bin/overmind-worker | awk '{print $1}')
 [[ "$master_sha" == "$container_sha" ]] \
   || fail "case 1: installed binary sha mismatch (master=$master_sha worker=$container_sha)"
+
+# Issue #14: unit installed mode + no credentials.
+container_exec stat -c '%U:%G %a' /etc/systemd/system/overmind-worker.service \
+  | grep -qx "root:root 644" \
+  || fail "case 1: unit file wrong owner/mode"
+if container_exec grep -q 'amqp://' /etc/systemd/system/overmind-worker.service; then
+  fail "case 1: unit file leaks amqp:// URL"
+fi
+
+# Issue #14: env file mode + content.
+container_exec stat -c '%U:%G %a' /etc/overmind/worker.env \
+  | grep -qx "root:root 600" \
+  || fail "case 1: /etc/overmind/worker.env wrong owner/mode"
+container_exec grep -qE '^OVERMIND_MASTER_AMQP=' /etc/overmind/worker.env \
+  || fail "case 1: env file missing OVERMIND_MASTER_AMQP="
+
+# Issue #14: process argv hides the URL.
+worker_pid=$(container_exec systemctl show -p MainPID --value overmind-worker.service | tr -d '\r')
+if container_exec sh -c "tr '\\0' ' ' </proc/$worker_pid/cmdline" 2>/dev/null \
+    | grep -q -- '--master-amqp'; then
+  fail "case 1: worker process argv leaks --master-amqp"
+fi
 ok "case 1 passed"
 
 # ===== Helper: capture MainPID from systemctl show =====
@@ -193,8 +223,8 @@ set -e
 [[ "$case2_exit" -eq 0 ]] || fail "case 2: exit=$case2_exit
 --- stderr ---
 $(cat "$case2_stderr")"
-grep -Eq "bin_changed=0 unit_changed=0" "$case2_stdout" \
-  || fail "case 2: expected 'bin_changed=0 unit_changed=0', stdout:
+grep -Eq "bin_changed=0 unit_changed=0 env_changed=0" "$case2_stdout" \
+  || fail "case 2: expected 'bin_changed=0 unit_changed=0 env_changed=0', stdout:
 $(cat "$case2_stdout")"
 case2_main_pid=$(container_main_pid)
 [[ "$case1_main_pid" == "$case2_main_pid" ]] \
@@ -269,6 +299,32 @@ container_exec systemctl is-active --quiet overmind-worker.service \
   || fail "case 4: service not active after restart"
 ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
 
+# ===== Case 4b: env file changed → service restarts =====
+log "case 4b: env file changed → service restarts"
+# Bump the URL in the tmp config to a different (but still credential-free) URL.
+sed -i 's|rabbitmq_url: "amqp://localhost:5672"|rabbitmq_url: "amqp://127.0.0.1:5672"|' "$CONFIG_FILE"
+grep -q 'amqp://127.0.0.1:5672' "$CONFIG_FILE" \
+  || fail "case 4b: sed did not mutate $CONFIG_FILE — config schema may have drifted"
+case4b_pre_pid=$(container_main_pid)
+case4b_stdout="$WORK_DIR/case4b.stdout"
+case4b_stderr="$WORK_DIR/case4b.stderr"
+set +e
+run_bootstrap_worker "$case4b_stdout" "$case4b_stderr"
+case4b_exit=$?
+set -e
+[[ "$case4b_exit" -eq 0 ]] || fail "case 4b: exit=$case4b_exit
+--- stderr ---
+$(cat "$case4b_stderr")"
+grep -Eq "env_changed=1" "$case4b_stdout" \
+  || fail "case 4b: expected 'env_changed=1', stdout:
+$(cat "$case4b_stdout")"
+case4b_post_pid=$(container_main_pid)
+[[ "$case4b_pre_pid" != "$case4b_post_pid" ]] \
+  || fail "case 4b: MainPID unchanged after env file change ($case4b_pre_pid)"
+container_exec systemctl is-active --quiet overmind-worker.service \
+  || fail "case 4b: service not active after restart"
+ok "case 4b passed (MainPID $case4b_pre_pid -> $case4b_post_pid)"
+
 # ===== Case 5: UID mismatch =====
 # We can't trivially mutate UID 1000 inside the existing container
 # (changing the active user's uid mid-flight is hostile). Instead, spin
@@ -299,7 +355,7 @@ chmod a+r "$case5_config"
 sudo -u overmind docker run -d --rm \
   --name "$case5_container" \
   -p "127.0.0.1:${case5_port}:22" \
-  -v "/home/overmind/.ssh/id_ed25519.pub:/seed/id_ed25519.pub:ro" \
+  -v "$MASTER_SSH_PUBKEY:/seed/id_ed25519.pub:ro" \
   ubuntu:22.04 \
   bash -c '
     set -e
@@ -333,7 +389,7 @@ sudo -u overmind tee "$SSH_CONFIG" >/dev/null <"$case5_ssh_alias"
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
-  if sudo -u overmind ssh -i /home/overmind/.ssh/id_ed25519 \
+  if sudo -u overmind ssh -i "$MASTER_SSH_KEY" \
       -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 \
       -p "$case5_port" "overmind@127.0.0.1" true 2>/dev/null; then
     break
@@ -349,7 +405,7 @@ set +e
 sudo -u overmind "$overmind_bin" \
   --config "$case5_config" \
   bootstrap-worker "$case5_worker_id" \
-  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  --ssh-identity "$MASTER_SSH_KEY" \
   >"$case5_stdout" 2>"$case5_stderr"
 case5_exit=$?
 set -e
@@ -446,12 +502,13 @@ workers:
     enabled: true
 EOF
 chmod a+r "$case7_config"
-# Re-bootstrap with the updated URL so the unit's --master-amqp matches.
+# Re-bootstrap with the updated URL so /etc/overmind/worker.env matches
+# the broker URL the in-host RabbitMQ is reachable at (via host network).
 # SC2024: redirect is performed by the invoking shell (root), not sudo — intentional.
 # shellcheck disable=SC2024
 sudo -u overmind "$overmind_bin" --config "$case7_config" \
   bootstrap-worker "$WORKER_ID" \
-  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  --ssh-identity "$MASTER_SSH_KEY" \
   >"$WORK_DIR/case7-bootstrap.stdout" 2>"$WORK_DIR/case7-bootstrap.stderr" \
   || fail "case 7: re-bootstrap with updated AMQP URL failed
 $(cat "$WORK_DIR/case7-bootstrap.stderr")"

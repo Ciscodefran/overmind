@@ -2,7 +2,7 @@
 # scripts/test/smoke.sh — Slice 1 acceptance-criteria assertions.
 # Run on the master host AFTER scripts/install.sh completes.
 # Exit 0 if all checks pass; non-zero otherwise.
-# shellcheck disable=SC2016,SC2317
+# shellcheck disable=SC2016,SC2317,SC2329
 set -euo pipefail
 
 fail=0

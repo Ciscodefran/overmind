@@ -69,6 +69,7 @@ pub async fn submit_test_job(
     cfg: &MasterConfig,
     worker_id: &str,
     config_path: &std::path::Path,
+    assert_nfs: bool,
 ) -> ExitCode {
     // Pre-AMQP fast-fail: unknown / disabled worker → exit 1 without any
     // broker connection. Spec §8 step 3.
@@ -90,7 +91,22 @@ pub async fn submit_test_job(
         return ExitCode::from(1);
     }
 
-    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url).await {
+    let local_marker = if assert_nfs {
+        match crate::nfs::read_local_marker(cfg) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(
+                    "cannot read {}: {e}; install.sh step 06.7 or 'overmind reset-nfs-marker' missing?",
+                    crate::nfs::marker_path(cfg).display()
+                );
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url, assert_nfs, local_marker.as_deref()).await {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("submit failed: {e:#}");
@@ -99,12 +115,27 @@ pub async fn submit_test_job(
     }
 }
 
-async fn submit_test_job_inner(worker_id: &str, amqp_url: &str) -> Result<ExitCode> {
+async fn submit_test_job_inner(
+    worker_id: &str,
+    amqp_url: &str,
+    assert_nfs: bool,
+    local_marker: Option<&str>,
+) -> Result<ExitCode> {
     let start = Instant::now();
     let job_id = Uuid::new_v4().to_string();
 
-    let cmd = effective_cmd(std::env::var(TEST_CMD_ENV).ok().as_deref())
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let cmd = match std::env::var(TEST_CMD_ENV).ok().as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            parse_cmd_env(Some(raw))
+                .map_err(|e| anyhow::anyhow!(e))?
+                .expect("non-empty TEST_CMD_ENV")
+        }
+        _ if assert_nfs => vec![
+            "cat".to_string(),
+            "/mnt/overmind/test-marker.txt".to_string(),
+        ],
+        _ => DEFAULT_CMD.iter().map(|s| (*s).to_string()).collect(),
+    };
 
     let client = AmqpClient::connect(amqp_url).await?;
     // `open_channel` enables publisher confirms — required for the
@@ -139,7 +170,7 @@ async fn submit_test_job_inner(worker_id: &str, amqp_url: &str) -> Result<ExitCo
         submitted_at,
         deadline_at,
         timeout_ms: SUBMIT_TIMEOUT.as_millis() as u64,
-        assert_nfs: false,
+        assert_nfs,
     };
     let payload = serde_json::to_vec(&job).context("serializing job payload")?;
 
@@ -180,10 +211,9 @@ async fn submit_test_job_inner(worker_id: &str, amqp_url: &str) -> Result<ExitCo
                         break ExitCode::from(1);
                     }
                 };
-                match handle_reply(&delivery, &job_id, worker_id, start).await {
+                match handle_reply(&delivery, &job_id, worker_id, start, assert_nfs, local_marker).await {
                     HandleReply::Done(code) => break code,
                     HandleReply::WrongCorrelation => {
-                        // Ack and keep waiting until the deadline.
                         if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
                             tracing::warn!("ack failed for wrong-correlation delivery: {e}");
                         }
@@ -217,6 +247,8 @@ async fn handle_reply(
     job_id: &str,
     worker_id: &str,
     start: Instant,
+    assert_nfs: bool,
+    local_marker: Option<&str>,
 ) -> HandleReply {
     let correlation_ok = delivery
         .properties
@@ -234,7 +266,6 @@ async fn handle_reply(
     if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
         tracing::warn!("ack failed for matched delivery {job_id}: {e}");
     }
-    let elapsed_ms = start.elapsed().as_millis();
     let result: JobResult = match serde_json::from_slice(&delivery.data) {
         Ok(r) => r,
         Err(e) => {
@@ -242,6 +273,13 @@ async fn handle_reply(
             return HandleReply::Done(ExitCode::from(1));
         }
     };
+
+    if assert_nfs {
+        let expected = local_marker.expect("local_marker present when assert_nfs=true");
+        return HandleReply::Done(diff_marker(result, job_id, expected, start));
+    }
+
+    let elapsed_ms = start.elapsed().as_millis();
     match result.status {
         JobStatus::Success => match result.exit_code {
             Some(0) => {
@@ -271,6 +309,75 @@ async fn handle_reply(
             HandleReply::Done(ExitCode::from(1))
         }
     }
+}
+
+fn diff_marker(
+    result: JobResult,
+    job_id: &str,
+    expected: &str,
+    start: Instant,
+) -> ExitCode {
+    let elapsed_ms = start.elapsed().as_millis();
+    match result.status {
+        JobStatus::Success => match (result.exit_code, result.tracer_stdout.as_deref()) {
+            (Some(0), Some(got)) => {
+                if got.trim() == expected.trim() {
+                    tracing::info!(
+                        "job {job_id} NFS marker matched ({}) in {elapsed_ms}ms",
+                        short(expected.trim())
+                    );
+                    ExitCode::from(0)
+                } else {
+                    tracing::error!(
+                        "job {job_id} NFS marker mismatch (expected={} got={}) in {elapsed_ms}ms",
+                        short(expected.trim()),
+                        short(got.trim())
+                    );
+                    ExitCode::from(1)
+                }
+            }
+            (Some(0), None) => {
+                tracing::error!(
+                    "job {job_id} NFS assertion failed: worker did not return tracer_stdout (old worker?)"
+                );
+                ExitCode::from(1)
+            }
+            (Some(n), _) => {
+                tracing::error!(
+                    "job {job_id} NFS assertion failed: cat exited code={n} in {elapsed_ms}ms"
+                );
+                ExitCode::from(1)
+            }
+            (None, _) => {
+                tracing::error!(
+                    "job {job_id} NFS assertion failed: success reply missing exit_code"
+                );
+                ExitCode::from(1)
+            }
+        },
+        JobStatus::Failure => {
+            tracing::error!(
+                "job {job_id} NFS assertion failed: worker reported {}",
+                result.error.unwrap_or_else(|| "<no error>".to_string())
+            );
+            ExitCode::from(1)
+        }
+        JobStatus::Expired => {
+            tracing::error!("job {job_id} expired before execution in {elapsed_ms}ms");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Short, char-boundary-safe truncation for log lines. 60 chars is
+/// plenty for a marker like "overmind-master-1700000000".
+fn short(s: &str) -> String {
+    const N: usize = 60;
+    if s.chars().count() <= N {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(N).collect();
+    format!("{cut}…")
 }
 
 #[cfg(test)]

@@ -499,3 +499,86 @@ fn reset_nfs_marker_unknown_config_exits_2() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("failed to read"), "stderr: {stderr}");
 }
+
+// ===== Slice 5: submit-test-job --assert-nfs =====
+
+#[test]
+fn submit_test_job_assert_nfs_unknown_worker_exits_1() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("overmind.yaml");
+    std::fs::write(
+        &cfg_path,
+        r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers: []
+"#,
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("submit-test-job")
+        .arg("--assert-nfs")
+        .arg("ghost-worker")
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ghost-worker"), "stderr: {stderr}");
+}
+
+#[test]
+fn submit_test_job_assert_nfs_missing_local_marker_exits_1_before_amqp() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let export_dir = tmp.path().join("srv-overmind-empty");
+    std::fs::create_dir(&export_dir).expect("mkdir");
+    let cfg_path = tmp.path().join("overmind.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "{}"
+  nfs_host: "localhost"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#,
+            export_dir.display()
+        ),
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("submit-test-job")
+        .arg("--assert-nfs")
+        .arg("worker-01")
+        // No RabbitMQ here; if the master attempts AMQP, the test takes
+        // the connect-refused path within seconds. The fast-fail path
+        // must return BEFORE that.
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("test-marker.txt"),
+        "expected master-side preflight error mentioning marker path, stderr: {stderr}"
+    );
+}

@@ -42,6 +42,11 @@ enum Commands {
         /// Worker id, must be present in the config's workers[]
         #[arg(value_name = "worker-id")]
         worker_id: String,
+        /// When set, the worker reads /mnt/overmind/test-marker.txt and
+        /// the master compares its content against the local
+        /// /srv/overmind copy. Slice 5.
+        #[arg(long)]
+        assert_nfs: bool,
     },
     /// Bootstrap an Ubuntu worker over SSH (idempotent). Resolves the
     /// worker from --config, scps the worker binary and rendered systemd
@@ -85,8 +90,8 @@ fn main() -> ExitCode {
         }
         Some(Commands::Master) => run_master(),
         Some(Commands::Status) => run_status(&cli.config),
-        Some(Commands::SubmitTestJob { worker_id }) => {
-            run_submit_test_job(&cli.config, &worker_id)
+        Some(Commands::SubmitTestJob { worker_id, assert_nfs }) => {
+            run_submit_test_job(&cli.config, &worker_id, assert_nfs)
         }
         Some(Commands::BootstrapWorker { worker_id, ssh_identity }) => {
             run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
@@ -115,7 +120,11 @@ fn run_status(path: &std::path::Path) -> ExitCode {
     }
 }
 
-fn run_submit_test_job(config_path: &std::path::Path, worker_id: &str) -> ExitCode {
+fn run_submit_test_job(
+    config_path: &std::path::Path,
+    worker_id: &str,
+    assert_nfs: bool,
+) -> ExitCode {
     let cfg = match overmind::config::load_from_path(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -134,7 +143,12 @@ fn run_submit_test_job(config_path: &std::path::Path, worker_id: &str) -> ExitCo
             return ExitCode::from(1);
         }
     };
-    rt.block_on(overmind::submit::submit_test_job(&cfg, worker_id, config_path))
+    rt.block_on(overmind::submit::submit_test_job(
+        &cfg,
+        worker_id,
+        config_path,
+        assert_nfs,
+    ))
 }
 
 fn init_tracing() {

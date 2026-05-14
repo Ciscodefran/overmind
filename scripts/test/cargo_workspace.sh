@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Run workspace cargo commands from either a developer checkout or a
+# Slice-1-installed master VM.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/test/cargo_workspace.sh <cargo-subcommand> [cargo-args...]
+
+Examples:
+  scripts/test/cargo_workspace.sh build --release --locked --workspace
+  scripts/test/cargo_workspace.sh test --locked --workspace
+
+On a developer machine this uses `cargo` from PATH.
+On a Slice-1-installed VM where only the overmind user's rustup toolchain
+exists, this falls back to:
+
+  sudo -u overmind /home/overmind/.cargo/bin/cargo ... \
+    --manifest-path /var/lib/overmind/source/Cargo.toml \
+    --target-dir /var/lib/overmind/build
+EOF
+}
+
+if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 64
+fi
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+has_arg() {
+  local needle=$1 arg
+  shift
+  for arg in "$@"; do
+    [[ "$arg" == "$needle" ]] && return 0
+  done
+  return 1
+}
+
+if command -v cargo >/dev/null 2>&1; then
+  cd "$repo_root"
+  exec cargo "$@"
+fi
+
+overmind_home="$(getent passwd overmind 2>/dev/null | cut -d: -f6 || true)"
+if [[ -z "$overmind_home" ]]; then
+  printf 'cargo_workspace: cargo not found on PATH and overmind user does not exist\n' >&2
+  printf 'Run sudo ./scripts/install.sh first, or install Rust for the current user.\n' >&2
+  exit 127
+fi
+
+cargo_bin="${overmind_home}/.cargo/bin/cargo"
+manifest_path="/var/lib/overmind/source/Cargo.toml"
+target_dir="/var/lib/overmind/build"
+
+if [[ ! -x "$cargo_bin" ]]; then
+  printf 'cargo_workspace: cargo not found at %s\n' "$cargo_bin" >&2
+  printf 'Run sudo ./scripts/install.sh first; step 07 provisions this toolchain.\n' >&2
+  exit 127
+fi
+
+if [[ ! -f "$manifest_path" ]]; then
+  printf 'cargo_workspace: %s does not exist\n' "$manifest_path" >&2
+  printf 'Run sudo ./scripts/install.sh first; step 08 mirrors the source tree there.\n' >&2
+  exit 1
+fi
+
+cmd=(sudo -u overmind "$cargo_bin" "$@")
+if ! has_arg "--manifest-path" "$@"; then
+  cmd+=(--manifest-path "$manifest_path")
+fi
+if ! has_arg "--target-dir" "$@"; then
+  cmd+=(--target-dir "$target_dir")
+fi
+
+exec "${cmd[@]}"

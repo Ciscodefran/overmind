@@ -20,7 +20,6 @@ EXPECTED_BIN_SHA="$2"
 EXPECTED_UNIT_SHA="$3"
 EXPECTED_ENV_SHA="$4"
 REMOTE_TMPDIR="$5"
-# shellcheck disable=SC2034  # NFS_HOST used in step_03_5_fstab_mount (Task 9)
 NFS_HOST="$6"
 # The master `mktemp -d`'s this directory (mode 0700, owned by ssh_user)
 # before scp'ing the binary, rendered unit, and env file into it. Files
@@ -160,6 +159,65 @@ step_03_docker_group() {
     return 0
   fi
   $SUDO usermod -aG docker overmind
+}
+
+# ===== Step 03.5: NFS fstab + mount (Slice 5) =====
+NFS_FSTAB_BEGIN="# >>> overmind nfs <<<"
+NFS_FSTAB_END="# >>> end overmind nfs <<<"
+NFS_MOUNTPOINT="/mnt/overmind"
+
+step_03_5_fstab_mount() {
+  CURRENT_STEP="03.5 fstab-mount"
+  log_step 3 fstab-mount
+  $SUDO install -d -m 0755 -o root -g root "$NFS_MOUNTPOINT"
+
+  # Idempotency: only mutate /etc/fstab when the existing managed block
+  # differs from the desired one. The AC's "exactly one entry" check is
+  # necessary but not sufficient — we must also not rewrite when the
+  # content is already correct, so re-bootstrap of a correct host is a
+  # true no-op for /etc/fstab.
+  local desired_block current_block
+  desired_block=$(printf '%s\n%s:/srv/overmind %s nfs4 _netdev,nfsvers=4.2,hard,intr 0 0\n%s' \
+    "$NFS_FSTAB_BEGIN" "$NFS_HOST" "$NFS_MOUNTPOINT" "$NFS_FSTAB_END")
+  current_block=$(sed -n "\|$NFS_FSTAB_BEGIN|,\|$NFS_FSTAB_END|p" /etc/fstab)
+
+  local fstab_changed=0
+  if [[ "$current_block" != "$desired_block" ]]; then
+    $SUDO sed -i "\|$NFS_FSTAB_BEGIN|,\|$NFS_FSTAB_END|d" /etc/fstab
+    printf '%s\n' "$desired_block" | $SUDO tee -a /etc/fstab >/dev/null
+    fstab_changed=1
+    log_info 3 fstab-mount "fstab block updated"
+  else
+    log_skip 3 fstab-mount "fstab block unchanged"
+  fi
+
+  # Mount only when the block changed or /mnt/overmind is not yet a
+  # mountpoint. A re-bootstrap of a correctly-mounted worker performs
+  # zero mount syscalls; only the cheap verifications below still run.
+  if [[ "$fstab_changed" -eq 1 ]] || ! mountpoint -q "$NFS_MOUNTPOINT"; then
+    if ! $SUDO mount -a; then
+      log_err 3 fstab-mount "'mount -a' failed; check NFS server reachability at $NFS_HOST"
+      exit 1
+    fi
+  fi
+  if ! mountpoint -q "$NFS_MOUNTPOINT"; then
+    log_err 3 fstab-mount "$NFS_MOUNTPOINT did not mount after 'mount -a'"
+    exit 1
+  fi
+
+  # AC: marker present + owner UID is 1000.
+  local marker="$NFS_MOUNTPOINT/test-marker.txt"
+  if [[ ! -e "$marker" ]]; then
+    log_err 3 fstab-mount "marker missing at $marker — master needs install.sh step 06.7 or 'overmind reset-nfs-marker'"
+    exit 1
+  fi
+  local owner
+  owner=$(stat -c '%u' "$marker")
+  if [[ "$owner" != "1000" ]]; then
+    log_err 3 fstab-mount "marker owner UID=$owner, expected 1000 (NFS UID contract broken)"
+    exit 1
+  fi
+  log_info 3 fstab-mount "mounted $NFS_MOUNTPOINT, marker UID ok"
 }
 
 # ===== Step 04: /var/overmind layout =====
@@ -318,6 +376,7 @@ main() {
   step_01_uid_check
   step_02_apt_install
   step_03_docker_group
+  step_03_5_fstab_mount
   step_04_var_overmind_layout
   step_05_install_worker_binary
   step_06_etc_overmind_layout

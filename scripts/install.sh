@@ -145,6 +145,7 @@ APT_PACKAGES=(
   sqlite3
   build-essential
   rsync
+  shellcheck
 )
 
 is_done_01() {

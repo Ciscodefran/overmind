@@ -281,3 +281,40 @@ No changes to `scripts/worker-bootstrap.sh`, the systemd unit template, `crates/
 ## 9. Migration story
 
 None. Pure addition. No config schema change, no on-disk artifact change, no protocol change. Existing successful bootstraps continue to succeed (with a small added wall-clock cost); existing failure paths are unchanged. A worker bootstrapped by an old master continues to work — the probe is a master-side gate only.
+
+---
+
+## 10. Known limitations
+
+### 10.1 The probe proves "a consumer exists", not "the freshly-bootstrapped consumer exists"
+
+`queue_declare(passive=true).consumer_count >= 1` reports that *some* AMQP client is consuming `test.jobs.<worker-id>`. It does **not** carry identity — no client host, PID, connection name, or bootstrap generation. Three sub-cases follow.
+
+| Sub-case | Behavior | Comment |
+|---|---|---|
+| No-op path (`bin_changed=0 unit_changed=0 env_changed=0`) | Probe sees the consumer registered by the **prior** successful bootstrap. | Acceptable: the prior bootstrap validated that identity. Identity is inherited from history. |
+| Restart path (any of `bin/unit/env` changed) | `worker-bootstrap.sh` stops + starts the unit; the old consumer's TCP connection is torn down before the new process execs; only the **new** process can be the consumer the probe sees. | Acceptable: stop-start sequencing gives implicit identity. |
+| Rogue same-`worker-id` consumer outside the bootstrap path (e.g. a dev `cargo run -- worker` against the production broker, an orphaned `nohup` worker, a duplicate host not in config) | Probe sees the rogue, returns `Ok`; the freshly-bootstrapped worker may be crash-looping silently; next `submit-test-job` may be absorbed by the rogue. | **Not caught by this probe.** |
+
+The third sub-case is the open gap. It requires the Phase 1 invariant (`bootstrap-worker` is the only mechanism that wires up `test.jobs.<worker-id>`) to be violated by external hygiene failure.
+
+### 10.2 Why not close the gap in this slice
+
+- Closing it requires an identity-bearing signal from the worker (e.g. a per-boot nonce on a state queue, or a heartbeat with `worker_id + generation`). That signal IS the **Slice 7 structured heartbeat protocol** — Issue [#7](https://github.com/Ciscodefran/overmind/issues/7).
+- Two partial mitigations were considered and rejected:
+    1. *Force a restart on every bootstrap.* Lets the probe rely on the drop-to-0-then-rise transition for identity. Breaks the idempotent no-op contract (e2e Case 2).
+    2. *Set a per-bootstrap consumer-tag and query consumer tags.* Querying consumer tags requires either the HTTP management plugin or `rabbitmqctl`, both of which we explicitly rejected in D1.
+
+### 10.3 Migration path
+
+When Issue #7 lands, `wait_for_consumer` is replaced by waiting for the first heartbeat carrying the expected `worker_id` and a `generation` matching the current bootstrap attempt (e.g., the `env_sha` already passed to `worker-bootstrap.sh` as positional arg 4). At that point, sub-case 3 is closed: a rogue consumer cannot fabricate the master's chosen generation token.
+
+### 10.4 Operational guidance for this slice
+
+Until Issue #7 lands, operators are expected to maintain the Phase 1 invariant by deployment hygiene:
+
+- Worker-id values in `config.yaml` are unique (the loader already enforces this).
+- No worker process for a given `worker-id` runs outside `bootstrap-worker` (e.g., no dev `cargo run -- worker --id worker-XX` against the production broker).
+- Duplicate hosts running the same worker-id are out of scope; Slice 4 is single-host-per-id.
+
+These are the same hygiene constraints today's `is-active`-only check already depends on. The probe does not weaken them; it just doesn't strengthen them either.

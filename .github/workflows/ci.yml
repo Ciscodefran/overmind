@@ -18,10 +18,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: cargo build --workspace
-        run: scripts/test/cargo_workspace.sh build --release --locked --workspace
+        run: cargo build --release --locked --workspace
 
       - name: cargo test --workspace
-        run: scripts/test/cargo_workspace.sh test --locked --workspace
+        run: cargo test --locked --workspace
 
       - name: cidr table tests
         run: bash tests/test_cidr.sh

@@ -21,6 +21,7 @@ pub enum BootstrapError {
     SshFailure { ssh_user: String, host: String, exit_code: Option<i32>, stderr: String },
     RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
     UnitTemplate(String),
+    AmqpUrlInvalid { reason: String },
     Io(std::io::Error),
 }
 
@@ -68,6 +69,9 @@ impl fmt::Display for BootstrapError {
                     "bootstrap failed for worker '{worker_id}' at step '{}': remote exit {exit_code:?}",
                     last_step.as_deref().unwrap_or("<unknown>")
                 )
+            }
+            BootstrapError::AmqpUrlInvalid { reason } => {
+                write!(f, "master.rabbitmq_url contains characters unsafe for systemd EnvironmentFile: {reason}")
             }
             BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
             BootstrapError::Io(e) => write!(f, "io error: {e}"),
@@ -135,6 +139,42 @@ fn find_overmind_marker(text: &str) -> Option<String> {
     let after_prefix = &tail["__OVERMIND_".len()..];
     let end = after_prefix.find("__")?;
     Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
+/// Render the contents of `/etc/overmind/worker.env` for a given AMQP
+/// URL. Output: `"OVERMIND_MASTER_AMQP=<url>\n"` (trailing newline so
+/// systemd's `EnvironmentFile=` parser sees a complete line).
+///
+/// The caller is expected to have validated `master_amqp` via
+/// `validate_amqp_url_for_envfile` first; this function performs no
+/// escaping.
+pub fn render_env_file(master_amqp: &str) -> String {
+    format!("OVERMIND_MASTER_AMQP={master_amqp}\n")
+}
+
+/// Reject URLs containing characters that would break systemd's
+/// `EnvironmentFile=` parser or open quote-injection in the rendered
+/// env file.
+///
+/// Forbidden: `\n`, `\r`, `\0`, `"`, `'`, `\`. RFC 3986-compliant
+/// AMQP URLs do not contain any of these, so this is a tight,
+/// defensive check rather than a parser.
+pub fn validate_amqp_url_for_envfile(url: &str) -> Result<(), BootstrapError> {
+    for (idx, ch) in url.char_indices() {
+        let reason = match ch {
+            '\n' => Some(format!("newline (0x0a) at byte offset {idx}")),
+            '\r' => Some(format!("carriage return (0x0d) at byte offset {idx}")),
+            '\0' => Some(format!("null byte (0x00) at byte offset {idx}")),
+            '"'  => Some(format!("double-quote at byte offset {idx}")),
+            '\'' => Some(format!("single-quote at byte offset {idx}")),
+            '\\' => Some(format!("backslash at byte offset {idx}")),
+            _ => None,
+        };
+        if let Some(r) = reason {
+            return Err(BootstrapError::AmqpUrlInvalid { reason: r });
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the SSH private key path. Precedence: explicit flag > the
@@ -572,5 +612,82 @@ mod tests {
             "[INFO] 04 var-overmind-layout: done".to_string(),
         ];
         assert_eq!(find_last_step(&lines).as_deref(), Some("00 preflight"));
+    }
+
+    #[test]
+    fn render_env_file_emits_canonical_line() {
+        assert_eq!(
+            render_env_file("amqp://localhost:5672"),
+            "OVERMIND_MASTER_AMQP=amqp://localhost:5672\n"
+        );
+    }
+
+    #[test]
+    fn render_env_file_emits_canonical_line_for_credential_url() {
+        assert_eq!(
+            render_env_file("amqp://user:pass@host:5672/vhost"),
+            "OVERMIND_MASTER_AMQP=amqp://user:pass@host:5672/vhost\n"
+        );
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_accepts_typical_url() {
+        assert!(validate_amqp_url_for_envfile("amqp://localhost:5672").is_ok());
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_accepts_credential_url() {
+        assert!(validate_amqp_url_for_envfile("amqp://u:p@host:5672/%2fvhost").is_ok());
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_newline() {
+        let err = validate_amqp_url_for_envfile("amqp://h\n").unwrap_err();
+        match err {
+            BootstrapError::AmqpUrlInvalid { reason } => {
+                assert!(reason.contains("newline") || reason.contains("0x0a"), "{reason}");
+            }
+            other => panic!("expected AmqpUrlInvalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_carriage_return() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\r"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_null() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\0"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_double_quote() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\""),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_single_quote() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h'"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_amqp_url_for_envfile_rejects_backslash() {
+        assert!(matches!(
+            validate_amqp_url_for_envfile("amqp://h\\"),
+            Err(BootstrapError::AmqpUrlInvalid { .. })
+        ));
     }
 }

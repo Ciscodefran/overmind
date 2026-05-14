@@ -253,6 +253,8 @@ step_08_install_env_file() {
 }
 
 # ===== Step 09: daemon-reload =====
+# env-file changes don't require daemon-reload — systemd re-reads
+# EnvironmentFile= on each unit start.
 step_09_daemon_reload() {
   CURRENT_STEP="09 daemon-reload"
   log_step 9 daemon-reload

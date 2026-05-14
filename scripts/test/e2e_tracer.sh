@@ -5,7 +5,7 @@
 # prerequisites are loud preflight failures, never silent skips.
 #
 # See docs/superpowers/specs/2026-05-13-phase-1-slice-2-tracer-bullet.md §10.2.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 set -Eeuo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'

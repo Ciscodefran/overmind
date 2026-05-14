@@ -2,7 +2,7 @@
 # scripts/test/bootstrap_e2e.sh — opt-in Slice 4 end-to-end smoke for
 # `overmind bootstrap-worker`. Skipped silently unless
 # OVERMIND_BOOTSTRAP_E2E=1. See spec §13.5.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 set -Eeuo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'

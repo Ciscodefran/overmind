@@ -254,16 +254,16 @@ NFS_HOST="$6"   # NEW
 
 `step_00_preflight`'s existing "positional arg <name> is empty" loop is extended to include `NFS_HOST`.
 
-New step (inserted between `step_03_docker_group` and `step_04_var_overmind_layout` so the mount is live before any worker-local layout assumption builds on it):
+New step `step_03_5_fstab_mount`, inserted between `step_03_docker_group` and `step_04_var_overmind_layout`. The `03.5` slot follows the `install.sh` `06.5` / `06.7` precedent: a fractional name keeps the slice diff small, and all existing 04-13 step names stay verbatim.
 
 ```bash
 NFS_FSTAB_BEGIN="# >>> overmind nfs <<<"
 NFS_FSTAB_END="# >>> end overmind nfs <<<"
 NFS_MOUNTPOINT="/mnt/overmind"
 
-step_04_fstab_mount() {  # the original step_04 becomes 04.5 → see below
-  CURRENT_STEP="04 fstab-mount"
-  log_step 4 fstab-mount
+step_03_5_fstab_mount() {
+  CURRENT_STEP="03.5 fstab-mount"
+  log_step 3 fstab-mount
   $SUDO install -d -m 0755 -o root -g root "$NFS_MOUNTPOINT"
 
   # Idempotent managed block: nuke existing, append fresh, mount -a.
@@ -276,44 +276,42 @@ step_04_fstab_mount() {  # the original step_04 becomes 04.5 → see below
   } | $SUDO tee -a /etc/fstab >/dev/null
 
   if ! $SUDO mount -a; then
-    log_err 4 fstab-mount "'mount -a' failed; check NFS server reachability at $NFS_HOST"
+    log_err 3 fstab-mount "'mount -a' failed; check NFS server reachability at $NFS_HOST"
     exit 1
   fi
   if ! mountpoint -q "$NFS_MOUNTPOINT"; then
-    log_err 4 fstab-mount "$NFS_MOUNTPOINT did not mount after 'mount -a'"
+    log_err 3 fstab-mount "$NFS_MOUNTPOINT did not mount after 'mount -a'"
     exit 1
   fi
 
   # AC: marker present, owner UID is 1000.
   local marker="$NFS_MOUNTPOINT/test-marker.txt"
   if [[ ! -e "$marker" ]]; then
-    log_err 4 fstab-mount "marker missing at $marker — master needs install.sh step 06.7 or 'overmind reset-nfs-marker'"
+    log_err 3 fstab-mount "marker missing at $marker — master needs install.sh step 06.7 or 'overmind reset-nfs-marker'"
     exit 1
   fi
   local owner
   owner=$(stat -c '%u' "$marker")
   if [[ "$owner" != "1000" ]]; then
-    log_err 4 fstab-mount "marker owner UID=$owner, expected 1000 (NFS UID contract broken)"
+    log_err 3 fstab-mount "marker owner UID=$owner, expected 1000 (NFS UID contract broken)"
     exit 1
   fi
-  log_info 4 fstab-mount "mounted $NFS_MOUNTPOINT, marker UID ok"
+  log_info 3 fstab-mount "mounted $NFS_MOUNTPOINT, marker UID ok"
 }
 ```
 
-The existing steps 04-13 renumber to 04.5-13.5 (matching the install.sh 06.5/06.7 precedent) to avoid a sweeping renumber-everything diff:
+`main()` is extended in place — no existing step is renamed:
 
 ```bash
 step_00_preflight
 step_01_uid_check
 step_02_apt_install
 step_03_docker_group
-step_04_fstab_mount          # NEW (slice 5)
-step_04_5_var_overmind_layout  # was step_04
-step_05_install_worker_binary  # unchanged
-...
+step_03_5_fstab_mount        # NEW (slice 5)
+step_04_var_overmind_layout  # unchanged
+step_05_install_worker_binary
+# … steps 06–13 unchanged …
 ```
-
-(Concrete numbering — 04 vs 04.5 vs full renumber — is owned by the implementation plan, not this spec. The constraint is "fstab mount happens after package install but before anything writes to `/var/overmind`, and the renumber stays small".)
 
 ## 9. Master bootstrap.rs change
 
@@ -421,17 +419,20 @@ const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 const MAX_STDOUT_BYTES: usize = 4096;
 const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 
-async fn preflight_nfs() -> Result<(), String> {
-    match tokio::time::timeout(PREFLIGHT_TIMEOUT, tokio::fs::metadata(NFS_MARKER_HOST_PATH)).await {
+async fn preflight_nfs(marker: &Path) -> Result<(), String> {
+    match tokio::time::timeout(PREFLIGHT_TIMEOUT, tokio::fs::metadata(marker)).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound =>
-            Err(format!("marker missing: {NFS_MARKER_HOST_PATH}")),
+            Err(format!("marker missing: {}", marker.display())),
         Ok(Err(e)) =>
             Err(format!("NFS unreachable: {}", e.kind())),
         Err(_) =>
             Err(format!("NFS unreachable: metadata timeout after {}s", PREFLIGHT_TIMEOUT.as_secs())),
     }
 }
+
+// Production callsite uses the constant:
+//   preflight_nfs(Path::new(NFS_MARKER_HOST_PATH)).await
 ```
 
 Watchdog (running alongside `wait_container` only when `assert_nfs == true`):
@@ -570,8 +571,8 @@ Permission errors carry the path: `error: reset-nfs-marker requires root or owne
 
 - `docker::tests::run_with_assertions_captures_stdout` — busybox `echo` cmd, asserts stdout matches.
 - `docker::tests::stdout_truncation_at_max_bytes` — busybox `dd if=/dev/zero` or `yes` cmd, asserts cap + `[truncated]` suffix. Gated behind the existing docker-available env guard.
-- `runtime::tests::preflight_marker_missing_returns_failure_no_spawn` — mocked filesystem via tempdir + ad-hoc constant override (alt: extract `preflight_nfs` to take a path argument for testability — preferred).
-- `runtime::tests::preflight_timeout_returns_failure` — mocked path on a slow filesystem (e.g. a FIFO that never returns).
+- `runtime::tests::preflight_marker_missing_returns_failure_no_spawn` — `preflight_nfs` takes the marker path as an argument so tests pass a tempdir-relative path; the production caller in `handle_delivery` passes the constant `NFS_MARKER_HOST_PATH`.
+- `runtime::tests::preflight_timeout_returns_failure` — test passes a path on a slow filesystem (e.g. a FIFO that never returns metadata).
 - `runtime::tests::watchdog_kills_after_threshold` — uses a Docker stub trait so the real client isn't required.
 
 ### 17.4 E2E (opt-in via `OVERMIND_E2E=1`)

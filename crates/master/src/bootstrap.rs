@@ -462,6 +462,15 @@ async fn run_bootstrap_inner(
         &[worker_id, &bin_sha, &unit_sha, &env_sha, &remote_tmpdir],
     )
     .await?;
+
+    // Slice 4 follow-up (Issue #15): block until the worker has
+    // registered as a consumer of its per-worker queue, so a `bootstrap
+    // OK` summary genuinely means "ready to accept jobs" rather than
+    // "systemd unit is active". `run_remote_script` only returns Ok on
+    // success, so reaching this line means scp + remote bash succeeded
+    // — the probe is the last gate before exit 0.
+    wait_for_consumer(&cfg.master.rabbitmq_url, worker_id, READINESS_DEADLINE).await?;
+
     Ok(exit)
 }
 

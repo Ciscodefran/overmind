@@ -442,3 +442,60 @@ fn bootstrap_worker_help_mentions_ssh_identity() {
         "bootstrap-worker --help should mention --ssh-identity, got: {stdout}"
     );
 }
+
+// ===== Slice 5: reset-nfs-marker =====
+
+#[test]
+fn reset_nfs_marker_writes_marker_to_nfs_export() {
+    use std::fs;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let export_dir = tmp.path().join("srv-overmind");
+    fs::create_dir(&export_dir).expect("mkdir");
+
+    let cfg_path = tmp.path().join("overmind.yaml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "{}"
+  nfs_host: "localhost"
+workers: []
+"#,
+            export_dir.display()
+        ),
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("reset-nfs-marker")
+        .env("OVERMIND_SKIP_PERMS", "1")
+        .output()
+        .expect("spawn");
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let marker_path = export_dir.join("test-marker.txt");
+    let body = fs::read_to_string(&marker_path).expect("marker exists");
+    assert!(body.starts_with("overmind-master-"), "got: {body:?}");
+}
+
+#[test]
+fn reset_nfs_marker_unknown_config_exits_2() {
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg("/this/path/does/not/exist.yaml")
+        .arg("reset-nfs-marker")
+        .output()
+        .expect("spawn");
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to read"), "stderr: {stderr}");
+}

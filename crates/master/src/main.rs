@@ -55,6 +55,11 @@ enum Commands {
         #[arg(long = "ssh-identity", value_name = "PATH")]
         ssh_identity: Option<std::path::PathBuf>,
     },
+    /// Overwrite <nfs_export>/test-marker.txt with a fresh
+    /// "overmind-master-<unix-ts>\n" body and chown 1000:1000 + chmod 0644.
+    /// Use this to recover after `rm`ing the marker for an --assert-nfs
+    /// test, or any time you want a fresh ts.
+    ResetNfsMarker,
 }
 
 fn main() -> ExitCode {
@@ -86,6 +91,7 @@ fn main() -> ExitCode {
         Some(Commands::BootstrapWorker { worker_id, ssh_identity }) => {
             run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
         }
+        Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
     }
 }
 
@@ -191,4 +197,32 @@ fn run_bootstrap_worker(
         config_path,
         ssh_identity,
     ))
+}
+
+fn run_reset_nfs_marker(config_path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let set_perms = std::env::var("OVERMIND_SKIP_PERMS").is_err();
+    match overmind::nfs::reset_marker(&cfg, set_perms) {
+        Ok(()) => {
+            eprintln!(
+                "[overmind] wrote {}",
+                overmind::nfs::marker_path(&cfg).display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(
+                io::stderr(),
+                "error: reset-nfs-marker failed for {}: {e} (need root, or set OVERMIND_SKIP_PERMS=1 to skip chown)",
+                overmind::nfs::marker_path(&cfg).display()
+            );
+            ExitCode::from(1)
+        }
+    }
 }

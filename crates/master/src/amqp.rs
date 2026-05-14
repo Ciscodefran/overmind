@@ -88,9 +88,17 @@ impl AmqpClient {
         let props = ConnectionProperties::default()
             .with_executor(tokio_executor_trait::Tokio::current())
             .with_reactor(tokio_reactor_trait::Tokio);
+        // The connect-failure context is the single AMQP-side site that
+        // sees the raw URL (other lapin errors carry only host:port).
+        // Redact userinfo before it enters the anyhow chain — otherwise
+        // a failed `submit-test-job` or `bootstrap-worker` readiness
+        // probe leaks credentials through tracing::error!("{e:#}") at
+        // its caller. Same credential-leak class Issue #14 closed.
         let conn = Connection::connect(url, props)
             .await
-            .with_context(|| format!("connecting to AMQP broker at {url}"))?;
+            .with_context(|| {
+                format!("connecting to AMQP broker at {}", redact_userinfo(url))
+            })?;
         Ok(Self { conn })
     }
 
@@ -130,6 +138,45 @@ pub async fn declare_worker_queue(channel: &Channel, worker_id: &str) -> Result<
         .await
         .with_context(|| format!("declaring worker queue {name}"))?;
     Ok(())
+}
+
+/// Probe the per-worker queue for its current consumer count. Opens a
+/// one-shot connection + channel + passive declare. Returns the
+/// `consumer_count` on success.
+///
+/// Treats every error (connect refused, channel error, NOT_FOUND on
+/// a never-declared queue, broker rejection) the same: bubbles up an
+/// `anyhow::Error`. The caller (`bootstrap::wait_for_consumer`)
+/// retries on a fresh connection until its deadline.
+///
+/// One connection per call is deliberate: a channel-level NOT_FOUND on
+/// `passive=true` closes the channel, and reusing the connection adds
+/// state-tracking complexity we don't need at < 30 attempts per minute.
+pub async fn passive_consumer_count(url: &str, worker_id: &str) -> Result<u32> {
+    let client = AmqpClient::connect(url).await?;
+    // Bypass `open_channel()`: it enables publisher confirms (an extra
+    // RPC plus tracking state for confirms that will never arrive on
+    // a probe-only channel). Same module, so accessing the private
+    // `conn` field is legal — keeps the "lapin types stay in amqp.rs"
+    // boundary intact while saving a round-trip per probe attempt.
+    let channel = client
+        .conn
+        .create_channel()
+        .await
+        .context("opening AMQP channel for passive probe")?;
+    let name = worker_queue_name(worker_id);
+    let queue = channel
+        .queue_declare(
+            &name,
+            QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .with_context(|| format!("passive declare {name}"))?;
+    Ok(queue.consumer_count())
 }
 
 /// Declare a per-submit reply queue (exclusive, auto-delete, non-durable).

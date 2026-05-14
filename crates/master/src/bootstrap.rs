@@ -5,6 +5,7 @@
 use crate::config::WorkerOs;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// All errors `run_bootstrap` can yield. Each variant maps to a stderr line
 /// and an exit code in §12 of the spec.
@@ -22,6 +23,11 @@ pub enum BootstrapError {
     RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
     UnitTemplate(String),
     AmqpUrlInvalid { reason: String },
+    WorkerNotReady {
+        worker_id: String,
+        deadline_secs: u64,
+        last_error: Option<String>,
+    },
     Io(std::io::Error),
 }
 
@@ -74,6 +80,18 @@ impl fmt::Display for BootstrapError {
                 write!(f, "master.rabbitmq_url contains characters unsafe for systemd EnvironmentFile: {reason}")
             }
             BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
+            BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
+                match last_error {
+                    Some(reason) => write!(
+                        f,
+                        "bootstrap reported active but worker '{worker_id}' did not register a consumer within {deadline_secs}s (last error: {reason}); see journalctl on the worker for details"
+                    ),
+                    None => write!(
+                        f,
+                        "bootstrap reported active but worker '{worker_id}' did not register a consumer within {deadline_secs}s; see journalctl on the worker for details"
+                    ),
+                }
+            }
             BootstrapError::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -133,6 +151,107 @@ fn find_overmind_marker(text: &str) -> Option<String> {
     let after_prefix = &tail["__OVERMIND_".len()..];
     let end = after_prefix.find("__")?;
     Some(tail[..("__OVERMIND_".len() + end + 2)].to_string())
+}
+
+/// Maximum character count of a `last_error` string surfaced through
+/// `BootstrapError::WorkerNotReady`. Characters, not bytes — see `format_short`.
+const FORMAT_SHORT_MAX_CHARS: usize = 200;
+
+/// Squash an error chain into a single short line for operator display.
+///
+/// Hand-rolled (no `truncate_to_chars` crate) and char-boundary safe:
+/// lapin error text or locale-rendered OS messages can include non-ASCII
+/// chars, and a byte-index slice `&s[..N]` would panic when N lands mid
+/// codepoint. `chars().take(N)` rebuilds the prefix one codepoint at a
+/// time, which is correct for any UTF-8 input.
+fn format_short(e: impl std::fmt::Display) -> String {
+    let s = e.to_string();
+    if s.chars().count() > FORMAT_SHORT_MAX_CHARS {
+        let head: String = s.chars().take(FORMAT_SHORT_MAX_CHARS).collect();
+        format!("{head}…")
+    } else {
+        s
+    }
+}
+
+/// Wall-clock budget for `wait_for_consumer` when called from
+/// `run_bootstrap_inner`. Tests pass an explicit `Duration` instead
+/// of relying on this constant.
+const READINESS_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Sleep between probe attempts. Fast enough that the happy idempotent
+/// re-run path completes in a single round-trip (well under the AC's
+/// 1-2 s wall-clock budget); slow enough that a 15 s deadline produces
+/// at most ~30 broker connections.
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// One probe attempt. Returns Ok(()) iff the broker reports
+/// `consumer_count >= 1` for the per-worker queue. Any failure
+/// (connect refused, channel error, NOT_FOUND, consumer_count=0)
+/// is bubbled as `Err`; the caller decides whether to retry.
+///
+/// All failure conditions — including queue-not-found — are flattened
+/// to Err so the poll loop in `wait_for_consumer` can treat them
+/// uniformly.
+async fn probe_once(amqp_url: &str, worker_id: &str) -> anyhow::Result<()> {
+    let count = crate::amqp::passive_consumer_count(amqp_url, worker_id).await?;
+    if count >= 1 {
+        Ok(())
+    } else {
+        anyhow::bail!("consumer_count=0")
+    }
+}
+
+/// Poll the broker until the per-worker consumer is registered or
+/// `deadline` elapses. Each `probe_once` is bounded by the remaining
+/// deadline via `tokio::time::timeout`, so a black-holed TCP path
+/// (slow SYN retries, 60-180s on Linux) cannot extend the wall-clock
+/// budget past `deadline`.
+///
+/// Returns `Err(BootstrapError::WorkerNotReady { .. })` on timeout,
+/// carrying the most recent probe error in `last_error` for operator
+/// diagnostics. See spec §4 D3 for the loop shape.
+pub async fn wait_for_consumer(
+    amqp_url: &str,
+    worker_id: &str,
+    deadline: Duration,
+) -> Result<(), BootstrapError> {
+    let deadline_at = Instant::now() + deadline;
+    let mut last_err: Option<String> = None;
+
+    loop {
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BootstrapError::WorkerNotReady {
+                worker_id: worker_id.to_string(),
+                deadline_secs: deadline.as_secs(),
+                last_error: last_err,
+            });
+        }
+
+        match tokio::time::timeout(remaining, probe_once(amqp_url, worker_id)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_err = Some(format_short(format!("{e:#}"))),
+            Err(_elapsed) => {
+                last_err = Some(format_short(format!(
+                    "probe timed out after {}ms (full attempt budget consumed)",
+                    remaining.as_millis()
+                )));
+            }
+        }
+
+        // Sleep, but never past the global deadline — otherwise a
+        // 14.9 s sleep at iteration 30 would push us past the
+        // operator-facing 15 s budget.
+        let sleep_for = std::cmp::min(
+            READINESS_POLL_INTERVAL,
+            deadline_at.saturating_duration_since(Instant::now()),
+        );
+        if sleep_for.is_zero() {
+            continue;
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
 }
 
 /// Render the contents of `/etc/overmind/worker.env` for a given AMQP
@@ -343,6 +462,15 @@ async fn run_bootstrap_inner(
         &[worker_id, &bin_sha, &unit_sha, &env_sha, &remote_tmpdir],
     )
     .await?;
+
+    // Slice 4 follow-up (Issue #15): block until the worker has
+    // registered as a consumer of its per-worker queue, so a `bootstrap
+    // OK` summary genuinely means "ready to accept jobs" rather than
+    // "systemd unit is active". `run_remote_script` only returns Ok on
+    // success, so reaching this line means scp + remote bash succeeded
+    // — the probe is the last gate before exit 0.
+    wait_for_consumer(&cfg.master.rabbitmq_url, worker_id, READINESS_DEADLINE).await?;
+
     Ok(exit)
 }
 
@@ -682,5 +810,146 @@ mod tests {
             validate_amqp_url_for_envfile("amqp://h\\"),
             Err(BootstrapError::AmqpUrlInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn worker_not_ready_display_includes_deadline_and_last_error() {
+        let e = BootstrapError::WorkerNotReady {
+            worker_id: "wid-01".into(),
+            deadline_secs: 15,
+            last_error: Some("conn refused".into()),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("wid-01"), "{s}");
+        assert!(s.contains("15s"), "{s}");
+        assert!(s.contains("conn refused"), "{s}");
+        assert!(s.contains("journalctl"), "{s}");
+    }
+
+    #[test]
+    fn worker_not_ready_display_handles_none_last_error() {
+        let e = BootstrapError::WorkerNotReady {
+            worker_id: "wid-01".into(),
+            deadline_secs: 15,
+            last_error: None,
+        };
+        let s = format!("{e}");
+        assert!(s.contains("wid-01"), "{s}");
+        assert!(s.contains("15s"), "{s}");
+        assert!(!s.contains("(last error:"), "must omit parenthetical when None: {s}");
+        assert!(s.contains("journalctl"), "{s}");
+    }
+
+    #[test]
+    fn format_short_truncates_long_messages() {
+        let s = "a".repeat(300);
+        let out = format_short(s);
+        assert_eq!(
+            out.chars().count(),
+            201,
+            "expected 200 chars + ellipsis, got {} chars: {out:?}",
+            out.chars().count()
+        );
+        assert!(out.ends_with('…'), "{out}");
+    }
+
+    #[test]
+    fn format_short_passes_through_short_messages() {
+        let s = "a".repeat(100);
+        let out = format_short(&s);
+        assert_eq!(out, s);
+    }
+
+    #[test]
+    fn format_short_does_not_panic_on_multibyte_boundary() {
+        // 250 multi-byte chars (heart character is 3 bytes in UTF-8). The naive
+        // `&s[..200]` slice would land mid-codepoint and panic. char_indices /
+        // chars().take avoid that.
+        let s = "❤".repeat(250);
+        let out = format_short(&s);
+        assert_eq!(out.chars().count(), 201);
+        assert!(out.ends_with('…'));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_consumer_times_out_against_unreachable_broker() {
+        // Port 1 on loopback triggers ECONNREFUSED immediately on
+        // Linux/macOS. If running in a network namespace that drops
+        // SYNs silently, this test would time out via the per-attempt
+        // tokio::time::timeout (covered by the sibling #[ignore]'d
+        // wait_for_consumer_honors_deadline_when_connect_hangs).
+        let start = std::time::Instant::now();
+        let err = wait_for_consumer(
+            "amqp://127.0.0.1:1",
+            "wid-test",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1900),
+            "should not return early; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "should return shortly after deadline; elapsed={elapsed:?}"
+        );
+        match err {
+            BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
+                assert_eq!(worker_id, "wid-test");
+                assert_eq!(deadline_secs, 2);
+                assert!(last_error.is_some(), "last_error should be populated");
+                assert!(!last_error.unwrap().is_empty());
+            }
+            other => panic!("expected WorkerNotReady, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_consumer_does_not_leak_userinfo_in_last_error() {
+        // Regression guard for the same credential-leak class Issue #14
+        // closed: AmqpClient::connect's with_context line is the AMQP-
+        // side site that holds the raw URL. If it leaks, the operator
+        // sees the password in `tracing::error!("{e:#}")` whenever the
+        // probe fails. The fix lives in amqp::AmqpClient::connect.
+        let err = wait_for_consumer(
+            "amqp://leakuser:s3cret-do-not-leak@127.0.0.1:1",
+            "wid-redact",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let last = match err {
+            BootstrapError::WorkerNotReady { last_error, .. } => last_error.unwrap_or_default(),
+            other => panic!("expected WorkerNotReady, got {other:?}"),
+        };
+        assert!(
+            !last.contains("s3cret-do-not-leak"),
+            "password leaked into last_error: {last}"
+        );
+        assert!(
+            !last.contains("leakuser:"),
+            "userinfo username:password leaked into last_error: {last}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires kernel-level TCP black-hole; run locally to confirm per-attempt timeout"]
+    async fn wait_for_consumer_honors_deadline_when_connect_hangs() {
+        let start = std::time::Instant::now();
+        let err = wait_for_consumer(
+            "amqp://10.255.255.1:5672",
+            "wid-blackhole",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "must respect 2s deadline even when connect hangs; elapsed={elapsed:?}"
+        );
+        assert!(matches!(err, BootstrapError::WorkerNotReady { .. }));
     }
 }

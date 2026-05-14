@@ -112,6 +112,28 @@ sudo -u overmind ssh \
   || fail "compose: sshd did not come up within 60 s"
 ok "compose: sshd reachable"
 
+# ===== Resolve host gateway and rewrite config URL =====
+# The worker runs inside a Docker container, so `localhost:5672` inside
+# the container is NOT the host's rabbitmq. With the Slice-4-followup
+# readiness probe (Issue #15), bootstrap-worker now waits for the
+# worker to register as a consumer — so the worker's first connect must
+# actually succeed. Resolve the host gateway from inside the container
+# (same pattern Case 7 uses) and rewrite the config URL so the worker
+# can reach the host's rabbitmq (listening on 0.0.0.0:5672). The master
+# also reaches that address via the docker bridge, so a single URL
+# works for both ends.
+host_gateway=$(sudo -u overmind docker exec overmind-slice4-worker getent hosts host.docker.internal | awk '{print $1}' || true)
+if [[ -z "$host_gateway" ]]; then
+  # On Linux, host.docker.internal isn't always set; fall back to the
+  # docker0 gateway visible from inside the container.
+  host_gateway=$(sudo -u overmind docker exec overmind-slice4-worker bash -c "ip route | awk '/default/ {print \$3}'")
+fi
+[[ -n "$host_gateway" ]] || fail "compose: could not resolve host gateway from within container"
+log "compose: using host gateway $host_gateway for amqp URL"
+sed -i "s|rabbitmq_url: \"amqp://localhost:5672\"|rabbitmq_url: \"amqp://${host_gateway}:5672\"|" "$CONFIG_FILE"
+grep -q "rabbitmq_url: \"amqp://${host_gateway}:5672\"" "$CONFIG_FILE" \
+  || fail "compose: failed to rewrite rabbitmq_url in $CONFIG_FILE"
+
 # ===== Helper: run bootstrap-worker, capture stdout/stderr/exit =====
 run_bootstrap_worker() {
   local stdout_file=$1 stderr_file=$2
@@ -301,9 +323,14 @@ ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
 
 # ===== Case 4b: env file changed → service restarts =====
 log "case 4b: env file changed → service restarts"
-# Bump the URL in the tmp config to a different (but still credential-free) URL.
-sed -i 's|rabbitmq_url: "amqp://localhost:5672"|rabbitmq_url: "amqp://127.0.0.1:5672"|' "$CONFIG_FILE"
-grep -q 'amqp://127.0.0.1:5672' "$CONFIG_FILE" \
+# Bump the URL by appending a trailing slash — same broker (default vhost
+# per AMQP), but the env file's sha changes, so env_changed=1 fires AND
+# the worker can still consume after the restart. Switching to an
+# unreachable URL here (the previous design) would make the worker
+# crash-loop and trip the new readiness probe — that scenario is
+# covered intentionally by Case 4c below.
+sed -i "s|rabbitmq_url: \"amqp://${host_gateway}:5672\"|rabbitmq_url: \"amqp://${host_gateway}:5672/\"|" "$CONFIG_FILE"
+grep -q "rabbitmq_url: \"amqp://${host_gateway}:5672/\"" "$CONFIG_FILE" \
   || fail "case 4b: sed did not mutate $CONFIG_FILE — config schema may have drifted"
 case4b_pre_pid=$(container_main_pid)
 case4b_stdout="$WORK_DIR/case4b.stdout"
@@ -324,6 +351,44 @@ case4b_post_pid=$(container_main_pid)
 container_exec systemctl is-active --quiet overmind-worker.service \
   || fail "case 4b: service not active after restart"
 ok "case 4b passed (MainPID $case4b_pre_pid -> $case4b_post_pid)"
+
+# ===== Case 4c: probe times out on bad rabbitmq_url =====
+# Slice-4-followup (Issue #15): bootstrap-worker now waits up to 15 s
+# for the worker to register as a consumer of test.jobs.<worker-id>.
+# Pointing rabbitmq_url at an unreachable port (TCPMUX/1) causes
+# probe_once to fail every iteration and wait_for_consumer to return
+# WorkerNotReady. The bash script itself still succeeds (env file
+# changed → systemd restart triggered → systemctl is-active true);
+# the failure surface is the master-side probe.
+log "case 4c: probe times out when rabbitmq_url is unreachable"
+# Case 4b left the URL at amqp://${host_gateway}:5672/. Bump it to
+# port 1 (TCPMUX, nothing listens on master or worker) so the probe
+# loop hits ECONNREFUSED every iteration and exhausts the 15 s budget.
+sed -i "s|rabbitmq_url: \"amqp://${host_gateway}:5672/\"|rabbitmq_url: \"amqp://127.0.0.1:1\"|" "$CONFIG_FILE"
+grep -q 'rabbitmq_url: "amqp://127.0.0.1:1"' "$CONFIG_FILE" \
+  || fail "case 4c: sed did not mutate $CONFIG_FILE — Case 4b's URL may have changed"
+case4c_stdout="$WORK_DIR/case4c.stdout"
+case4c_stderr="$WORK_DIR/case4c.stderr"
+case4c_start=$SECONDS
+set +e
+run_bootstrap_worker "$case4c_stdout" "$case4c_stderr"
+case4c_exit=$?
+set -e
+case4c_dur=$((SECONDS - case4c_start))
+[[ "$case4c_exit" -eq 1 ]] || fail "case 4c: expected exit 1, got $case4c_exit
+--- stderr ---
+$(cat "$case4c_stderr")"
+(( case4c_dur >= 13 )) || fail "case 4c: probe returned too quickly (${case4c_dur}s); expected ≥ 13s for a 15s deadline"
+(( case4c_dur <= 17 )) || fail "case 4c: probe took too long (${case4c_dur}s); expected ≤ 17s for a 15s deadline"
+grep -Eq "did not register a consumer within 15s" "$case4c_stderr" \
+  || fail "case 4c: stderr should mention probe timeout, got:
+$(cat "$case4c_stderr")"
+# Restore the working URL. Case 5/6 use their own configs but the worker
+# in the existing container is now crash-looping with the bad URL — that
+# is acceptable; Case 7 will re-bootstrap with a different (correct) URL
+# via case7_config.
+sed -i "s|rabbitmq_url: \"amqp://127.0.0.1:1\"|rabbitmq_url: \"amqp://${host_gateway}:5672/\"|" "$CONFIG_FILE"
+ok "case 4c passed (${case4c_dur}s)"
 
 # ===== Case 5: UID mismatch =====
 # We can't trivially mutate UID 1000 inside the existing container
@@ -513,16 +578,9 @@ sudo -u overmind "$overmind_bin" --config "$case7_config" \
   || fail "case 7: re-bootstrap with updated AMQP URL failed
 $(cat "$WORK_DIR/case7-bootstrap.stderr")"
 
-# Wait for worker consumer registration.
-end=$((SECONDS + 30))
-while (( SECONDS < end )); do
-  if rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.${WORKER_ID}"; then
-    break
-  fi
-  sleep 1
-done
-rabbitmqctl list_consumers 2>/dev/null | awk '{print $1}' | grep -qx "test.jobs.${WORKER_ID}" \
-  || fail "case 7: worker did not register as consumer within 30 s"
+# Bootstrap-worker now blocks on consumer registration internally
+# (Issue #15), so the historical rabbitmqctl polling loop here is
+# redundant — removed.
 
 case7_stdout="$WORK_DIR/case7.stdout"
 case7_stderr="$WORK_DIR/case7.stderr"

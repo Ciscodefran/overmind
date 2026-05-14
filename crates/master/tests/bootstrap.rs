@@ -58,6 +58,7 @@ fn script_does_not_embed_systemd_unit() {
         "ExecStart=/usr/local/bin/overmind-worker",
         "__OVERMIND_WORKER_ID__",
         "__OVERMIND_MASTER_AMQP__",
+        "OVERMIND_MASTER_AMQP=",
         "WantedBy=multi-user.target",
     ];
     for marker in forbidden_markers {

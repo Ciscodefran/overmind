@@ -22,6 +22,11 @@ pub enum BootstrapError {
     RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
     UnitTemplate(String),
     AmqpUrlInvalid { reason: String },
+    WorkerNotReady {
+        worker_id: String,
+        deadline_secs: u64,
+        last_error: Option<String>,
+    },
     Io(std::io::Error),
 }
 
@@ -74,6 +79,18 @@ impl fmt::Display for BootstrapError {
                 write!(f, "master.rabbitmq_url contains characters unsafe for systemd EnvironmentFile: {reason}")
             }
             BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
+            BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
+                match last_error {
+                    Some(reason) => write!(
+                        f,
+                        "bootstrap reported active but worker '{worker_id}' did not register a consumer within {deadline_secs}s (last error: {reason}); see journalctl on the worker for details"
+                    ),
+                    None => write!(
+                        f,
+                        "bootstrap reported active but worker '{worker_id}' did not register a consumer within {deadline_secs}s; see journalctl on the worker for details"
+                    ),
+                }
+            }
             BootstrapError::Io(e) => write!(f, "io error: {e}"),
         }
     }
@@ -682,5 +699,33 @@ mod tests {
             validate_amqp_url_for_envfile("amqp://h\\"),
             Err(BootstrapError::AmqpUrlInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn worker_not_ready_display_includes_deadline_and_last_error() {
+        let e = BootstrapError::WorkerNotReady {
+            worker_id: "wid-01".into(),
+            deadline_secs: 15,
+            last_error: Some("conn refused".into()),
+        };
+        let s = format!("{e}");
+        assert!(s.contains("wid-01"), "{s}");
+        assert!(s.contains("15s"), "{s}");
+        assert!(s.contains("conn refused"), "{s}");
+        assert!(s.contains("journalctl"), "{s}");
+    }
+
+    #[test]
+    fn worker_not_ready_display_handles_none_last_error() {
+        let e = BootstrapError::WorkerNotReady {
+            worker_id: "wid-01".into(),
+            deadline_secs: 15,
+            last_error: None,
+        };
+        let s = format!("{e}");
+        assert!(s.contains("wid-01"), "{s}");
+        assert!(s.contains("15s"), "{s}");
+        assert!(!s.contains("(last error:"), "must omit parenthetical when None: {s}");
+        assert!(s.contains("journalctl"), "{s}");
     }
 }

@@ -132,6 +132,36 @@ pub async fn declare_worker_queue(channel: &Channel, worker_id: &str) -> Result<
     Ok(())
 }
 
+/// Probe the per-worker queue for its current consumer count. Opens a
+/// one-shot connection + channel + passive declare. Returns the
+/// `consumer_count` on success.
+///
+/// Treats every error (connect refused, channel error, NOT_FOUND on
+/// a never-declared queue, broker rejection) the same: bubbles up an
+/// `anyhow::Error`. The caller (`bootstrap::wait_for_consumer`)
+/// retries on a fresh connection until its deadline.
+///
+/// One connection per call is deliberate: a channel-level NOT_FOUND on
+/// `passive=true` closes the channel, and reusing the connection adds
+/// state-tracking complexity we don't need at < 30 attempts per minute.
+pub async fn passive_consumer_count(url: &str, worker_id: &str) -> Result<u32> {
+    let client = AmqpClient::connect(url).await?;
+    let channel = client.open_channel().await?;
+    let name = worker_queue_name(worker_id);
+    let queue = channel
+        .queue_declare(
+            &name,
+            QueueDeclareOptions {
+                passive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .with_context(|| format!("passive declare {name}"))?;
+    Ok(queue.consumer_count())
+}
+
 /// Declare a per-submit reply queue (exclusive, auto-delete, non-durable).
 /// Master calls this just before publishing a job.
 pub async fn declare_reply_queue(channel: &Channel, job_id: &str) -> Result<String> {

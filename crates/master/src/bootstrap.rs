@@ -907,6 +907,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_consumer_does_not_leak_userinfo_in_last_error() {
+        // Regression guard for the same credential-leak class Issue #14
+        // closed: AmqpClient::connect's with_context line is the AMQP-
+        // side site that holds the raw URL. If it leaks, the operator
+        // sees the password in `tracing::error!("{e:#}")` whenever the
+        // probe fails. The fix lives in amqp::AmqpClient::connect.
+        let err = wait_for_consumer(
+            "amqp://leakuser:s3cret-do-not-leak@127.0.0.1:1",
+            "wid-redact",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let last = match err {
+            BootstrapError::WorkerNotReady { last_error, .. } => last_error.unwrap_or_default(),
+            other => panic!("expected WorkerNotReady, got {other:?}"),
+        };
+        assert!(
+            !last.contains("s3cret-do-not-leak"),
+            "password leaked into last_error: {last}"
+        );
+        assert!(
+            !last.contains("leakuser:"),
+            "userinfo username:password leaked into last_error: {last}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires kernel-level TCP black-hole; run locally to confirm per-attempt timeout"]
     async fn wait_for_consumer_honors_deadline_when_connect_hangs() {
         let start = std::time::Instant::now();

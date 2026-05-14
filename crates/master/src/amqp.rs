@@ -88,9 +88,17 @@ impl AmqpClient {
         let props = ConnectionProperties::default()
             .with_executor(tokio_executor_trait::Tokio::current())
             .with_reactor(tokio_reactor_trait::Tokio);
+        // The connect-failure context is the single AMQP-side site that
+        // sees the raw URL (other lapin errors carry only host:port).
+        // Redact userinfo before it enters the anyhow chain — otherwise
+        // a failed `submit-test-job` or `bootstrap-worker` readiness
+        // probe leaks credentials through tracing::error!("{e:#}") at
+        // its caller. Same credential-leak class Issue #14 closed.
         let conn = Connection::connect(url, props)
             .await
-            .with_context(|| format!("connecting to AMQP broker at {url}"))?;
+            .with_context(|| {
+                format!("connecting to AMQP broker at {}", redact_userinfo(url))
+            })?;
         Ok(Self { conn })
     }
 

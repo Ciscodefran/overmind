@@ -98,17 +98,15 @@ impl From<std::io::Error> for BootstrapError {
 /// The vendored systemd unit template (single source of truth — spec §3 D6).
 const UNIT_TEMPLATE: &str = include_str!("../../../systemd/overmind-worker.service");
 
-/// Marker tokens the template uses for substitution.
+/// Marker token the template uses for substitution.
 const WORKER_ID_MARKER: &str = "__OVERMIND_WORKER_ID__";
-const MASTER_AMQP_MARKER: &str = "__OVERMIND_MASTER_AMQP__";
 
-/// Render the vendored unit template. Substitutes `__OVERMIND_WORKER_ID__`
-/// and `__OVERMIND_MASTER_AMQP__`, percent-escapes the AMQP URL (`%` →
-/// `%%`) so systemd does not interpret encoded URL components like
-/// `/%2f` as unit specifiers. Returns Err if any `__OVERMIND_*__` token
-/// remains in the output.
-pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String, BootstrapError> {
-    render_unit_template_from(UNIT_TEMPLATE, worker_id, master_amqp)
+/// Render the vendored unit template. Substitutes
+/// `__OVERMIND_WORKER_ID__`. Returns Err if any `__OVERMIND_*__` token
+/// remains in the output. The AMQP URL no longer enters the unit
+/// (Issue #14); it lives in `/etc/overmind/worker.env` instead.
+pub fn render_unit_template(worker_id: &str) -> Result<String, BootstrapError> {
+    render_unit_template_from(UNIT_TEMPLATE, worker_id)
 }
 
 /// Inner helper used by the rendering function and by tests that need to
@@ -116,12 +114,8 @@ pub fn render_unit_template(worker_id: &str, master_amqp: &str) -> Result<String
 fn render_unit_template_from(
     template: &str,
     worker_id: &str,
-    master_amqp: &str,
 ) -> Result<String, BootstrapError> {
-    let escaped_amqp = master_amqp.replace('%', "%%");
-    let rendered = template
-        .replace(WORKER_ID_MARKER, worker_id)
-        .replace(MASTER_AMQP_MARKER, &escaped_amqp);
+    let rendered = template.replace(WORKER_ID_MARKER, worker_id);
     if let Some(remaining) = find_overmind_marker(&rendered) {
         return Err(BootstrapError::UnitTemplate(format!(
             "unsubstituted marker '{remaining}' in rendered unit"
@@ -536,50 +530,30 @@ mod tests {
     }
 
     #[test]
-    fn render_unit_template_substitutes_placeholders() {
-        let out = render_unit_template("worker-01", "amqp://m:5672").unwrap();
+    fn render_unit_template_substitutes_worker_id_and_keeps_no_amqp_url() {
+        let out = render_unit_template("worker-01").unwrap();
         assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
-        assert!(!out.contains("__OVERMIND_MASTER_AMQP__"), "marker leaked: {out}");
         assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
-        assert!(out.contains("--master-amqp amqp://m:5672"), "missing amqp substitution: {out}");
+        assert!(!out.contains("--master-amqp"), "ExecStart= must not have --master-amqp: {out}");
+        assert!(!out.contains("amqp://"), "rendered unit must not embed any amqp URL: {out}");
+        assert!(
+            out.contains("EnvironmentFile=/etc/overmind/worker.env"),
+            "rendered unit must reference the env file: {out}"
+        );
     }
 
     #[test]
     fn render_unit_template_rejects_unsubstituted_marker() {
         let template = "Foo=__OVERMIND_WORKER_ID__\nBar=__OVERMIND_LEFTOVER__\n";
-        let err = render_unit_template_from(template, "wid", "url").unwrap_err();
+        let err = render_unit_template_from(template, "wid").unwrap_err();
         let s = format!("{err}");
         assert!(s.contains("__OVERMIND_LEFTOVER__"), "{s}");
     }
 
     #[test]
-    fn render_unit_template_escapes_percent_in_amqp() {
-        let out = render_unit_template("worker-01", "amqp://u:p@h:5672/%2f").unwrap();
-        assert!(
-            out.contains("--master-amqp amqp://u:p@h:5672/%%2f"),
-            "expected %%2f (systemd-escaped), got: {out}"
-        );
-        let execstart = out.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
-        for w in execstart.as_bytes().windows(2) {
-            if w[0] == b'%' && w[1].is_ascii_alphabetic() {
-                panic!("unescaped systemd specifier '%{}' in: {execstart}", w[1] as char);
-            }
-        }
-    }
-
-    #[test]
-    fn render_unit_template_passes_through_amqp_without_percent_unchanged() {
-        let out = render_unit_template("worker-01", "amqp://localhost:5672").unwrap();
-        assert!(
-            out.contains("--master-amqp amqp://localhost:5672"),
-            "expected literal pass-through, got: {out}"
-        );
-    }
-
-    #[test]
     fn render_unit_template_matches_vendored_file() {
         let want = include_str!("../tests/fixtures/overmind-worker.rendered");
-        let got = render_unit_template("worker-test", "amqp://broker:5672").unwrap();
+        let got = render_unit_template("worker-test").unwrap();
         assert_eq!(got, want, "rendered output drifted from golden fixture");
     }
 

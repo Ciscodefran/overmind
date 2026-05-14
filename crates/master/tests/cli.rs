@@ -301,7 +301,7 @@ workers:
 "#;
     let f = write_tmp_config(body);
     let out = Command::new(bin())
-        .env("OVERMIND_RABBITMQ_URL", "amqp://poison-broker-must-not-be-used:5672")
+        .env("OVERMIND_MASTER_AMQP", "amqp://poison-broker-must-not-be-used:5672")
         .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "worker-01"])
         .output()
         .unwrap();

@@ -20,7 +20,7 @@ struct Cli {
     id: String,
 
     /// Master broker URL (AMQP). Falls back to the
-    /// `OVERMIND_RABBITMQ_URL` env var, then to `amqp://localhost:5672`.
+    /// `OVERMIND_MASTER_AMQP` env var, then to `amqp://localhost:5672`.
     #[arg(long = "master-amqp", value_name = "URL")]
     master_amqp: Option<String>,
 }

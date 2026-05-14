@@ -1,4 +1,9 @@
+//! Wire format round-trip tests — includes Slice 2/3/4 baseline tests and
+//! Slice 5 protocol additions: Job.assert_nfs, JobResult.tracer_stdout.
+
 use overmind::protocol::{Job, JobResult, JobStatus};
+
+// ── Slice 2/3/4 baseline tests (updated with new default fields) ─────────────
 
 #[test]
 fn job_round_trips_through_json() {
@@ -10,6 +15,7 @@ fn job_round_trips_through_json() {
         submitted_at: "2026-05-13T10:00:00Z".to_string(),
         deadline_at: "2026-05-13T10:00:30Z".to_string(),
         timeout_ms: 30000,
+        assert_nfs: false,
     };
     let json = serde_json::to_string(&job).expect("serialize");
     let parsed: Job = serde_json::from_str(&json).expect("deserialize");
@@ -29,6 +35,7 @@ fn job_result_success_round_trips_with_exit_code() {
         started_at: Some("2026-05-13T10:00:00.123Z".to_string()),
         ended_at: Some("2026-05-13T10:00:00.456Z".to_string()),
         error: None,
+        tracer_stdout: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(json.contains(r#""status":"Success""#), "status must be a bare string tag, got: {json}");
@@ -49,6 +56,7 @@ fn job_result_expired_carries_null_exit_code_and_container() {
         started_at: None,
         ended_at: Some("2026-05-13T10:00:00Z".to_string()),
         error: Some("deadline exceeded before execution".to_string()),
+        tracer_stdout: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(json.contains(r#""status":"Expired""#));
@@ -70,10 +78,104 @@ fn job_result_failure_round_trips_with_error_string() {
         started_at: Some("2026-05-13T10:00:00Z".to_string()),
         ended_at: Some("2026-05-13T10:00:00.999Z".to_string()),
         error: Some("image pull failed: pull access denied".to_string()),
+        tracer_stdout: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(json.contains(r#""status":"Failure""#));
     let parsed: JobResult = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(parsed.status, JobStatus::Failure);
     assert!(parsed.error.unwrap().starts_with("image pull failed"));
+}
+
+// ── Slice 5 additions ─────────────────────────────────────────────────────────
+
+fn sample_job(assert_nfs: bool) -> Job {
+    Job {
+        job_id: "abc-123".to_string(),
+        worker_id: "worker-01".to_string(),
+        image: "busybox:latest".to_string(),
+        cmd: vec!["echo".to_string(), "hello".to_string()],
+        submitted_at: "2026-05-15T00:00:00.000Z".to_string(),
+        deadline_at: "2026-05-15T00:00:30.000Z".to_string(),
+        timeout_ms: 30_000,
+        assert_nfs,
+    }
+}
+
+#[test]
+fn job_round_trip_with_assert_nfs_true() {
+    let j = sample_job(true);
+    let s = serde_json::to_string(&j).expect("serialize");
+    assert!(s.contains("\"assert_nfs\":true"), "got: {s}");
+    let back: Job = serde_json::from_str(&s).expect("deserialize");
+    assert!(back.assert_nfs);
+}
+
+#[test]
+fn job_serializes_assert_nfs_false_omits_field() {
+    let j = sample_job(false);
+    let s = serde_json::to_string(&j).expect("serialize");
+    assert!(
+        !s.contains("assert_nfs"),
+        "expected assert_nfs:false to be elided, got: {s}"
+    );
+}
+
+#[test]
+fn old_payload_without_assert_nfs_parses_to_false() {
+    // Mirrors a Slice 2/3/4 payload that has none of the new fields.
+    let s = r#"{
+        "job_id":"x",
+        "worker_id":"w",
+        "image":"busybox:latest",
+        "cmd":["echo","hi"],
+        "submitted_at":"2026-05-15T00:00:00.000Z",
+        "deadline_at":"2026-05-15T00:00:30.000Z",
+        "timeout_ms":30000
+    }"#;
+    let j: Job = serde_json::from_str(s).expect("deserialize");
+    assert!(!j.assert_nfs);
+}
+
+fn sample_result(tracer_stdout: Option<String>) -> JobResult {
+    JobResult {
+        job_id: "abc-123".to_string(),
+        worker_id: "worker-01".to_string(),
+        status: JobStatus::Success,
+        exit_code: Some(0),
+        container_id: Some("c1".to_string()),
+        started_at: Some("2026-05-15T00:00:01.000Z".to_string()),
+        ended_at: Some("2026-05-15T00:00:02.000Z".to_string()),
+        error: None,
+        tracer_stdout,
+    }
+}
+
+#[test]
+fn job_result_round_trip_with_tracer_stdout() {
+    let r = sample_result(Some("overmind-master-1700000000\n".to_string()));
+    let s = serde_json::to_string(&r).expect("serialize");
+    assert!(s.contains("\"tracer_stdout\":\"overmind-master-1700000000\\n\""), "got: {s}");
+    let back: JobResult = serde_json::from_str(&s).expect("deserialize");
+    assert_eq!(back.tracer_stdout.as_deref(), Some("overmind-master-1700000000\n"));
+}
+
+#[test]
+fn job_result_serializes_none_tracer_stdout_omits_field() {
+    let r = sample_result(None);
+    let s = serde_json::to_string(&r).expect("serialize");
+    assert!(
+        !s.contains("tracer_stdout"),
+        "expected tracer_stdout:None to be elided, got: {s}"
+    );
+}
+
+#[test]
+fn old_job_result_without_tracer_stdout_parses_to_none() {
+    let s = r#"{
+        "job_id":"x","worker_id":"w","status":"Success","exit_code":0,
+        "container_id":"c","started_at":null,"ended_at":null,"error":null
+    }"#;
+    let r: JobResult = serde_json::from_str(s).expect("deserialize");
+    assert!(r.tracer_stdout.is_none());
 }

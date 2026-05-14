@@ -137,6 +137,7 @@ async fn handle_delivery(
             started_at: None,
             ended_at: Some(overmind::protocol::now_rfc3339()),
             error: Some("deadline exceeded before execution".to_string()),
+            tracer_stdout: None,
         };
         publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
         return;
@@ -163,6 +164,7 @@ async fn handle_delivery(
                 started_at,
                 ended_at,
                 error: None,
+                tracer_stdout: None,
             }
         }
         Err(e) => {
@@ -176,6 +178,7 @@ async fn handle_delivery(
                 started_at,
                 ended_at,
                 error: Some(format!("{e:#}")),
+                tracer_stdout: None,
             }
         }
     };

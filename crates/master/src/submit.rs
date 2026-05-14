@@ -139,6 +139,7 @@ async fn submit_test_job_inner(worker_id: &str, amqp_url: &str) -> Result<ExitCo
         submitted_at,
         deadline_at,
         timeout_ms: SUBMIT_TIMEOUT.as_millis() as u64,
+        assert_nfs: false,
     };
     let payload = serde_json::to_vec(&job).context("serializing job payload")?;
 

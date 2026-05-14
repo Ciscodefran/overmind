@@ -2,7 +2,9 @@
 //!
 //! These types are serialized as JSON and carried as the body of AMQP
 //! messages. The struct field order matches the spec in
-//! `docs/superpowers/specs/2026-05-13-phase-1-slice-2-tracer-bullet.md`.
+//! `docs/superpowers/specs/2026-05-13-phase-1-slice-2-tracer-bullet.md`
+//! and (for the Slice 5 additions) the spec in
+//! `docs/superpowers/specs/2026-05-15-phase-1-slice-5-nfs-tracer-marker.md`.
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,14 @@ pub struct Job {
     pub submitted_at: String,
     pub deadline_at: String,
     pub timeout_ms: u64,
+
+    /// Slice 5: when true, the worker (a) bind-mounts /mnt/overmind:ro
+    /// into the container, (b) captures stdout into
+    /// JobResult.tracer_stdout, (c) runs an NFS preflight and an
+    /// in-flight watchdog. Default false preserves Slice 2/3/4 tracer
+    /// behaviour.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assert_nfs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,4 +51,11 @@ pub struct JobResult {
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub error: Option<String>,
+
+    /// Slice 5: first MAX_STDOUT_BYTES (4096) of the container's stdout,
+    /// captured only when Job.assert_nfs was true. None when assert_nfs
+    /// was false or capture was not requested. Truncated outputs end
+    /// with the literal "[truncated]" suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracer_stdout: Option<String>,
 }

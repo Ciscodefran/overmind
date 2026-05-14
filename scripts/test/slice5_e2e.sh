@@ -98,3 +98,33 @@ owner=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
 sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 \
   || fail "Case 1: submit-test-job --assert-nfs returned non-zero"
 ok "Case 1"
+
+log "Case 2: marker missing"
+sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
+  rm /srv/overmind/test-marker.txt
+out_path="$WORK_DIR/case2.stderr"
+if sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 2> "$out_path"; then
+  fail "Case 2: expected non-zero exit, got 0; stderr: $(cat "$out_path")"
+fi
+grep -q 'marker missing' "$out_path" \
+  || fail "Case 2: expected 'marker missing' in stderr, got: $(cat "$out_path")"
+ok "Case 2"
+
+# Restore the marker for subsequent cases.
+sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
+  bash -c 'printf "overmind-master-%s\n" "$(date +%s)" > /srv/overmind/test-marker.txt && chown 1000:1000 /srv/overmind/test-marker.txt && chmod 0644 /srv/overmind/test-marker.txt'
+
+log "Case 4: re-bootstrap idempotency"
+out_path="$WORK_DIR/case4.out"
+if ! sudo -u overmind "$OVERMIND_BIN" --config "$CFG" bootstrap-worker worker-01 2>&1 | tee "$out_path"; then
+  fail "Case 4: re-bootstrap returned non-zero; output: $(cat "$out_path")"
+fi
+grep -q '\[SKIP\] 03 fstab-mount: fstab block unchanged' "$out_path" \
+  || fail "Case 4: expected [SKIP] 03 fstab-mount line, got: $(cat "$out_path")"
+fstab_count=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  bash -c "grep -c '/mnt/overmind' /etc/fstab")
+[[ "$fstab_count" == "1" ]] || fail "Case 4: expected 1 fstab /mnt/overmind line after re-run, got $fstab_count"
+managed_count=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  bash -c "grep -c '>>> overmind nfs <<<' /etc/fstab")
+[[ "$managed_count" == "1" ]] || fail "Case 4: expected 1 managed-block start marker, got $managed_count"
+ok "Case 4"

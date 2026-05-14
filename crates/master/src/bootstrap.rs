@@ -5,6 +5,7 @@
 use crate::config::WorkerOs;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// All errors `run_bootstrap` can yield. Each variant maps to a stderr line
 /// and an exit code in §12 of the spec.
@@ -170,6 +171,82 @@ fn format_short(e: impl std::fmt::Display) -> String {
         format!("{head}…")
     } else {
         s
+    }
+}
+
+/// Wall-clock budget for `wait_for_consumer` when called from
+/// `run_bootstrap_inner`. Tests pass an explicit `Duration` instead
+/// of relying on this constant.
+const READINESS_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Sleep between probe attempts. Fast enough that the happy idempotent
+/// re-run path completes in a single round-trip (well under the AC's
+/// 1-2 s wall-clock budget); slow enough that a 15 s deadline produces
+/// at most ~30 broker connections.
+const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// One probe attempt. Returns Ok(()) iff the broker reports
+/// `consumer_count >= 1` for the per-worker queue. Any failure
+/// (connect refused, channel error, NOT_FOUND, consumer_count=0)
+/// is bubbled as `Err`; the caller decides whether to retry.
+async fn probe_once(amqp_url: &str, worker_id: &str) -> anyhow::Result<()> {
+    let count = crate::amqp::passive_consumer_count(amqp_url, worker_id).await?;
+    if count >= 1 {
+        Ok(())
+    } else {
+        anyhow::bail!("consumer_count=0")
+    }
+}
+
+/// Poll the broker until the per-worker consumer is registered or
+/// `deadline` elapses. Each `probe_once` is bounded by the remaining
+/// deadline via `tokio::time::timeout`, so a black-holed TCP path
+/// (slow SYN retries, 60-180s on Linux) cannot extend the wall-clock
+/// budget past `deadline`.
+///
+/// Returns `Err(BootstrapError::WorkerNotReady { .. })` on timeout,
+/// carrying the most recent probe error in `last_error` for operator
+/// diagnostics. See spec §4 D3 for the loop shape.
+pub async fn wait_for_consumer(
+    amqp_url: &str,
+    worker_id: &str,
+    deadline: Duration,
+) -> Result<(), BootstrapError> {
+    let deadline_at = Instant::now() + deadline;
+    let mut last_err: Option<String> = None;
+
+    loop {
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BootstrapError::WorkerNotReady {
+                worker_id: worker_id.to_string(),
+                deadline_secs: deadline.as_secs(),
+                last_error: last_err,
+            });
+        }
+
+        match tokio::time::timeout(remaining, probe_once(amqp_url, worker_id)).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_err = Some(format_short(e)),
+            Err(_elapsed) => {
+                last_err = Some(format!(
+                    "probe attempt exceeded remaining deadline ({}ms)",
+                    remaining.as_millis()
+                ));
+            }
+        }
+
+        // Sleep, but never past the global deadline — otherwise a
+        // 14.9 s sleep at iteration 30 would push us past the
+        // operator-facing 15 s budget.
+        let sleep_for = std::cmp::min(
+            READINESS_POLL_INTERVAL,
+            deadline_at.saturating_duration_since(Instant::now()),
+        );
+        if sleep_for.is_zero() {
+            continue;
+        }
+        tokio::time::sleep(sleep_for).await;
     }
 }
 
@@ -779,5 +856,54 @@ mod tests {
         let out = format_short(&s);
         assert_eq!(out.chars().count(), 201);
         assert!(out.ends_with('…'));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_for_consumer_times_out_against_unreachable_broker() {
+        let start = std::time::Instant::now();
+        let err = wait_for_consumer(
+            "amqp://127.0.0.1:1",
+            "wid-test",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1900),
+            "should not return early; elapsed={elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "should return shortly after deadline; elapsed={elapsed:?}"
+        );
+        match err {
+            BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
+                assert_eq!(worker_id, "wid-test");
+                assert_eq!(deadline_secs, 2);
+                assert!(last_error.is_some(), "last_error should be populated");
+                assert!(!last_error.unwrap().is_empty());
+            }
+            other => panic!("expected WorkerNotReady, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires kernel-level TCP black-hole; run locally to confirm per-attempt timeout"]
+    async fn wait_for_consumer_honors_deadline_when_connect_hangs() {
+        let start = std::time::Instant::now();
+        let err = wait_for_consumer(
+            "amqp://10.255.255.1:5672",
+            "wid-blackhole",
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "must respect 2s deadline even when connect hangs; elapsed={elapsed:?}"
+        );
+        assert!(matches!(err, BootstrapError::WorkerNotReady { .. }));
     }
 }

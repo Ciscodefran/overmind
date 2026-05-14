@@ -137,6 +137,7 @@ APT_PACKAGES=(
   rabbitmq-server
   nfs-kernel-server
   docker.io
+  docker-compose-v2
   tini
   git
   curl

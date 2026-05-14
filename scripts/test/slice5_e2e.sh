@@ -128,3 +128,46 @@ managed_count=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worke
   bash -c "grep -c '>>> overmind nfs <<<' /etc/fstab")
 [[ "$managed_count" == "1" ]] || fail "Case 4: expected 1 managed-block start marker, got $managed_count"
 ok "Case 4"
+
+log "Case 3: NFS server stopped mid-job"
+# The default --assert-nfs cmd is `cat /mnt/overmind/test-marker.txt` —
+# too fast to exercise the watchdog. Force a long-runner via the
+# existing OVERMIND_TEST_CMD env (defined in crates/master/src/submit.rs)
+# and rely on the master timeout + the worker's watchdog to surface the
+# in-flight NFS unreachable error. Case 3 does NOT assert the diff —
+# the long-runner does not produce a single marker line.
+export OVERMIND_TEST_CMD='["sh","-c","while sleep 1; do cat /mnt/overmind/test-marker.txt >/dev/null; done"]'
+
+out_path="$WORK_DIR/case3.stderr"
+
+# Start the submit in the background so we can stop the NFS server
+# while it's in flight.
+( sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 2> "$out_path" || true ) &
+submit_pid=$!
+sleep 3
+
+log "Case 3: stopping nfs-server"
+sudo -u overmind docker compose -f "$COMPOSE_FILE" stop nfs-server
+
+# Wait for the master process to exit (max 35 s — master timeout 30s).
+for _ in $(seq 1 35); do
+  if ! kill -0 "$submit_pid" 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+kill -0 "$submit_pid" 2>/dev/null && fail "Case 3: master did not exit within 35s"
+
+# Capture worker journal since the submit started.
+worker_journal=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  bash -c "journalctl -u overmind-worker.service --no-pager --since '1 minute ago'")
+if ! grep -q 'NFS unreachable (in-flight)' <<< "$worker_journal"; then
+  fail "Case 3: worker journal missing 'NFS unreachable (in-flight)'; journal: $worker_journal"
+fi
+ok "Case 3"
+
+unset OVERMIND_TEST_CMD
+
+# Bring the NFS server back up so the cleanup trap can take it down
+# cleanly via `compose down`.
+sudo -u overmind docker compose -f "$COMPOSE_FILE" start nfs-server >/dev/null 2>&1 || true

@@ -18,6 +18,9 @@ exists, this falls back to:
   sudo -u overmind <overmind-home>/.cargo/bin/cargo ... \
     --manifest-path /var/lib/overmind/source/Cargo.toml \
     --target-dir /var/lib/overmind/build
+
+If that installed VM state is missing or stale, this script runs
+`sudo ./scripts/install.sh` once, then retries the same lookup.
 EOF
 }
 
@@ -27,6 +30,7 @@ if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+install_script="$repo_root/scripts/install.sh"
 
 has_arg() {
   local needle=$1 arg
@@ -42,28 +46,38 @@ if command -v cargo >/dev/null 2>&1; then
   exec cargo "$@"
 fi
 
-overmind_home="$(getent passwd overmind 2>/dev/null | cut -d: -f6 || true)"
-if [[ -z "$overmind_home" ]]; then
-  printf 'cargo_workspace: cargo not found on PATH and overmind user does not exist\n' >&2
-  printf 'Run sudo ./scripts/install.sh first, or install Rust for the current user.\n' >&2
-  exit 127
-fi
+resolve_overmind_paths() {
+  overmind_home="$(getent passwd overmind 2>/dev/null | cut -d: -f6 || true)"
+  cargo_bin="${overmind_home}/.cargo/bin/cargo"
+  manifest_path="/var/lib/overmind/source/Cargo.toml"
+  target_dir="/var/lib/overmind/build"
+}
 
-cargo_bin="${overmind_home}/.cargo/bin/cargo"
-manifest_path="/var/lib/overmind/source/Cargo.toml"
-target_dir="/var/lib/overmind/build"
+ensure_installed_vm_state() {
+  resolve_overmind_paths
+  if [[ -n "$overmind_home" && -x "$cargo_bin" && -f "$manifest_path" ]]; then
+    return 0
+  fi
 
-if [[ ! -x "$cargo_bin" ]]; then
-  printf 'cargo_workspace: cargo not found at %s\n' "$cargo_bin" >&2
-  printf 'Run sudo ./scripts/install.sh first; step 07 provisions this toolchain.\n' >&2
-  exit 127
-fi
+  printf 'cargo_workspace: installed VM cargo state is missing; running sudo %s\n' "$install_script" >&2
+  sudo "$install_script"
+  resolve_overmind_paths
 
-if [[ ! -f "$manifest_path" ]]; then
-  printf 'cargo_workspace: %s does not exist\n' "$manifest_path" >&2
-  printf 'Run sudo ./scripts/install.sh first; step 08 mirrors the source tree there.\n' >&2
-  exit 1
-fi
+  if [[ -z "$overmind_home" ]]; then
+    printf 'cargo_workspace: install completed but overmind user does not exist\n' >&2
+    exit 127
+  fi
+  if [[ ! -x "$cargo_bin" ]]; then
+    printf 'cargo_workspace: install completed but cargo was not found at %s\n' "$cargo_bin" >&2
+    exit 127
+  fi
+  if [[ ! -f "$manifest_path" ]]; then
+    printf 'cargo_workspace: install completed but %s does not exist\n' "$manifest_path" >&2
+    exit 1
+  fi
+}
+
+ensure_installed_vm_state
 
 cmd=(
   sudo -u overmind env

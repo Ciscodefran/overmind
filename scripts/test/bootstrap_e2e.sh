@@ -74,6 +74,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${WORKER_ID}
     host: ${WORKER_HOST}
@@ -85,9 +86,9 @@ EOF
 chmod a+r "$CONFIG_FILE"
 
 # ===== Compose up =====
-log "compose: bringing up disposable worker"
+log "compose: bringing up disposable worker and nfs-server"
 OVERMIND_E2E_PUBKEY="$MASTER_SSH_PUBKEY" \
-  sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d >/dev/null
+  sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d worker nfs-server >/dev/null
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
@@ -111,6 +112,23 @@ sudo -u overmind ssh \
     "${WORKER_SSH_USER}@${WORKER_HOST}" true \
   || fail "compose: sshd did not come up within 60 s"
 ok "compose: sshd reachable"
+
+# Wait for nfs-server NFS exports to be reachable from worker.
+log "waiting for nfs-server NFS exports to be reachable from worker"
+nfs_attempts=0
+while (( nfs_attempts < 30 )); do
+  if sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker bash -c \
+      "mkdir -p /tmp/nfs-probe && mount.nfs4 -o nfsvers=4.2 nfs-server:/srv/overmind /tmp/nfs-probe 2>/dev/null && umount /tmp/nfs-probe" \
+      >/dev/null 2>&1; then
+    ok "nfs-server reachable"
+    break
+  fi
+  sleep 1
+  (( nfs_attempts++ )) || true
+done
+if (( nfs_attempts >= 30 )); then
+  fail "nfs-server never became reachable on the compose network"
+fi
 
 # ===== Resolve host gateway and rewrite config URL =====
 # The worker runs inside a Docker container, so `localhost:5672` inside
@@ -407,6 +425,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${case5_worker_id}
     host: 127.0.0.1
@@ -505,6 +524,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: mac-fake
     host: 127.0.0.1
@@ -558,6 +578,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${WORKER_ID}
     host: ${WORKER_HOST}

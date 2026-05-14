@@ -4,6 +4,8 @@
 # enabled as a systemd unit. The `overmind` user is at UID/GID 1000:1000
 # with sudoers NOPASSWD and the master's public key authorized.
 # Docker is shared from the host (DinD is out of scope for Phase 1).
+# Slice 5 e2e adds an nfs-server service exporting /srv/overmind to the
+# compose network.
 services:
   worker:
     image: ubuntu:22.04
@@ -26,6 +28,24 @@ services:
     command:
       - /bin/bash
       - /seed/entrypoint.sh
+
+  nfs-server:
+    image: ubuntu:22.04
+    container_name: overmind-slice5-nfs-server
+    privileged: true
+    networks:
+      - overmind-slice4
+    volumes:
+      - ./nfs_server.entrypoint.sh:/seed/entrypoint.sh:ro
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+          nfs-kernel-server nfs-common rpcbind
+        exec /seed/entrypoint.sh
 
 networks:
   overmind-slice4:

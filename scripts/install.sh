@@ -272,14 +272,21 @@ is_done_07() { [[ -x "$CARGO_BIN" ]]; }
 
 step_07_rust() {
   log_info "installing rustup (minimal stable) as overmind user"
-  # SC2016: single-quoted string is intentional — body runs verbatim in the
-  # overmind subshell; no variables from this script should be expanded here.
-  # shellcheck disable=SC2016
-  sudo -u overmind sh -c '
+  # Pin rustup/cargo state to the passwd-resolved overmind home. Do not rely on
+  # sudo's HOME handling; operators run this script from arbitrary shells.
+  sudo -u overmind env \
+    HOME="$OVERMIND_HOME" \
+    CARGO_HOME="$OVERMIND_HOME/.cargo" \
+    RUSTUP_HOME="$OVERMIND_HOME/.rustup" \
+    sh -c '
     set -eu
     curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
   '
+  if [[ ! -x "$CARGO_BIN" ]]; then
+    log_err "rustup completed but cargo was not installed at $CARGO_BIN"
+    exit 1
+  fi
 }
 
 # ===== Step 08: rsync source to /var/lib/overmind/source/ and cargo build (spec §3 D8) =====
@@ -299,7 +306,11 @@ step_08_build() {
   rsync -a --delete --chown=overmind:overmind --exclude='.git/' \
     "${SOURCE_ROOT}/" "${MIRROR_DIR}/"
   log_info "cargo build --release (as overmind user)"
-  sudo -u overmind "${CARGO_BIN}" build --release \
+  sudo -u overmind env \
+    HOME="$OVERMIND_HOME" \
+    CARGO_HOME="$OVERMIND_HOME/.cargo" \
+    RUSTUP_HOME="$OVERMIND_HOME/.rustup" \
+    "${CARGO_BIN}" build --release \
     --manifest-path "${MIRROR_DIR}/Cargo.toml" \
     --target-dir "${BUILD_DIR}"
   if [[ ! -x "$BUILD_ARTIFACT" ]]; then

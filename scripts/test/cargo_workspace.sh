@@ -15,7 +15,7 @@ On a developer machine this uses `cargo` from PATH.
 On a Slice-1-installed VM where only the overmind user's rustup toolchain
 exists, this falls back to:
 
-  sudo -u overmind /home/overmind/.cargo/bin/cargo ... \
+  sudo -u overmind <overmind-home>/.cargo/bin/cargo ... \
     --manifest-path /var/lib/overmind/source/Cargo.toml \
     --target-dir /var/lib/overmind/build
 EOF
@@ -65,7 +65,13 @@ if [[ ! -f "$manifest_path" ]]; then
   exit 1
 fi
 
-cmd=(sudo -u overmind "$cargo_bin" "$@")
+cmd=(
+  sudo -u overmind env
+  "HOME=$overmind_home"
+  "CARGO_HOME=$overmind_home/.cargo"
+  "RUSTUP_HOME=$overmind_home/.rustup"
+  "$cargo_bin" "$@"
+)
 if ! has_arg "--manifest-path" "$@"; then
   cmd+=(--manifest-path "$manifest_path")
 fi

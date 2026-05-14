@@ -67,15 +67,30 @@ handles all three failure modes from §2:
 ### D3. Poll loop shape
 
 ```text
-deadline = now() + 15s
+deadline_at = Instant::now() + READINESS_DEADLINE
 last_err = None
 loop:
-    if now() >= deadline:
+    remaining = deadline_at.saturating_duration_since(Instant::now())
+    if remaining.is_zero():
         return Err(WorkerNotReady { worker_id, deadline_secs: 15, last_error: last_err })
-    match probe_once(amqp_url, worker_id).await:
-        Ok(()) => return Ok(())
-        Err(e) => last_err = Some(format_short(e))
-    sleep 500ms
+
+    // Bound the probe by what's left of the global deadline. Without
+    // this, lapin::Connection::connect against a blackholed host can
+    // block well past the 15 s budget — TCP retries on Linux can run
+    // for 60-180 s before giving up. We never let any single probe
+    // exceed the operator's wall-clock contract.
+    match tokio::time::timeout(remaining, probe_once(amqp_url, worker_id)).await:
+        Ok(Ok(()))    => return Ok(())
+        Ok(Err(e))    => last_err = Some(format_short(e))
+        Err(_elapsed) => last_err = Some(format!("probe attempt exceeded remaining deadline ({}ms)", remaining.as_millis()))
+
+    // Sleep, but never past the global deadline.
+    let sleep_for = std::cmp::min(
+        READINESS_POLL_INTERVAL,
+        deadline_at.saturating_duration_since(Instant::now()),
+    );
+    if sleep_for.is_zero() { continue; }   // loop top will return WorkerNotReady
+    tokio::time::sleep(sleep_for).await
 ```
 
 `probe_once`:
@@ -85,7 +100,7 @@ loop:
 3. `channel.queue_declare(name, QueueDeclareOptions { passive: true, .. }, FieldTable::default()).await`.
 4. Read `info.consumer_count()`. Return `Ok(())` iff `>= 1`; otherwise `Err(NotReadyYet { reason: "consumer_count=0" })`.
 
-Any `Err` from steps 1–3 is captured into `last_err` and the loop continues.
+Any `Err` from steps 1–3 is captured into `last_err` and the loop continues. The `tokio::time::timeout` wrapper turns a hung connect/declare into a `last_err` and lets the next loop iteration check the global deadline.
 
 ### D4. Constants
 
@@ -142,13 +157,23 @@ The probe is the **last** step in `run_bootstrap_inner`. If it fails, the bootst
 `last_error` is one short line (≤ 200 chars), produced via:
 
 ```rust
+const FORMAT_SHORT_MAX_CHARS: usize = 200;
+
 fn format_short(e: impl std::fmt::Display) -> String {
     let s = e.to_string();
-    if s.len() > 200 { format!("{}…", &s[..200]) } else { s }
+    // Char-count, NOT byte-len: lapin / OS errors can carry non-ASCII
+    // hostnames (IDN) or i18n locale-rendered messages, and slicing on
+    // a byte index could land mid-codepoint and panic.
+    if s.chars().count() > FORMAT_SHORT_MAX_CHARS {
+        let head: String = s.chars().take(FORMAT_SHORT_MAX_CHARS).collect();
+        format!("{head}…")
+    } else {
+        s
+    }
 }
 ```
 
-Reason: lapin's anyhow context chain can be deep; the operator-facing stderr line should fit in one terminal row.
+Reason: lapin's anyhow context chain can be deep; the operator-facing stderr line should fit in one terminal row. Using `chars().count() / chars().take(n)` (rather than `s.len() / &s[..n]`) keeps truncation panic-free on arbitrary error text.
 
 ### D9. Probe runs on success path only
 
@@ -171,7 +196,7 @@ The probe opens **one connection per iteration**, not a long-lived connection. R
 | AC | Coverage |
 |---|---|
 | Wait up to 15 s; exit 0 once consumer visible | `wait_for_consumer` loop, D3. |
-| Bad `rabbitmq_url` (`amqp://127.0.0.1:1`) → exit 1 with `WorkerNotReady` within 15 s | Probe fails to connect every iteration → after deadline, `WorkerNotReady { last_error: "<connect error>" }`. |
+| Bad `rabbitmq_url` (`amqp://127.0.0.1:1`) → exit 1 with `WorkerNotReady` within 15 s | Probe fails to connect every iteration → after deadline, `WorkerNotReady { last_error: "<connect error>" }`. The 15 s wall-clock cap holds even when the bad URL is a TCP black-hole (slow SYN retries) because each `probe_once` is wrapped in `tokio::time::timeout(remaining_deadline, …)` per D3. |
 | Already-correct worker → exit 0 within 1–2 s wall clock | First iteration succeeds immediately (consumer already registered from prior run). |
 | Bad `worker.host` → fails at scp, not at probe | `scp_file` returns Err → `run_remote_script` never runs → probe never runs. Unchanged. |
 | CLI integration test for timeout path | **Replaced** by unit test on `wait_for_consumer` (no SSH stub exists in the codebase; adding one is bigger than this issue). See §6 below. |
@@ -198,12 +223,14 @@ No changes to `scripts/worker-bootstrap.sh`, the systemd unit template, `crates/
 
 1. **`worker_not_ready_display_includes_deadline_and_last_error`** — constructs `WorkerNotReady { worker_id: "wid", deadline_secs: 15, last_error: Some("conn refused") }` and asserts the rendered string contains `wid`, `15s`, `conn refused`, and `journalctl`.
 2. **`worker_not_ready_display_handles_none_last_error`** — same with `last_error: None`; asserts the parenthetical clause is omitted but the rest of the message is intact.
-3. **`format_short_truncates_long_messages`** — input string of 300 chars → output ≤ 201 chars, ends with `…`.
+3. **`format_short_truncates_long_messages`** — input string of 300 ASCII chars → output is exactly 201 chars (200 + `…`), ends with `…`.
 4. **`format_short_passes_through_short_messages`** — input of 100 chars unchanged.
-5. **`wait_for_consumer_times_out_against_unreachable_broker`** — calls `wait_for_consumer("amqp://127.0.0.1:1", "wid", Duration::from_secs(2))` and asserts:
+5. **`format_short_does_not_panic_on_multibyte_boundary`** — input where char #200 is a multi-byte codepoint (e.g., a string of 199 ASCII chars followed by `'❤'` repeated, or a kanji-heavy string ≥ 250 chars). Asserts no panic, output ends with `…`, output's `chars().count() == 201`. Regression guard against the byte-slice bug ruled out in D8.
+6. **`wait_for_consumer_times_out_against_unreachable_broker`** — calls `wait_for_consumer("amqp://127.0.0.1:1", "wid", Duration::from_secs(2))` and asserts:
     - Returns `Err(WorkerNotReady { .. })` within 3 s (wall clock check via `Instant::now()` before/after).
     - `last_error` is `Some(_)` and non-empty.
     - Uses a `#[tokio::test]` async test. Note: the deadline override (2 s) is in service of test runtime — the public `wait_for_consumer` takes the deadline as a parameter, so the test passes it directly without modifying the constant.
+7. **`wait_for_consumer_honors_deadline_when_connect_hangs`** — points `wait_for_consumer` at a TCP black-hole (e.g., `amqp://10.255.255.1:5672` — a non-routable RFC 5737 / RFC 3330 address that triggers Linux's slow TCP-SYN retry, typically 60-180 s before kernel gives up). Calls with `Duration::from_secs(2)`. Asserts the function returns within 3 s wall clock with `WorkerNotReady`. This is the per-attempt-timeout regression guard for D3. Marked `#[ignore]` if CI envs without raw-socket egress consistently RST instead of black-holing — verify once locally and in CI before un-ignoring.
 
 ### 6.2 E2E (`scripts/test/bootstrap_e2e.sh`)
 

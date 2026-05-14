@@ -273,19 +273,24 @@ is_done_07() { [[ -x "$CARGO_BIN" ]]; }
 
 step_07_rust() {
   log_info "installing rustup (minimal stable) as overmind user"
+  install -d -m 0755 -o overmind -g overmind "$OVERMIND_HOME"
+  install -d -m 0755 -o overmind -g overmind "$OVERMIND_HOME/.cargo" "$OVERMIND_HOME/.rustup"
   # Pin rustup/cargo state to the passwd-resolved overmind home. Do not rely on
   # sudo's HOME handling; operators run this script from arbitrary shells.
   sudo -u overmind env \
     HOME="$OVERMIND_HOME" \
     CARGO_HOME="$OVERMIND_HOME/.cargo" \
     RUSTUP_HOME="$OVERMIND_HOME/.rustup" \
-    sh -c '
-    set -eu
+    bash -c '
+    set -Eeuo pipefail
     curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+    test -x "$CARGO_HOME/bin/cargo"
   '
   if [[ ! -x "$CARGO_BIN" ]]; then
     log_err "rustup completed but cargo was not installed at $CARGO_BIN"
+    log_err "cargo/rustup state under $OVERMIND_HOME:"
+    find "$OVERMIND_HOME/.cargo" "$OVERMIND_HOME/.rustup" -maxdepth 3 -mindepth 1 -print 2>/dev/null >&2 || true
     exit 1
   fi
 }

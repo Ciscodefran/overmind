@@ -8,8 +8,41 @@ use lapin::message::Delivery;
 use lapin::options::BasicAckOptions;
 use overmind::amqp::{declare_worker_queue, publish_reply, AmqpClient};
 use overmind::protocol::{Job, JobResult, JobStatus};
+use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
+
+#[allow(dead_code)]
+pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+#[allow(dead_code)]
+pub const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
+
+/// Slice 5: pre-spawn NFS reachability check. Returns Ok if the marker
+/// exists and metadata returns within `timeout`. The probe is taken as
+/// a closure so tests can inject `pending`, `Err(NotFound)`, etc.,
+/// without a real filesystem.
+#[allow(dead_code)]
+pub async fn preflight_nfs<F, Fut>(
+    marker_display: &str,
+    timeout: Duration,
+    probe: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    match tokio::time::timeout(timeout, probe()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("marker missing: {marker_display}"))
+        }
+        Ok(Err(e)) => Err(format!("NFS unreachable: {}", e.kind())),
+        Err(_) => Err(format!(
+            "NFS unreachable: metadata timeout after {}s",
+            timeout.as_secs()
+        )),
+    }
+}
 
 pub struct WorkerRuntime;
 
@@ -218,5 +251,61 @@ fn past_deadline(deadline_at: &str) -> bool {
             tracing::warn!("unparseable deadline_at {deadline_at:?}: {e}; treating as not expired");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use std::future::pending;
+    use std::io;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn preflight_marker_missing_returns_marker_missing() {
+        let result = preflight_nfs(
+            "/test/marker.txt",
+            Duration::from_secs(1),
+            || async { Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)) },
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.starts_with("marker missing: /test/marker.txt"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn preflight_permission_denied_returns_nfs_unreachable() {
+        let result = preflight_nfs(
+            "/test/marker.txt",
+            Duration::from_secs(1),
+            || async { Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)) },
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.starts_with("NFS unreachable:"), "got: {err}");
+        assert!(err.contains("permission denied"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn preflight_timeout_returns_nfs_unreachable_timeout() {
+        let result = preflight_nfs(
+            "/test/marker.txt",
+            Duration::from_millis(50),
+            || async { pending::<io::Result<()>>().await },
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(err.starts_with("NFS unreachable: metadata timeout"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn preflight_ok_returns_ok() {
+        let result = preflight_nfs(
+            "/test/marker.txt",
+            Duration::from_secs(1),
+            || async { Ok::<(), io::Error>(()) },
+        )
+        .await;
+        assert!(result.is_ok());
     }
 }

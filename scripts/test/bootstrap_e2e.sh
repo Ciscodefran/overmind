@@ -22,7 +22,15 @@ WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
 # inside get their own `chmod a+r` as they are created.
 chmod 0755 "$WORK_DIR"
 CONFIG_FILE="$WORK_DIR/config.yaml"
-SSH_CONFIG=/home/overmind/.ssh/config
+# Resolve overmind user's actual home dir — install.sh creates a SYSTEM
+# user via `useradd --system --create-home`, and on some Debian/Ubuntu
+# configs that yields /var/lib/overmind rather than /home/overmind.
+OVERMIND_HOME="$(getent passwd overmind 2>/dev/null | cut -d: -f6)"
+[[ -n "$OVERMIND_HOME" ]] \
+  || { printf '[e2e] FAIL preflight: overmind user not in passwd database (run install.sh)\n' >&2; exit 1; }
+SSH_CONFIG="${OVERMIND_HOME}/.ssh/config"
+MASTER_SSH_KEY="${OVERMIND_HOME}/.ssh/id_ed25519"
+MASTER_SSH_PUBKEY="${OVERMIND_HOME}/.ssh/id_ed25519.pub"
 SSH_CONFIG_BACKUP=""
 trap cleanup EXIT
 
@@ -55,7 +63,7 @@ overmind_bin="$(command -v overmind || true)"
 command -v docker >/dev/null 2>&1 || fail "preflight: docker not on PATH"
 sudo -u overmind docker compose version >/dev/null 2>&1 || fail "preflight: 'docker compose' unavailable to overmind user"
 sudo -u overmind docker info >/dev/null 2>&1 || fail "preflight: 'docker info' failed for overmind user"
-[[ -f /home/overmind/.ssh/id_ed25519.pub ]] || fail "preflight: master pubkey at /home/overmind/.ssh/id_ed25519.pub missing"
+[[ -f "$MASTER_SSH_PUBKEY" ]] || fail "preflight: master pubkey at $MASTER_SSH_PUBKEY missing"
 ok "preflight passed"
 
 # ===== Write tmp config =====
@@ -78,13 +86,13 @@ chmod a+r "$CONFIG_FILE"
 
 # ===== Compose up =====
 log "compose: bringing up disposable worker"
-OVERMIND_E2E_PUBKEY="/home/overmind/.ssh/id_ed25519.pub" \
+OVERMIND_E2E_PUBKEY="$MASTER_SSH_PUBKEY" \
   sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d >/dev/null
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
   if sudo -u overmind ssh \
-      -i /home/overmind/.ssh/id_ed25519 \
+      -i "$MASTER_SSH_KEY" \
       -o BatchMode=yes \
       -o StrictHostKeyChecking=accept-new \
       -o ConnectTimeout=2 \
@@ -96,7 +104,7 @@ while (( SECONDS < end )); do
   sleep 1
 done
 sudo -u overmind ssh \
-    -i /home/overmind/.ssh/id_ed25519 \
+    -i "$MASTER_SSH_KEY" \
     -o BatchMode=yes \
     -o StrictHostKeyChecking=accept-new \
     -p "$WORKER_SSH_PORT" \
@@ -112,7 +120,7 @@ run_bootstrap_worker() {
   sudo -u overmind "$overmind_bin" \
     --config "$CONFIG_FILE" \
     bootstrap-worker "$WORKER_ID" \
-    --ssh-identity /home/overmind/.ssh/id_ed25519 \
+    --ssh-identity "$MASTER_SSH_KEY" \
     >"$stdout_file" 2>"$stderr_file"
 }
 
@@ -347,7 +355,7 @@ chmod a+r "$case5_config"
 sudo -u overmind docker run -d --rm \
   --name "$case5_container" \
   -p "127.0.0.1:${case5_port}:22" \
-  -v "/home/overmind/.ssh/id_ed25519.pub:/seed/id_ed25519.pub:ro" \
+  -v "$MASTER_SSH_PUBKEY:/seed/id_ed25519.pub:ro" \
   ubuntu:22.04 \
   bash -c '
     set -e
@@ -381,7 +389,7 @@ sudo -u overmind tee "$SSH_CONFIG" >/dev/null <"$case5_ssh_alias"
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
-  if sudo -u overmind ssh -i /home/overmind/.ssh/id_ed25519 \
+  if sudo -u overmind ssh -i "$MASTER_SSH_KEY" \
       -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=2 \
       -p "$case5_port" "overmind@127.0.0.1" true 2>/dev/null; then
     break
@@ -397,7 +405,7 @@ set +e
 sudo -u overmind "$overmind_bin" \
   --config "$case5_config" \
   bootstrap-worker "$case5_worker_id" \
-  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  --ssh-identity "$MASTER_SSH_KEY" \
   >"$case5_stdout" 2>"$case5_stderr"
 case5_exit=$?
 set -e
@@ -500,7 +508,7 @@ chmod a+r "$case7_config"
 # shellcheck disable=SC2024
 sudo -u overmind "$overmind_bin" --config "$case7_config" \
   bootstrap-worker "$WORKER_ID" \
-  --ssh-identity /home/overmind/.ssh/id_ed25519 \
+  --ssh-identity "$MASTER_SSH_KEY" \
   >"$WORK_DIR/case7-bootstrap.stdout" 2>"$WORK_DIR/case7-bootstrap.stderr" \
   || fail "case 7: re-bootstrap with updated AMQP URL failed
 $(cat "$WORK_DIR/case7-bootstrap.stderr")"

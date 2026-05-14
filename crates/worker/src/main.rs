@@ -53,7 +53,7 @@ fn main() -> ExitCode {
 async fn async_main(cli: Cli) -> ExitCode {
     let amqp_url = if let Some(u) = cli.master_amqp {
         u
-    } else if let Ok(env_u) = std::env::var(overmind::amqp::AMQP_URL_ENV) {
+    } else if let Ok(env_u) = std::env::var(overmind::amqp::MASTER_AMQP_ENV) {
         overmind::amqp::resolve_amqp_url(Some(&env_u))
     } else {
         overmind::amqp::DEFAULT_AMQP_URL.to_string()

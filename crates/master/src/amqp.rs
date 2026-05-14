@@ -19,7 +19,7 @@ pub const DEFAULT_AMQP_URL: &str = "amqp://localhost:5672";
 /// from its systemd `EnvironmentFile=/etc/overmind/worker.env` (Issue
 /// #14) — a root-only file the master writes during `bootstrap-worker`.
 /// The same env var name also works for manual / CI invocations.
-pub const AMQP_URL_ENV: &str = "OVERMIND_MASTER_AMQP";
+pub const MASTER_AMQP_ENV: &str = "OVERMIND_MASTER_AMQP";
 
 /// Worker-side broker-URL resolution helper: env override if set and
 /// non-empty, otherwise the hard-coded default. Not used on the master

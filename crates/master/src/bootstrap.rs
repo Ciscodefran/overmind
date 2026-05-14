@@ -546,16 +546,13 @@ mod tests {
     }
 
     #[test]
-    fn render_unit_template_substitutes_worker_id_and_keeps_no_amqp_url() {
+    fn render_unit_template_substitutes_worker_id() {
+        // The credential-leak invariants (no --master-amqp, no amqp://, has
+        // EnvironmentFile=) are exercised by the integration-tests drift-guard
+        // `rendered_unit_contains_no_amqp_url` in tests/bootstrap.rs.
         let out = render_unit_template("worker-01").unwrap();
         assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
         assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
-        assert!(!out.contains("--master-amqp"), "ExecStart= must not have --master-amqp: {out}");
-        assert!(!out.contains("amqp://"), "rendered unit must not embed any amqp URL: {out}");
-        assert!(
-            out.contains("EnvironmentFile=/etc/overmind/worker.env"),
-            "rendered unit must reference the env file: {out}"
-        );
     }
 
     #[test]

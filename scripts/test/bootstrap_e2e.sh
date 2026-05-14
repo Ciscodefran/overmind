@@ -216,7 +216,7 @@ set -e
 --- stderr ---
 $(cat "$case2_stderr")"
 grep -Eq "bin_changed=0 unit_changed=0 env_changed=0" "$case2_stdout" \
-  || fail "case 2: expected 'bin_changed=0 unit_changed=0', stdout:
+  || fail "case 2: expected 'bin_changed=0 unit_changed=0 env_changed=0', stdout:
 $(cat "$case2_stdout")"
 case2_main_pid=$(container_main_pid)
 [[ "$case1_main_pid" == "$case2_main_pid" ]] \
@@ -295,6 +295,8 @@ ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
 log "case 4b: env file changed → service restarts"
 # Bump the URL in the tmp config to a different (but still credential-free) URL.
 sed -i 's|rabbitmq_url: "amqp://localhost:5672"|rabbitmq_url: "amqp://127.0.0.1:5672"|' "$CONFIG_FILE"
+grep -q 'amqp://127.0.0.1:5672' "$CONFIG_FILE" \
+  || fail "case 4b: sed did not mutate $CONFIG_FILE — config schema may have drifted"
 case4b_pre_pid=$(container_main_pid)
 case4b_stdout="$WORK_DIR/case4b.stdout"
 case4b_stderr="$WORK_DIR/case4b.stderr"

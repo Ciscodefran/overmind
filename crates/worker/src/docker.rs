@@ -16,7 +16,6 @@ use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use bollard::Docker;
 use futures_util::StreamExt;
 
-#[allow(dead_code)]
 pub const MAX_STDOUT_BYTES: usize = 4096;
 const TRUNC_SUFFIX: &str = "[truncated]";
 
@@ -29,11 +28,11 @@ pub struct ContainerOutcome {
     pub exit_code: i64,
 }
 
-#[allow(dead_code)]
 pub struct ContainerWithStdout {
     pub container_id: String,
     pub exit_code: i64,
     pub stdout: String,
+    #[allow(dead_code)]
     pub stdout_truncated: bool,
 }
 
@@ -128,15 +127,22 @@ impl DockerSpawner {
         })
     }
 
+    /// Slice 5: cheap clone of the underlying bollard client so the
+    /// watchdog task can independently call `kill`. `bollard::Docker`
+    /// implements `Clone`.
+    pub fn clone_handle(&self) -> DockerSpawner {
+        Self { client: self.client.clone() }
+    }
+
     /// Slice 5 variant of `run`. Bind-mounts `/mnt/overmind:ro` inside the
     /// container, captures stdout up to `MAX_STDOUT_BYTES` and drops
     /// `auto_remove` so attach can drain without racing the engine's
     /// remove. The container is removed (force=true) after wait returns.
-    #[allow(dead_code)]
     pub async fn run_with_assertions<F>(
         &self,
         image: &str,
         cmd: &[String],
+        id_tx: tokio::sync::oneshot::Sender<String>,
         on_started: F,
     ) -> Result<ContainerWithStdout>
     where
@@ -170,6 +176,7 @@ impl DockerSpawner {
             .await
             .context("creating assertion container")?;
         let container_id = created.id;
+        let _ = id_tx.send(container_id.clone());
 
         // Subscribe to wait_container BEFORE start — same fast-exit
         // safety as `run`.
@@ -264,7 +271,6 @@ impl DockerSpawner {
     /// Slice 5: kill a running container by id. Used by the watchdog
     /// path in `runtime.rs`. Returns Ok even if the container has
     /// already exited (bollard returns 404; we treat that as success).
-    #[allow(dead_code)]
     pub async fn kill(&self, container_id: &str) -> Result<()> {
         match self
             .client
@@ -280,6 +286,13 @@ impl DockerSpawner {
             }) => Ok(()),
             Err(e) => Err(e).context("kill_container"),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::DockerKill for DockerSpawner {
+    async fn kill(&self, container_id: &str) -> anyhow::Result<()> {
+        DockerSpawner::kill(self, container_id).await
     }
 }
 
@@ -300,10 +313,12 @@ mod docker_tests {
     async fn run_with_assertions_captures_stdout_under_cap() {
         let Some(spawner) = docker_or_skip() else { return };
         let _ = std::fs::create_dir_all("/mnt/overmind");
+        let (id_tx, _id_rx) = tokio::sync::oneshot::channel();
         let result = spawner
             .run_with_assertions(
                 "busybox:latest",
                 &["sh".into(), "-c".into(), "printf 'overmind-master-1700000000\\n'".into()],
+                id_tx,
                 |_| {},
             )
             .await
@@ -318,6 +333,7 @@ mod docker_tests {
         let Some(spawner) = docker_or_skip() else { return };
         let _ = std::fs::create_dir_all("/mnt/overmind");
         // Print 8 KiB of 'a' — exceeds MAX_STDOUT_BYTES = 4096.
+        let (id_tx, _id_rx) = tokio::sync::oneshot::channel();
         let result = spawner
             .run_with_assertions(
                 "busybox:latest",
@@ -326,6 +342,7 @@ mod docker_tests {
                     "-c".into(),
                     "head -c 8192 /dev/zero | tr '\\0' 'a'".into(),
                 ],
+                id_tx,
                 |_| {},
             )
             .await

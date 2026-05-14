@@ -1,6 +1,6 @@
 //! Worker main loop — spec §7.
 
-use crate::docker::{ContainerOutcome, DockerSpawner};
+use crate::docker::DockerSpawner;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -12,14 +12,10 @@ use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
 
-#[allow(dead_code)]
 pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
-#[allow(dead_code)]
 pub const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 
-#[allow(dead_code)]
 pub const NFS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
-#[allow(dead_code)]
 pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 
 /// Slice 5: small surface over Docker's kill semantics, so the watchdog
@@ -34,7 +30,6 @@ pub trait DockerKill: Send + Sync {
 /// exists and metadata returns within `timeout`. The probe is taken as
 /// a closure so tests can inject `pending`, `Err(NotFound)`, etc.,
 /// without a real filesystem.
-#[allow(dead_code)]
 pub async fn preflight_nfs<F, Fut>(
     marker_display: &str,
     timeout: Duration,
@@ -62,7 +57,6 @@ where
 /// `killer.kill(container_id)` and returns Some(error_message). Returns
 /// None if cancelled before the threshold. `probe_timeout` bounds each
 /// individual probe.
-#[allow(dead_code)]
 pub async fn watchdog<K, F, Fut>(
     killer: K,
     container_id: String,
@@ -244,17 +238,114 @@ async fn handle_delivery(
 
     let started_at = Some(overmind::protocol::now_rfc3339());
     let job_id_for_log = job.job_id.clone();
-    let outcome: Result<ContainerOutcome> = spawner
-        .run(&job.image, &job.cmd, |container_id| {
-            tracing::info!("spawned container {container_id} for job {job_id_for_log}");
-        })
-        .await;
-    let ended_at = Some(overmind::protocol::now_rfc3339());
 
-    let result = match outcome {
-        Ok(out) => {
-            tracing::info!("container exited code={}", out.exit_code);
-            JobResult {
+    let result = if job.assert_nfs {
+        match preflight_nfs(
+            NFS_MARKER_HOST_PATH,
+            PREFLIGHT_TIMEOUT,
+            || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(msg) => {
+                let ended_at = Some(overmind::protocol::now_rfc3339());
+                let result = JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status: JobStatus::Failure,
+                    exit_code: None,
+                    container_id: None,
+                    started_at,
+                    ended_at,
+                    error: Some(msg),
+                    tracer_stdout: None,
+                };
+                publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
+                return;
+            }
+        }
+
+        // The watchdog runs as a separate task. It receives the container
+        // id over `id_rx` (sent by run_with_assertions immediately after
+        // create_container), then polls until cancelled or the failure
+        // threshold is hit.
+        let (id_tx, id_rx) = tokio::sync::oneshot::channel::<String>();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let killer = spawner.clone_handle();
+        let watchdog_handle = tokio::spawn(async move {
+            let container_id = match id_rx.await {
+                Ok(id) => id,
+                Err(_) => return None, // run_with_assertions failed before create
+            };
+            watchdog(
+                killer,
+                container_id,
+                cancel_rx,
+                || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
+                std::time::Duration::from_secs(2),
+                NFS_PROBE_INTERVAL,
+                NFS_PROBE_FAILS_BEFORE_KILL,
+            )
+            .await
+        });
+
+        let outcome = spawner
+            .run_with_assertions(&job.image, &job.cmd, id_tx, |container_id| {
+                tracing::info!("spawned container {container_id} for job {job_id_for_log}");
+            })
+            .await;
+
+        // Stop the watchdog as soon as the container is done — on the
+        // happy path this fires before any probe interval elapses, so
+        // the watchdog returns None.
+        let _ = cancel_tx.send(true);
+        let watchdog_msg = watchdog_handle.await.unwrap_or(None);
+        let ended_at = Some(overmind::protocol::now_rfc3339());
+
+        match outcome {
+            Ok(out) => {
+                let error = watchdog_msg;
+                let failed = error.is_some();
+                let status = if failed { JobStatus::Failure } else { JobStatus::Success };
+                JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status,
+                    exit_code: if failed { None } else { Some(out.exit_code) },
+                    container_id: Some(out.container_id),
+                    started_at,
+                    ended_at,
+                    error,
+                    tracer_stdout: if failed { None } else { Some(out.stdout) },
+                }
+            }
+            Err(e) => {
+                tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
+                JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status: JobStatus::Failure,
+                    exit_code: None,
+                    container_id: None,
+                    started_at,
+                    ended_at,
+                    error: Some(format!("{e:#}")),
+                    tracer_stdout: None,
+                }
+            }
+        }
+    } else {
+        // Non-assert path — Slice 2/3/4 behaviour, unchanged except for
+        // the trailing tracer_stdout: None field.
+        let outcome = spawner
+            .run(&job.image, &job.cmd, |container_id| {
+                tracing::info!("spawned container {container_id} for job {job_id_for_log}");
+            })
+            .await;
+        let ended_at = Some(overmind::protocol::now_rfc3339());
+        match outcome {
+            Ok(out) => JobResult {
                 job_id: job.job_id.clone(),
                 worker_id: worker_id.to_string(),
                 status: JobStatus::Success,
@@ -264,20 +355,20 @@ async fn handle_delivery(
                 ended_at,
                 error: None,
                 tracer_stdout: None,
-            }
-        }
-        Err(e) => {
-            tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
-            JobResult {
-                job_id: job.job_id.clone(),
-                worker_id: worker_id.to_string(),
-                status: JobStatus::Failure,
-                exit_code: None,
-                container_id: None,
-                started_at,
-                ended_at,
-                error: Some(format!("{e:#}")),
-                tracer_stdout: None,
+            },
+            Err(e) => {
+                tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
+                JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status: JobStatus::Failure,
+                    exit_code: None,
+                    container_id: None,
+                    started_at,
+                    ended_at,
+                    error: Some(format!("{e:#}")),
+                    tracer_stdout: None,
+                }
             }
         }
     };

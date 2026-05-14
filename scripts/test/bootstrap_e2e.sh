@@ -174,6 +174,28 @@ master_sha=$(sha256sum /usr/local/bin/overmind-worker | awk '{print $1}')
 container_sha=$(container_exec sha256sum /usr/local/bin/overmind-worker | awk '{print $1}')
 [[ "$master_sha" == "$container_sha" ]] \
   || fail "case 1: installed binary sha mismatch (master=$master_sha worker=$container_sha)"
+
+# Issue #14: unit installed mode + no credentials.
+container_exec stat -c '%U:%G %a' /etc/systemd/system/overmind-worker.service \
+  | grep -qx "root:root 644" \
+  || fail "case 1: unit file wrong owner/mode"
+if container_exec grep -q 'amqp://' /etc/systemd/system/overmind-worker.service; then
+  fail "case 1: unit file leaks amqp:// URL"
+fi
+
+# Issue #14: env file mode + content.
+container_exec stat -c '%U:%G %a' /etc/overmind/worker.env \
+  | grep -qx "root:root 600" \
+  || fail "case 1: /etc/overmind/worker.env wrong owner/mode"
+container_exec grep -qE '^OVERMIND_MASTER_AMQP=' /etc/overmind/worker.env \
+  || fail "case 1: env file missing OVERMIND_MASTER_AMQP="
+
+# Issue #14: process argv hides the URL.
+worker_pid=$(container_exec systemctl show -p MainPID --value overmind-worker.service | tr -d '\r')
+if container_exec sh -c "tr '\\0' ' ' </proc/$worker_pid/cmdline" 2>/dev/null \
+    | grep -q -- '--master-amqp'; then
+  fail "case 1: worker process argv leaks --master-amqp"
+fi
 ok "case 1 passed"
 
 # ===== Helper: capture MainPID from systemctl show =====
@@ -193,7 +215,7 @@ set -e
 [[ "$case2_exit" -eq 0 ]] || fail "case 2: exit=$case2_exit
 --- stderr ---
 $(cat "$case2_stderr")"
-grep -Eq "bin_changed=0 unit_changed=0" "$case2_stdout" \
+grep -Eq "bin_changed=0 unit_changed=0 env_changed=0" "$case2_stdout" \
   || fail "case 2: expected 'bin_changed=0 unit_changed=0', stdout:
 $(cat "$case2_stdout")"
 case2_main_pid=$(container_main_pid)
@@ -268,6 +290,30 @@ case4_post_pid=$(container_main_pid)
 container_exec systemctl is-active --quiet overmind-worker.service \
   || fail "case 4: service not active after restart"
 ok "case 4 passed (MainPID $case4_pre_pid -> $case4_post_pid)"
+
+# ===== Case 4b: env file changed → service restarts =====
+log "case 4b: env file changed → service restarts"
+# Bump the URL in the tmp config to a different (but still credential-free) URL.
+sed -i 's|rabbitmq_url: "amqp://localhost:5672"|rabbitmq_url: "amqp://127.0.0.1:5672"|' "$CONFIG_FILE"
+case4b_pre_pid=$(container_main_pid)
+case4b_stdout="$WORK_DIR/case4b.stdout"
+case4b_stderr="$WORK_DIR/case4b.stderr"
+set +e
+run_bootstrap_worker "$case4b_stdout" "$case4b_stderr"
+case4b_exit=$?
+set -e
+[[ "$case4b_exit" -eq 0 ]] || fail "case 4b: exit=$case4b_exit
+--- stderr ---
+$(cat "$case4b_stderr")"
+grep -Eq "env_changed=1" "$case4b_stdout" \
+  || fail "case 4b: expected 'env_changed=1', stdout:
+$(cat "$case4b_stdout")"
+case4b_post_pid=$(container_main_pid)
+[[ "$case4b_pre_pid" != "$case4b_post_pid" ]] \
+  || fail "case 4b: MainPID unchanged after env file change ($case4b_pre_pid)"
+container_exec systemctl is-active --quiet overmind-worker.service \
+  || fail "case 4b: service not active after restart"
+ok "case 4b passed (MainPID $case4b_pre_pid -> $case4b_post_pid)"
 
 # ===== Case 5: UID mismatch =====
 # We can't trivially mutate UID 1000 inside the existing container

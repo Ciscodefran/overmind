@@ -431,39 +431,38 @@ async fn run_bootstrap_inner(
     config_path: &Path,
     ssh_identity: Option<&Path>,
 ) -> Result<ExitCode, BootstrapError> {
-    let worker = match cfg.find_worker(worker_id) {
-        None => {
+    let worker = match cfg.require_bootstrap_worker(worker_id) {
+        Ok(w) => w,
+        Err(crate::config::BootstrapCapabilityError::Unknown { .. }) => {
             return Err(BootstrapError::UnknownWorker {
                 id: worker_id.to_string(),
                 config_path: config_path.to_path_buf(),
             });
         }
-        Some(w) => w,
-    };
-    if !worker.enabled {
-        return Err(BootstrapError::DisabledWorker {
-            id: worker_id.to_string(),
-            config_path: config_path.to_path_buf(),
-        });
-    }
-    if worker.os != crate::config::WorkerOs::Ubuntu {
-        return Err(BootstrapError::NonUbuntuConfig {
-            id: worker_id.to_string(),
-            os: worker.os,
-            config_path: config_path.to_path_buf(),
-        });
-    }
-    // Slice 5: nfs_host is required at `bootstrap-worker` time (it
-    // renders into the worker's /etc/fstab). Resolve here so the fast-
-    // fail happens before any SSH/scp.
-    let nfs_host = match cfg.master.nfs_host.as_deref() {
-        Some(h) if !h.trim().is_empty() => h.to_string(),
-        _ => {
-            return Err(BootstrapError::MissingNfsHost {
+        Err(crate::config::BootstrapCapabilityError::Disabled { .. }) => {
+            return Err(BootstrapError::DisabledWorker {
+                id: worker_id.to_string(),
+                config_path: config_path.to_path_buf(),
+            });
+        }
+        Err(crate::config::BootstrapCapabilityError::NonUbuntu { os, .. }) => {
+            return Err(BootstrapError::NonUbuntuConfig {
+                id: worker_id.to_string(),
+                os,
                 config_path: config_path.to_path_buf(),
             });
         }
     };
+    // Slice 5: nfs_host is required at `bootstrap-worker` time (it
+    // renders into the worker's /etc/fstab). Resolve here so the fast-
+    // fail happens before any SSH/scp. The "is a usable nfs_host"
+    // invariant lives in the config capability.
+    let nfs_host = cfg
+        .configured_nfs_host()
+        .ok_or_else(|| BootstrapError::MissingNfsHost {
+            config_path: config_path.to_path_buf(),
+        })?
+        .to_string();
     let docker_registry = cfg.master.docker_registry.as_str();
     let identity = resolve_ssh_identity(ssh_identity)?;
     let bin_path = PathBuf::from(MASTER_WORKER_BIN);

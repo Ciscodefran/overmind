@@ -5,10 +5,9 @@ use crate::amqp::{
 };
 use crate::config::MasterConfig;
 use crate::protocol::{Job, JobResult, JobStatus};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use futures_util::StreamExt;
-use lapin::message::Delivery;
 use lapin::options::{BasicAckOptions, BasicConsumeOptions};
 use lapin::types::FieldTable;
 use std::process::ExitCode;
@@ -188,6 +187,11 @@ pub async fn submit_test_job(
     }
 }
 
+/// Legacy submit path used by `submit-test-job`. Thin wrapper around
+/// [`submit_test_job_inner_raw`] that interprets the parsed `JobResult`
+/// (status branching + optional NFS marker diff) and produces the
+/// `ExitCode` the outer `submit_test_job` returns. Slice 8 keeps this
+/// path byte-identical for slice 2/5 callers.
 async fn submit_test_job_inner(
     worker_id: &str,
     amqp_url: &str,
@@ -196,6 +200,42 @@ async fn submit_test_job_inner(
     local_marker: Option<&str>,
 ) -> Result<ExitCode> {
     let start = Instant::now();
+    match submit_test_job_inner_raw(worker_id, amqp_url, image, assert_nfs).await {
+        Ok(result) => Ok(interpret_legacy_result(
+            result,
+            worker_id,
+            start,
+            assert_nfs,
+            local_marker,
+        )),
+        Err(e) => {
+            tracing::error!("submit failed: {e:#}");
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+/// Raw submit primitive used by both the legacy `submit-test-job`
+/// command (via [`submit_test_job_inner`]) and the slice-8
+/// `verify-phase-1` orchestrator. Performs the AMQP round trip:
+/// connect → declare reply queue → publish → consume → match
+/// correlation-id → deserialise [`JobResult`].
+///
+/// Errors are returned for AMQP-level failures the caller cannot
+/// distinguish via the `JobResult` payload:
+/// * publish timed out (`SUBMIT_TIMEOUT`),
+/// * publish was unroutable (no queue for `worker_id`),
+/// * the reply consumer stream ended or yielded an error,
+/// * a matched-correlation reply body failed to deserialise.
+///
+/// Wrong-correlation deliveries are ACKed and the select loop
+/// continues — matching the slice-2 behaviour.
+pub async fn submit_test_job_inner_raw(
+    worker_id: &str,
+    amqp_url: &str,
+    image: &str,
+    assert_nfs: bool,
+) -> Result<JobResult> {
     let job_id = Uuid::new_v4().to_string();
 
     let test_cmd = std::env::var(TEST_CMD_ENV).ok();
@@ -205,7 +245,7 @@ async fn submit_test_job_inner(
         test_cmd.as_deref(),
         assert_nfs_test_cmd.as_deref(),
     )
-    .map_err(|e| anyhow::anyhow!(e))?;
+    .map_err(|e| anyhow!(e))?;
 
     let client = AmqpClient::connect(amqp_url).await?;
     // `open_channel` enables publisher confirms — required for the
@@ -229,7 +269,7 @@ async fn submit_test_job_inner(
     let submitted_at = crate::protocol::now_rfc3339();
     let deadline_at = Utc::now()
         .checked_add_signed(chrono::Duration::from_std(SUBMIT_TIMEOUT)?)
-        .ok_or_else(|| anyhow::anyhow!("deadline overflow"))?
+        .ok_or_else(|| anyhow!("deadline overflow"))?
         .to_rfc3339_opts(SecondsFormat::Millis, true);
 
     let job = Job {
@@ -261,42 +301,54 @@ async fn submit_test_job_inner(
     // the channel and this is the only publish in flight, a non-empty
     // returns list means the broker bounced the message as unroutable.
     if channel_has_unroutable_returns(&channel).await? {
-        tracing::error!("job {job_id} unroutable: no queue for {worker_id}");
-        return Ok(ExitCode::from(1));
+        return Err(anyhow!("unroutable: no queue for {worker_id}"));
     }
     tracing::info!("job {job_id} dispatched to {worker_id}");
 
-    let exit = loop {
+    let result = loop {
         tokio::select! {
             biased;
             maybe_delivery = reply_consumer.next() => {
                 let delivery = match maybe_delivery {
                     Some(Ok(d)) => d,
                     Some(Err(e)) => {
-                        tracing::error!("reply consumer error: {e}");
-                        break ExitCode::from(1);
+                        return Err(anyhow!("reply consumer error: {e}"));
                     }
                     None => {
-                        tracing::error!("reply consumer stream ended unexpectedly");
-                        break ExitCode::from(1);
+                        return Err(anyhow!("reply consumer stream ended unexpectedly"));
                     }
                 };
-                match handle_reply(&delivery, &job_id, worker_id, start, assert_nfs, local_marker).await {
-                    HandleReply::Done(code) => break code,
-                    HandleReply::WrongCorrelation => {
-                        if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
-                            tracing::warn!("ack failed for wrong-correlation delivery: {e}");
-                        }
-                        continue;
+                let correlation_ok = delivery
+                    .properties
+                    .correlation_id()
+                    .as_ref()
+                    .map(|s| s.as_str() == job_id)
+                    .unwrap_or(false);
+                if !correlation_ok {
+                    tracing::warn!(
+                        "ignoring reply with mismatched correlation-id (expected {job_id}, got {:?})",
+                        delivery.properties.correlation_id()
+                    );
+                    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+                        tracing::warn!("ack failed for wrong-correlation delivery: {e}");
+                    }
+                    continue;
+                }
+                if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
+                    tracing::warn!("ack failed for matched delivery {job_id}: {e}");
+                }
+                match serde_json::from_slice::<JobResult>(&delivery.data) {
+                    Ok(r) => break r,
+                    Err(e) => {
+                        return Err(anyhow!("job {job_id} got unparseable reply: {e}"));
                     }
                 }
             }
             _ = tokio::time::sleep_until(deadline.into()) => {
-                tracing::error!(
-                    "job {job_id} timed out after {}s waiting for worker-{worker_id}",
+                return Err(anyhow!(
+                    "timed out after {}s waiting for worker-{worker_id}",
                     SUBMIT_TIMEOUT.as_secs()
-                );
-                break ExitCode::from(1);
+                ));
             }
         }
     };
@@ -304,85 +356,61 @@ async fn submit_test_job_inner(
     drop(reply_consumer);
     drop(channel);
     drop(client);
-    Ok(exit)
+    Ok(result)
 }
 
-enum HandleReply {
-    Done(ExitCode),
-    WrongCorrelation,
-}
-
-async fn handle_reply(
-    delivery: &Delivery,
-    job_id: &str,
+/// Slice 2/5 interpretation layer: maps a parsed [`JobResult`] to the
+/// `ExitCode` that the legacy `submit-test-job` command returns. When
+/// `assert_nfs` is set, the marker-compare path is taken (slice 5);
+/// otherwise the plain status/exit-code branching from slice 2 applies.
+fn interpret_legacy_result(
+    result: JobResult,
     worker_id: &str,
     start: Instant,
     assert_nfs: bool,
     local_marker: Option<&str>,
-) -> HandleReply {
-    let correlation_ok = delivery
-        .properties
-        .correlation_id()
-        .as_ref()
-        .map(|s| s.as_str() == job_id)
-        .unwrap_or(false);
-    if !correlation_ok {
-        tracing::warn!(
-            "ignoring reply with mismatched correlation-id (expected {job_id}, got {:?})",
-            delivery.properties.correlation_id()
-        );
-        return HandleReply::WrongCorrelation;
-    }
-    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
-        tracing::warn!("ack failed for matched delivery {job_id}: {e}");
-    }
-    let result: JobResult = match serde_json::from_slice(&delivery.data) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("job {job_id} got unparseable reply: {e}");
-            return HandleReply::Done(ExitCode::from(1));
-        }
-    };
-
+) -> ExitCode {
     if assert_nfs {
         let expected = local_marker.expect("local_marker present when assert_nfs=true");
-        return HandleReply::Done(diff_marker(result, job_id, expected, start));
+        return diff_marker(result, start, expected);
     }
 
     let elapsed_ms = start.elapsed().as_millis();
+    let job_id = &result.job_id;
     match result.status {
         JobStatus::Success => match result.exit_code {
             Some(0) => {
                 tracing::info!("job {job_id} done exit=0 in {elapsed_ms}ms");
-                HandleReply::Done(ExitCode::from(0))
+                ExitCode::from(0)
             }
             Some(n) => {
                 tracing::info!("job {job_id} done exit={n} in {elapsed_ms}ms");
-                HandleReply::Done(ExitCode::from(1))
+                ExitCode::from(1)
             }
             None => {
                 tracing::error!(
                     "job {job_id} success reply missing exit_code (worker {worker_id})"
                 );
-                HandleReply::Done(ExitCode::from(1))
+                ExitCode::from(1)
             }
         },
         JobStatus::Failure => {
             tracing::error!(
                 "job {job_id} failed: {} in {elapsed_ms}ms",
-                result.error.unwrap_or_else(|| "<no error>".to_string())
+                result.error.as_deref().unwrap_or("<no error>")
             );
-            HandleReply::Done(ExitCode::from(1))
+            ExitCode::from(1)
         }
         JobStatus::Expired => {
             tracing::error!("job {job_id} expired before execution in {elapsed_ms}ms");
-            HandleReply::Done(ExitCode::from(1))
+            ExitCode::from(1)
         }
     }
 }
 
-fn diff_marker(result: JobResult, job_id: &str, expected: &str, start: Instant) -> ExitCode {
+fn diff_marker(result: JobResult, start: Instant, expected: &str) -> ExitCode {
     let elapsed_ms = start.elapsed().as_millis();
+    let job_id = &result.job_id;
     match result.status {
         JobStatus::Success => match (result.exit_code, result.tracer_stdout.as_deref()) {
             (Some(0), Some(got)) => {
@@ -423,7 +451,7 @@ fn diff_marker(result: JobResult, job_id: &str, expected: &str, start: Instant) 
         JobStatus::Failure => {
             tracing::error!(
                 "job {job_id} NFS assertion failed: worker reported {}",
-                result.error.unwrap_or_else(|| "<no error>".to_string())
+                result.error.as_deref().unwrap_or("<no error>")
             );
             ExitCode::from(1)
         }

@@ -96,6 +96,38 @@ pub struct RegistryEvidence {
     pub expected_prefix: String,
 }
 
+/// D14: validate that `worker_id` is present in `cfg.workers[]` AND
+/// enabled. On failure, prints the operator-facing error to stderr and
+/// returns the ExitCode the CLI must propagate (always exit 2 — usage/
+/// config error class, distinct from runtime/assertion failures).
+///
+/// Both `main.rs::run_submit_test_job` (single worker) and `verify_phase_1`
+/// (per-id loop) call this — single source of truth for the
+/// unknown/disabled stderr wording.
+pub fn validate_worker_enabled(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    config_path: &std::path::Path,
+) -> Result<(), std::process::ExitCode> {
+    match cfg.find_worker(worker_id) {
+        None => {
+            eprintln!(
+                "error: unknown worker-id '{worker_id}' in {}",
+                config_path.display()
+            );
+            Err(std::process::ExitCode::from(2))
+        }
+        Some(w) if !w.enabled => {
+            eprintln!(
+                "error: worker '{worker_id}' is disabled in {}",
+                config_path.display()
+            );
+            Err(std::process::ExitCode::from(2))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Open the state DB read-only, look up the row for `worker_id`, and
 /// classify it as fresh / aged / stale-flagged / missing. The
 /// "missing DB" case is reported as a distinct operator-setup error
@@ -510,22 +542,8 @@ pub async fn verify_phase_1(
         xs
     } else {
         for r in requested {
-            match cfg.find_worker(r) {
-                None => {
-                    eprintln!(
-                        "error: unknown worker-id '{r}' in {}",
-                        config_path.display()
-                    );
-                    return std::process::ExitCode::from(2);
-                }
-                Some(w) if !w.enabled => {
-                    eprintln!(
-                        "error: worker '{r}' is disabled in {}",
-                        config_path.display()
-                    );
-                    return std::process::ExitCode::from(2);
-                }
-                Some(_) => {}
+            if let Err(code) = validate_worker_enabled(cfg, r, config_path) {
+                return code;
             }
         }
         requested.to_vec()

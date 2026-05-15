@@ -340,24 +340,8 @@ fn run_submit_test_job(
         }
     };
     // D14: CLI-layer exit-2 gate. MUST run before submit_with_assertions.
-    match cfg.find_worker(worker_id) {
-        None => {
-            let _ = writeln!(
-                io::stderr(),
-                "error: unknown worker-id '{worker_id}' in {}",
-                config_path.display()
-            );
-            return ExitCode::from(2);
-        }
-        Some(w) if !w.enabled => {
-            let _ = writeln!(
-                io::stderr(),
-                "error: worker '{worker_id}' is disabled in {}",
-                config_path.display()
-            );
-            return ExitCode::from(2);
-        }
-        Some(_) => {}
+    if let Err(code) = overmind::verify::validate_worker_enabled(&cfg, worker_id, config_path) {
+        return code;
     }
     init_tracing();
     let rt = match tokio::runtime::Builder::new_current_thread()

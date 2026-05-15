@@ -131,4 +131,31 @@ case_3() {
 case_2
 case_3
 
-log "=== Cases 1-3 PASS ==="
+# ============================================================
+# Case 4: DB persistence across master restart.
+# ============================================================
+case_4() {
+  log "=== Case 4: durability across systemctl restart overmind ==="
+  # Capture the current row count + the seeded worker's last_seen.
+  local before
+  before=$(sudo -u overmind overmind --config "$CONFIG" status --json)
+  local count_before
+  count_before=$(echo "$before" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')
+  assert "row count > 0 before restart" "[[ $count_before -gt 0 ]]"
+
+  log "restarting overmind.service"
+  systemctl restart overmind
+  # Wait for the daemon to come back and the AMQP consumer to attach.
+  sleep 5
+
+  local after
+  after=$(sudo -u overmind overmind --config "$CONFIG" status --json)
+  local count_after
+  count_after=$(echo "$after" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')
+  assert "row count preserved after restart" "[[ $count_after -ge $count_before ]]"
+  assert "seeded worker still listed" "echo '$after' | grep -q '\"$WORKER_ID\"'"
+}
+
+case_4
+
+log "=== ALL CASES PASS ==="

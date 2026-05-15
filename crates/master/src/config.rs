@@ -146,6 +146,16 @@ pub enum WorkerCapabilityError {
     Disabled { id: String },
 }
 
+impl fmt::Display for WorkerCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { id } => write!(f, "unknown worker id '{id}'"),
+            Self::Disabled { id } => write!(f, "worker '{id}' is disabled"),
+        }
+    }
+}
+impl std::error::Error for WorkerCapabilityError {}
+
 /// Why a "bootstrap-capable Worker" capability query failed. Bootstrap
 /// additionally requires the Worker to be Ubuntu. Callers map this 1:1
 /// to their existing `BootstrapError` variants (wording unchanged).
@@ -155,6 +165,19 @@ pub enum BootstrapCapabilityError {
     Disabled { id: String },
     NonUbuntu { id: String, os: WorkerOs },
 }
+
+impl fmt::Display for BootstrapCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { id } => write!(f, "unknown worker id '{id}'"),
+            Self::Disabled { id } => write!(f, "worker '{id}' is disabled"),
+            Self::NonUbuntu { id, os } => {
+                write!(f, "worker '{id}' has non-Ubuntu OS ({os:?})")
+            }
+        }
+    }
+}
+impl std::error::Error for BootstrapCapabilityError {}
 
 impl From<WorkerCapabilityError> for BootstrapCapabilityError {
     fn from(e: WorkerCapabilityError) -> Self {
@@ -299,11 +322,11 @@ impl MasterConfig {
             .collect()
     }
 
-    /// Capability: the configured NFS host the way `bootstrap-worker`
-    /// needs it. `Some` only when set AND not whitespace-only; the raw
-    /// stored string is returned (validate() already rejects whitespace
-    /// for loaded configs, so callers see the operator's literal value).
-    pub fn require_nfs_host(&self) -> Option<&str> {
+    /// Capability: the configured NFS host the way 'bootstrap-worker' needs it.
+    /// 'Some' only when set AND not whitespace-only; the raw stored string is
+    /// returned. Returns 'Option' (not require_/Result) because the single
+    /// caller maps 'None' to its own BootstrapError::MissingNfsHost wording.
+    pub fn configured_nfs_host(&self) -> Option<&str> {
         match self.master.nfs_host.as_deref() {
             Some(h) if !h.trim().is_empty() => Some(h),
             _ => None,
@@ -946,15 +969,15 @@ workers: []
 "#;
 
     #[test]
-    fn require_nfs_host_missing_is_none() {
+    fn configured_nfs_host_missing_is_none() {
         let cfg = parse_cfg(NO_NFS_HOST);
-        assert_eq!(cfg.require_nfs_host(), None);
+        assert_eq!(cfg.configured_nfs_host(), None);
     }
 
     #[test]
-    fn require_nfs_host_present_is_some_raw() {
+    fn configured_nfs_host_present_is_some_raw() {
         let cfg = parse_cfg(WITH_PARTIAL_HEARTBEAT);
-        assert_eq!(cfg.require_nfs_host(), Some("nfs.example"));
+        assert_eq!(cfg.configured_nfs_host(), Some("nfs.example"));
     }
 
     #[test]
@@ -1046,5 +1069,28 @@ workers:
             .expect("bootstrap ok");
         assert_eq!(w.id, "ubuntu-on");
         assert_eq!(w.os, WorkerOs::Ubuntu);
+    }
+
+    const ALL_DISABLED: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: only-worker
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+
+    #[test]
+    fn enabled_worker_ids_empty_when_all_disabled() {
+        let cfg = parse_cfg(ALL_DISABLED);
+        assert!(cfg.enabled_worker_ids().is_empty());
     }
 }

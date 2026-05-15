@@ -156,6 +156,34 @@ fn worker_bootstrap_has_daemon_json_step() {
     );
 }
 
+/// Slice 6: the call to `run_remote_script` must pass
+/// `cfg.master.docker_registry` as the 7th positional, immediately after
+/// `nfs_host`. Drift here would silently leave workers without an
+/// insecure-registries entry in `/etc/docker/daemon.json` and break the
+/// happy-path e2e.
+#[test]
+fn run_bootstrap_passes_docker_registry_after_nfs_host() {
+    let src = include_str!("../src/bootstrap.rs");
+    // Locate the `run_remote_script` invocation by its known prefix.
+    let call_idx = src
+        .find("run_remote_script(")
+        .expect("run_remote_script call present");
+    // Slice off enough following text to capture the positional array.
+    let tail = &src[call_idx..call_idx + 2000];
+    // The new positional must appear inside this region and after
+    // `&nfs_host,`.
+    let nfs_pos = tail
+        .find("&nfs_host,")
+        .expect("&nfs_host, present in positional slice");
+    let reg_pos = tail
+        .find("&docker_registry")
+        .expect("&docker_registry present in positional slice");
+    assert!(
+        nfs_pos < reg_pos,
+        "&docker_registry must appear AFTER &nfs_host in the positional slice (nfs={nfs_pos}, reg={reg_pos})"
+    );
+}
+
 #[test]
 fn worker_bootstrap_runs_daemon_json_step_in_main() {
     let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")

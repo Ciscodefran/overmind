@@ -429,6 +429,7 @@ async fn run_bootstrap_inner(
             });
         }
     };
+    let docker_registry = cfg.master.docker_registry.as_str();
     let identity = resolve_ssh_identity(ssh_identity)?;
     let bin_path = PathBuf::from(MASTER_WORKER_BIN);
     if !bin_path.exists() {
@@ -473,8 +474,9 @@ async fn run_bootstrap_inner(
     scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
     scp_file(&identity, env_tmp.path(), &worker.ssh_user, &worker.host, &remote_env_path).await?;
 
-    // 7. ssh + pipe the bash script. Six positional args now (added
-    // nfs_host at position 6 for Slice 5).
+    // 7. ssh + pipe the bash script. Seven positional args now (added
+    // docker_registry at position 7 for Slice 6, on top of slice 5's
+    // nfs_host at position 6).
     let script_text = include_str!("../../../scripts/worker-bootstrap.sh");
     let exit = run_remote_script(
         &identity,
@@ -488,6 +490,7 @@ async fn run_bootstrap_inner(
             &env_sha,
             &remote_tmpdir,
             &nfs_host,
+            &docker_registry,
         ],
     )
     .await?;

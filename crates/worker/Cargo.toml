@@ -18,6 +18,7 @@ clap.workspace = true
 futures-util.workspace = true
 lapin.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 tokio.workspace = true
 tokio-executor-trait.workspace = true
 tokio-reactor-trait.workspace = true

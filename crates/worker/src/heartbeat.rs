@@ -82,7 +82,7 @@ impl HeartbeatTask {
         lanes_rx: watch::Receiver<Vec<LaneState>>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
-        let channel = client.open_channel().await?;
+        let channel = client.open_channel_no_confirms().await?;
         declare_state_exchange(&channel).await?;
         Ok(Self {
             worker_id: worker_id.to_string(),

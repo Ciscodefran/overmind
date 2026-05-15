@@ -387,13 +387,15 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("connecting to broker: {e:#}");
+                overmind::registry::stop_and_remove(&docker).await;
                 return ExitCode::from(1);
             }
         };
-        let ingestor_channel = match client.open_channel().await {
+        let ingestor_channel = match client.open_channel_no_confirms().await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("opening ingestor channel: {e:#}");
+                overmind::registry::stop_and_remove(&docker).await;
                 return ExitCode::from(1);
             }
         };
@@ -402,6 +404,7 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("opening state DB: {e:#}");
+                overmind::registry::stop_and_remove(&docker).await;
                 return ExitCode::from(1);
             }
         };

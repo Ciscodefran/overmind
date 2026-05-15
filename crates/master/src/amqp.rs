@@ -116,6 +116,21 @@ impl AmqpClient {
             .context("enabling publisher confirms")?;
         Ok(channel)
     }
+
+    /// Open a channel **without** publisher confirms. For consume-only
+    /// channels (ingestor) or fire-and-forget publish paths (worker
+    /// heartbeat), confirms add an extra RPC at setup + per-publish
+    /// state tracking that the caller never reads — spec §3 D15 calls
+    /// this out explicitly for the heartbeat path. Matches the
+    /// `passive_consumer_count` precedent at line ~153.
+    pub async fn open_channel_no_confirms(&self) -> Result<Channel> {
+        let channel = self
+            .conn
+            .create_channel()
+            .await
+            .context("opening AMQP channel (no confirms)")?;
+        Ok(channel)
+    }
 }
 
 /// Declare a per-worker job queue (durable, non-exclusive, non-auto-delete).

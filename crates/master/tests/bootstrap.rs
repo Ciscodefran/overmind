@@ -186,17 +186,19 @@ fn run_bootstrap_passes_docker_registry_after_nfs_host() {
         .expect("run_remote_script call present");
     // Slice off enough following text to capture the positional array.
     let tail = &src[call_idx..call_idx + 2000];
-    // The new positional must appear inside this region and after
-    // `&nfs_host,`.
+    // The docker_registry positional must appear inside this region and
+    // after the nfs_host positional. Match on the array-element tokens
+    // (`<name>,`) so the assertion tracks positional ordering, not the
+    // borrow syntax of any single argument.
     let nfs_pos = tail
-        .find("&nfs_host,")
-        .expect("&nfs_host, present in positional slice");
+        .find("nfs_host,")
+        .expect("nfs_host positional present in slice");
     let reg_pos = tail
-        .find("&docker_registry")
-        .expect("&docker_registry present in positional slice");
+        .find("docker_registry,")
+        .expect("docker_registry positional present in slice");
     assert!(
         nfs_pos < reg_pos,
-        "&docker_registry must appear AFTER &nfs_host in the positional slice (nfs={nfs_pos}, reg={reg_pos})"
+        "docker_registry must appear AFTER nfs_host in the positional slice (nfs={nfs_pos}, reg={reg_pos})"
     );
 }
 

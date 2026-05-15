@@ -317,8 +317,8 @@ async fn mark_stale_flips_in_both_directions() {
     let rows = s.list_workers().await.unwrap();
     let map: std::collections::HashMap<String, bool> =
         rows.into_iter().map(|r| (r.id, r.stale)).collect();
-    assert_eq!(map["w-old"], true, "old marked stale");
-    assert_eq!(map["w-new"], false, "new stays fresh");
+    assert!(map["w-old"], "old marked stale");
+    assert!(!map["w-new"], "new stays fresh");
 }
 
 #[test]

@@ -35,9 +35,8 @@ async fn ensure_running_creates_when_absent() {
         .inspect_container(registry::CONTAINER_NAME, None)
         .await
         .expect("inspect after ensure");
-    assert_eq!(
+    assert!(
         info.state.and_then(|s| s.running).unwrap_or(false),
-        true,
         "container should be running after ensure_running"
     );
 

@@ -320,7 +320,7 @@ fn humanize_last_seen(rfc3339: &str) -> String {
     let secs = elapsed.num_seconds();
     if (0..60).contains(&secs) {
         format!("{secs}s ago")
-    } else if secs >= 60 && secs < 3600 {
+    } else if (60..3600).contains(&secs) {
         format!("{}m {}s ago", secs / 60, secs % 60)
     } else {
         rfc3339.to_string()

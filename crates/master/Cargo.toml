@@ -2,6 +2,7 @@
 name = "overmind"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 
 [lib]
@@ -37,4 +38,3 @@ uuid.workspace = true
 # `test-util` enables `tokio::time::advance` + `#[tokio::test(start_paused)]`,
 # needed for the paused-clock reaper test.
 tokio = { version = "1", features = ["full", "test-util"] }
-

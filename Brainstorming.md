@@ -527,6 +527,26 @@ Skill chain:
 | 모든 단계: `pending` | 계속 보류, Telegram 알림, 사용자 attach 대기 |
 | 모든 단계: `token_exhausted` | 해당 account+llm cooldown 등록, 같은 stage 재발행 (다른 account) |
 
+### 9.5 Workflow 확장성 정책
+
+Phase 2a 의 런타임 동작은 디버깅 가능성을 위해 고정된 Plan → Execute → Verify 파이프라인으로 시작한다. 단, 구현 내부 모델은 하드코딩된 phase branch 가 아니라 `WorkflowSpec` / `StageSpec` 형태여야 한다.
+
+Stage 는 runner provider(Claude/Codex/Gemini/shell), prompt 또는 skill chain, mount profile, network profile, output contract, transition map 을 명시적으로 가진다. 마스터 dispatcher 는 runner 나 skill 의 내부 의미를 해석하지 않고 표준 verdict/output contract 만 해석한다.
+
+이 정책의 목적은 Phase 2a 를 단순하게 유지하면서도 이후 Gemini 리뷰로 교체, Codex 리뷰 skill chain 변경, security review stage 추가 같은 자동화 변경이 dispatcher rewrite 로 번지지 않게 하는 것이다.
+
+상세 설계와 rationale 은 `docs/superpowers/specs/2026-05-15-workflow-extensibility-and-followups.md` 를 canonical 보조 spec 으로 둔다. Phase 2 이후 PRD 또는 slice issue 를 만들 때는 이 spec 과 `docs/superpowers/specs/README.md` 를 먼저 읽어야 한다.
+
+### 9.6 Follow-up issue 처리
+
+Agent 는 GitHub follow-up issue 를 직접 생성하지 않는다. Agent 는 stage output 에 구조화된 follow-up request 를 남기고, 마스터가 GitHub issue 생성, dependency linking, Workpad 갱신, parent job 상태 전이를 소유한다.
+
+Follow-up 은 두 종류다:
+- `blocking`: parent job 이 완료되기 전에 선행 작업이 필요하다. 마스터는 parent 를 blocked 로 표시하고 dependency 가 해결될 때까지 dispatch 대상에서 제외한다.
+- `non_blocking`: parent job 은 PR 까지 진행 가능하지만 후속 개선/정리가 필요하다. 마스터는 follow-up issue 를 만들고 Workpad 에 링크한다.
+
+이 정책은 Workpad 와 reconciliation loop 를 source of truth 로 유지하기 위한 것이다. Follow-up request 의 세부 schema 는 `docs/superpowers/specs/2026-05-15-workflow-extensibility-and-followups.md` 를 따른다.
+
 ---
 
 ## 10. Triage 워크플로
@@ -990,6 +1010,11 @@ RABBITMQ_PASSWORD=...
 ### Phase 2 — AFK Agent Cluster (4-6주, 4 sub-milestones)
 
 진정한 AFK 가치 제공이 목표. **Public MVP의 종착점**.
+
+**Phase 2 PRD 작성 입력**:
+- `to-prd` 또는 이슈 분해 작업으로 Phase 2 를 다시 구체화할 때는 `Brainstorming.md` 뿐 아니라 `docs/superpowers/specs/README.md` 와 `docs/superpowers/specs/2026-05-15-workflow-extensibility-and-followups.md` 를 required reference 로 읽는다.
+- Phase 2a 는 Plan → Execute → Verify 고정 런타임을 유지하되, 구현 타입과 dispatcher contract 는 향후 workflow/stage 확장을 막지 않는 형태로 설계한다.
+- Phase 2 이후 follow-up issue, review provider 교체, skill chain 변경은 PRD §9.5/§9.6 의 contract 를 기준으로 slice 를 자른다.
 
 **2a — Single-Account Pipeline (1-2주)**
 - 인증/프로젝트 볼륨 + worktree NFS 마운트

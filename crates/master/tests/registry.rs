@@ -55,3 +55,12 @@ async fn ensure_running_is_idempotent_when_already_running() {
 
     registry::stop_and_remove(&docker).await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_and_remove_on_missing_container_does_not_panic() {
+    let Some(docker) = docker_or_skip() else { return };
+    // Force the missing state by removing first.
+    cleanup(&docker).await;
+    // Second call against the now-missing container must be silent.
+    registry::stop_and_remove(&docker).await;
+}

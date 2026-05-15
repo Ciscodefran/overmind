@@ -141,11 +141,12 @@ ok "Case 4"
 log "Case 3: NFS server stopped mid-job"
 # The default --assert-nfs cmd is `cat /mnt/overmind/test-marker.txt` —
 # too fast to exercise the watchdog. Force a long-runner via the
-# existing OVERMIND_TEST_CMD env (defined in crates/master/src/submit.rs)
-# and rely on the master timeout + the worker's watchdog to surface the
-# in-flight NFS unreachable error. Case 3 does NOT assert the diff —
-# the long-runner does not produce a single marker line.
-export OVERMIND_TEST_CMD='["sh","-c","while sleep 1; do cat /mnt/overmind/test-marker.txt >/dev/null; done"]'
+# dedicated OVERMIND_ASSERT_NFS_TEST_CMD env (defined in
+# crates/master/src/submit.rs). The plain OVERMIND_TEST_CMD does NOT
+# apply on the --assert-nfs path — see Codex r3 finding #2.
+# Case 3 does NOT assert the diff — the long-runner doesn't produce a
+# single marker line.
+export OVERMIND_ASSERT_NFS_TEST_CMD='["sh","-c","while sleep 1; do cat /mnt/overmind/test-marker.txt >/dev/null; done"]'
 
 out_path="$WORK_DIR/case3.stderr"
 
@@ -175,7 +176,7 @@ if ! grep -q 'NFS unreachable (in-flight)' <<< "$worker_journal"; then
 fi
 ok "Case 3"
 
-unset OVERMIND_TEST_CMD
+unset OVERMIND_ASSERT_NFS_TEST_CMD
 
 # Bring the NFS server back up so the cleanup trap can take it down
 # cleanly via `compose down`.

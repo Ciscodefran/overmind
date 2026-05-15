@@ -24,8 +24,20 @@ pub const DEFAULT_IMAGE: &str = "busybox:latest";
 /// per-message expiration in `publish_job_mandatory`.
 pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Test-only env that overrides the default cmd. Documented in spec §6
-/// step 7 and §12. Not advertised in `--help`.
+/// step 7 and §12. Not advertised in `--help`. **Ignored** when
+/// `--assert-nfs` is set — see `ASSERT_NFS_TEST_CMD_ENV` for the
+/// corresponding override on the assertion path.
 pub const TEST_CMD_ENV: &str = "OVERMIND_TEST_CMD";
+
+/// Slice 5 (Codex r3 medium): a *separate* test-only escape hatch for
+/// the `--assert-nfs` path. The plain `OVERMIND_TEST_CMD` deliberately
+/// does NOT apply to `--assert-nfs` — otherwise an operator with that
+/// env in their shell could pass `--assert-nfs` without the container
+/// ever reading `/mnt/overmind/test-marker.txt`, defeating the AC.
+/// This second env name is deliberate (no operator has it set), and is
+/// only used by `slice5_e2e.sh` Case 3 to force a long-running container
+/// so the in-flight watchdog has time to fire.
+pub const ASSERT_NFS_TEST_CMD_ENV: &str = "OVERMIND_ASSERT_NFS_TEST_CMD";
 
 /// Parse `OVERMIND_TEST_CMD` (a JSON array of strings) into an owned
 /// `Vec<String>`. Returns `Ok(None)` when the env is unset or empty,
@@ -52,6 +64,40 @@ pub fn effective_cmd(env_value: Option<&str>) -> Result<Vec<String>, String> {
     match parse_cmd_env(env_value)? {
         Some(v) => Ok(v),
         None => Ok(DEFAULT_CMD.iter().map(|s| (*s).to_string()).collect()),
+    }
+}
+
+/// Slice 5 (Codex r3): resolve the cmd vector with the assert-nfs-aware
+/// precedence rules.
+///
+/// When `assert_nfs == true`:
+/// 1. If `OVERMIND_ASSERT_NFS_TEST_CMD` is set and non-empty → use it
+///    (slice5_e2e Case 3 long-runner escape hatch).
+/// 2. Else → always `["cat", "/mnt/overmind/test-marker.txt"]`.
+///
+/// `OVERMIND_TEST_CMD` is **deliberately ignored** on the assert path:
+/// otherwise an operator with that env in their shell could pass
+/// `--assert-nfs` without the container ever touching
+/// `/mnt/overmind/test-marker.txt`, defeating the AC.
+///
+/// When `assert_nfs == false`:
+/// 1. If `OVERMIND_TEST_CMD` is set and non-empty → use it.
+/// 2. Else → `DEFAULT_CMD` (`echo hello`).
+pub fn select_cmd(
+    assert_nfs: bool,
+    test_cmd_env: Option<&str>,
+    assert_nfs_test_cmd_env: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if assert_nfs {
+        match parse_cmd_env(assert_nfs_test_cmd_env)? {
+            Some(v) => Ok(v),
+            None => Ok(vec![
+                "cat".to_string(),
+                "/mnt/overmind/test-marker.txt".to_string(),
+            ]),
+        }
+    } else {
+        effective_cmd(test_cmd_env)
     }
 }
 
@@ -135,18 +181,14 @@ async fn submit_test_job_inner(
     let start = Instant::now();
     let job_id = Uuid::new_v4().to_string();
 
-    let cmd = match std::env::var(TEST_CMD_ENV).ok().as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            parse_cmd_env(Some(raw))
-                .map_err(|e| anyhow::anyhow!(e))?
-                .expect("non-empty TEST_CMD_ENV")
-        }
-        _ if assert_nfs => vec![
-            "cat".to_string(),
-            "/mnt/overmind/test-marker.txt".to_string(),
-        ],
-        _ => DEFAULT_CMD.iter().map(|s| (*s).to_string()).collect(),
-    };
+    let test_cmd = std::env::var(TEST_CMD_ENV).ok();
+    let assert_nfs_test_cmd = std::env::var(ASSERT_NFS_TEST_CMD_ENV).ok();
+    let cmd = select_cmd(
+        assert_nfs,
+        test_cmd.as_deref(),
+        assert_nfs_test_cmd.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
 
     let client = AmqpClient::connect(amqp_url).await?;
     // `open_channel` enables publisher confirms — required for the
@@ -432,5 +474,63 @@ mod tests {
     fn effective_cmd_uses_override_when_set() {
         let got = effective_cmd(Some(r#"["sleep","5"]"#)).unwrap();
         assert_eq!(got, vec!["sleep", "5"]);
+    }
+
+    // ===== Slice 5 (Codex r3): select_cmd precedence =====
+
+    #[test]
+    fn select_cmd_assert_nfs_default_is_marker_read() {
+        let cmd = select_cmd(true, None, None).unwrap();
+        assert_eq!(cmd, vec!["cat", "/mnt/overmind/test-marker.txt"]);
+    }
+
+    #[test]
+    fn select_cmd_assert_nfs_ignores_test_cmd_env_even_when_set() {
+        // The plain OVERMIND_TEST_CMD MUST NOT subvert the marker read.
+        // An operator with that env in their shell could otherwise pass
+        // --assert-nfs without the container ever touching the NFS
+        // mount — the AC ("master verifies marker content via the
+        // container's NFS read") would silently pass for the wrong
+        // reason.
+        let cmd = select_cmd(true, Some(r#"["sleep","100"]"#), None).unwrap();
+        assert_eq!(
+            cmd,
+            vec!["cat", "/mnt/overmind/test-marker.txt"],
+            "OVERMIND_TEST_CMD must NOT override the --assert-nfs marker read"
+        );
+    }
+
+    #[test]
+    fn select_cmd_assert_nfs_honors_assert_nfs_test_cmd_env() {
+        // The dedicated escape hatch IS honored — slice5_e2e Case 3
+        // uses this to force a long-runner so the in-flight watchdog
+        // has time to fire.
+        let cmd = select_cmd(
+            true,
+            Some(r#"["should","be","ignored"]"#),
+            Some(r#"["sh","-c","while true; do :; done"]"#),
+        )
+        .unwrap();
+        assert_eq!(cmd, vec!["sh", "-c", "while true; do :; done"]);
+    }
+
+    #[test]
+    fn select_cmd_non_assert_honors_test_cmd_env() {
+        let cmd = select_cmd(false, Some(r#"["echo","x"]"#), None).unwrap();
+        assert_eq!(cmd, vec!["echo", "x"]);
+    }
+
+    #[test]
+    fn select_cmd_non_assert_default_is_echo_hello() {
+        let cmd = select_cmd(false, None, None).unwrap();
+        assert_eq!(cmd, vec!["echo", "hello"]);
+    }
+
+    #[test]
+    fn select_cmd_non_assert_ignores_assert_nfs_test_cmd_env() {
+        // The dedicated assert-nfs env should never leak into the
+        // non-assert path.
+        let cmd = select_cmd(false, None, Some(r#"["should","not","apply"]"#)).unwrap();
+        assert_eq!(cmd, vec!["echo", "hello"]);
     }
 }

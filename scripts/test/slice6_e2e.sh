@@ -207,3 +207,18 @@ sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
   sudo -u overmind docker pull "$GATEWAY:5000/overmind/tracer:latest" \
   || fail "Case 3: worker pull failed after daemon restart"
 ok "Case 3 (persistence)"
+
+log "Case 4: clean stop — daemon SIGTERM removes overmind-registry container"
+
+kill -TERM "$MASTER_PID"
+wait "$MASTER_PID" 2>/dev/null || true
+MASTER_PID=""
+
+# Container must be gone — D16 (spec §3): the daemon stops + removes
+# overmind-registry on SIGTERM before exiting.
+container=$(sudo -u overmind docker ps -a --filter name=overmind-registry --format '{{.Status}}')
+[[ -z "$container" ]] \
+  || fail "Case 4: overmind-registry container still present after SIGTERM: $container"
+ok "Case 4 (clean stop)"
+
+log "all slice6 e2e cases passed"

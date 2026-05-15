@@ -7,3 +7,4 @@ pub mod nfs;
 pub mod protocol;
 pub mod registry;
 pub mod submit;
+pub mod tracer;

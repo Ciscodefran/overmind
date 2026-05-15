@@ -302,6 +302,82 @@ workers: []
 }
 
 #[test]
+fn worker_id_with_dot_is_rejected() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: rack.1
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("workers[0].id") && msg.contains("rack.1"),
+        "expected dotted-id rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn worker_id_with_amqp_wildcard_is_rejected() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker#1
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("worker#1"), "got: {msg}");
+}
+
+#[test]
+fn worker_id_with_underscore_and_dash_is_accepted() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker_01-rack-a
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    overmind::config::load_from_path(tmp.path()).expect("dash + underscore are allowed");
+}
+
+#[test]
 fn heartbeat_defaults_via_partial_subsection() {
     // Just `heartbeat: {}` should produce a HeartbeatConfig with all
     // three serde(default)-d fields populated, and validation accepts.

@@ -213,6 +213,22 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         if w.id.trim().is_empty() {
             return Err(to_err(format!("workers[{idx}].id is empty")));
         }
+        // AMQP topic routing requires worker IDs free of '.', '#', '*', and
+        // whitespace — a worker with id `rack.1` would publish on
+        // `worker.rack.1.state` (4 segments), which never matches the
+        // 3-segment `worker.*.state` binding. Restrict to a safe grammar
+        // that also works for filenames / queue names / log lines. See D51.
+        if !w
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(to_err(format!(
+                "workers[{}].id {:?} contains characters outside [A-Za-z0-9_-]; \
+                 AMQP topic routing requires worker IDs free of '.', '#', '*', and whitespace",
+                idx, w.id
+            )));
+        }
         if w.host.trim().is_empty() {
             return Err(to_err(format!("workers[{idx}].host is empty")));
         }

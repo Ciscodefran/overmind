@@ -19,8 +19,10 @@ Cut the cluster's runtime dependency on Docker Hub. After Slice 6 ships, the tra
 - Re-running `scripts/worker-bootstrap.sh` writes `/etc/docker/daemon.json` with `{"insecure-registries": ["<docker_registry>"]}` (merged into any existing config), and restarts `docker.service` only when the file content changed.
 - The tracer container in the worker is created from `<docker_registry>/overmind/tracer:latest` rather than the public `busybox:latest`. The image is a thin `alpine:3` + a tiny shell entrypoint that defaults to reading `/mnt/overmind/test-marker.txt`. `Job.cmd` still wins, so existing `OVERMIND_TEST_CMD` overrides (slice 5 watchdog e2e) work unchanged.
 - `cfg.master.docker_registry` keeps its name and slot but is repurposed: it is now the **host:port reachable from workers** (e.g. `master.tailnet:5000`). The example configs still ship `localhost:5000` so single-host smoke flows work.
+- `install.sh` materialises a default `/etc/overmind/config.yaml` (root:overmind, `0640`) on first run if it doesn't already exist. Required so step 11.5 build-tracer has a config to read against; re-runs don't clobber operator edits.
+- `systemd/overmind.service` is amended to add `docker.service` to `Requires=` (previously only in `After=`), so systemd actively pulls docker up before starting overmind and binds the lifecycles. The daemon needs docker.sock at startup; `After=` alone wasn't enough.
 
-The Slice 1 install path, the Slice 4 bootstrap script, and the Slice 5 NFS/tracer flow stay unchanged at their seams — Slice 6 adds steps, one CLI verb, one image, and one bollard call; it does not rewrite any of those slices.
+The Slice 1 install path, the Slice 4 bootstrap script, and the Slice 5 NFS/tracer flow stay unchanged at their seams — Slice 6 adds installer steps, one CLI verb, one image, one bollard call, and a single-line systemd unit edit; it does not rewrite any of those slices.
 
 ## 2. Non-goals (scope discipline)
 
@@ -54,7 +56,7 @@ The Slice 1 install path, the Slice 4 bootstrap script, and the Slice 5 NFS/trac
 | D12 | `DEFAULT_IMAGE` in submit.rs?                           | The `pub const DEFAULT_IMAGE: &str = "busybox:latest"` becomes a `pub fn default_image(cfg: &MasterConfig) -> String` returning `format!("{}/overmind/tracer:latest", cfg.master.docker_registry)`. All callers (`submit_test_job` and the two tests in `crates/master/tests/protocol.rs`) thread the config through. The tests' hard-coded `"busybox:latest"` becomes the slice-6 image; an ignored-but-kept docstring at the function call site explains the slice-6 transition. |
 | D13 | What does install.sh do about `/var/lib/overmind/registry`? | Extend `SERVICE_DIRS` to include `/var/lib/overmind/registry` (mode `0750`, owner `overmind:overmind`). The existing `is_done_03` loop already validates owner+mode; the new dir gets it for free. |
 | D14 | Container name + restart policy?                        | Container name `overmind-registry` (fixed string; the daemon expects exactly one). No `RestartPolicy` on the container — the master daemon is the lifecycle owner, so docker should NOT auto-restart it. If `docker.service` restarts while the daemon is running, the daemon's startup-time idempotency loop will be re-entered on the *next* `overmind master` invocation, but during a single daemon lifetime a dropped registry container won't auto-recover. That's acceptable for Phase 1 (the master daemon doesn't auto-restart anything yet; slice 7+ will revisit). |
-| D15 | Daemon startup race vs docker.service?                  | `overmind.service` already declares `Requires=docker.service` (slice 1). systemd guarantees docker is started before overmind. The daemon connects to `/var/run/docker.sock` at startup; if that fails (truly anomalous given the `Requires=`), the daemon logs and exits non-zero so systemd restarts it. |
+| D15 | Daemon startup race vs docker.service?                  | **Slice 6 amends `overmind.service`** to move `docker.service` from `After=` to `Requires=`. Pre-slice-6 the unit only had `After=network-online.target rabbitmq-server.service nfs-kernel-server.service docker.service` plus `Requires=rabbitmq-server.service nfs-kernel-server.service` — i.e. docker was *ordered before* overmind but not actively pulled up by systemd. The slice-6 daemon depends on docker.sock at startup, so the dependency is upgraded: docker.service is added to `Requires=` (binding lifecycles in both directions — if docker stops, overmind stops too, which is the correct behaviour since the registry container is unreachable without docker). The bollard connect at startup is still wrapped in an error path that exits non-zero so systemd restarts on a transient engine hiccup. |
 | D16 | Daemon SIGTERM cleanup ordering?                        | On signal: (a) set `STOP`, (b) drop out of the idle loop, (c) call `stop_container("overmind-registry", timeout=10s)`, (d) `remove_container("overmind-registry", force=false)`. The 10s stop timeout matches the systemd unit's `TimeoutStopSec=30s` — leaves 20s of slack for any future stop work. `remove_container` after `stop` (vs `force=true`) avoids the in-flight risk of killing an interior process mid-write to the registry's storage backend. |
 | D17 | Daemon test gating?                                     | The integration tests for the daemon's registry lifecycle live in `crates/master/tests/registry.rs` and are gated on `OVERMIND_DOCKER_TESTS=1` (matches the worker's `docker_or_skip` convention in `crates/worker/src/docker.rs`). The mockable unit pieces (URL building, image string formatting) stay in `lib.rs` and run without Docker. |
 | D18 | Provider-neutral language?                              | Per `[[feedback_provider_neutral_networking]]`: spec, scripts, and example config text refer to "the master's private-network host:port" — no Tailscale/Headscale/WireGuard bake-in. The example value `master.tailnet:5000` is treated as illustrative only. |
@@ -62,6 +64,9 @@ The Slice 1 install path, the Slice 4 bootstrap script, and the Slice 5 NFS/trac
 | D20 | UID policy?                                             | Per `[[feedback_uid_separation]]`: the registry data dir `/var/lib/overmind/registry` is owned `overmind:overmind` with the install-time allocator UID (NOT hard-coded 1000). The registry container is started by the daemon which is `User=overmind` in systemd; bollard makes the registry container's PID 1 run as root inside the container (registry:2's default), and the registry process writes to the bind mount as `overmind:overmind` on the host. UID 1000 is only relevant for the NFS marker — the registry path stays in the host-service UID world. |
 | D21 | Master CLI exit codes for build-tracer?                 | `0` success; `1` runtime failure (docker build or push exited non-zero, missing Dockerfile at --context, registry unreachable); `2` usage / config error (clap parse, missing config file). Matches slice 3/4/5 policy. |
 | D22 | Master daemon exit codes (new registry-lifecycle errors)? | The daemon now has new failure surfaces on startup (bollard connect, image pull for `registry:2`, container create/start). All map to exit code `1` with `tracing::error!` and a re-tryable systemd `Restart=on-failure` (already set in `overmind.service`). The clean-shutdown path on SIGTERM still exits `0`. |
+| D23 | install.sh bootstraps a default `/etc/overmind/config.yaml`? | **Yes — new install.sh step `10.5 default-config` between `10 install-unit` and `11 start-service`.** Renders a minimal config to `/etc/overmind/config.yaml` if (and only if) the file is missing. Owner `root:overmind`, mode `0640` (daemon-readable, operator-editable, not world-readable since `rabbitmq_url` may carry credentials). Why this slice: pre-slice-6 install.sh never created a config file, and `bootstrap-worker` / `submit-test-job` were rare-enough operator commands that "operator must hand-place the config" was an acceptable gap. Slice 6's step `11.5 build-tracer` runs `overmind build-tracer` from install.sh itself, so the gap becomes a fresh-install failure — codex P1 review finding. The fix is to materialise a working default during install. |
+| D24 | Default config contents?                                | The rendered config matches the example `config.minimal.yaml` already vendored under `crates/master/src/config.rs`'s embedded doctest. Effective body: `master.bind_addr: "0.0.0.0:8080"`, `master.nfs_export: "/srv/overmind"`, `master.rabbitmq_url: "amqp://localhost:5672"`, `master.database_url: "sqlite:///var/lib/overmind/state.db"`, `master.docker_registry: "localhost:5000"`, `master.nfs_host: "localhost"`, `workers: []`. The localhost defaults make all single-host smoke flows (master self-test, build-tracer on the master itself) work out-of-the-box. Operators editing `config.yaml` to add workers and switch the master-facing host:port keep their edits across installs (the step is is-done-if-file-exists). |
+| D25 | Registry container `ExposedPorts` field?                | The bollard `Config` struct sets `exposed_ports: Some([(\"5000/tcp\", HashMap::new())].into_iter().collect())` alongside `host_config.port_bindings`. Without `exposed_ports` declared on the Config the Docker API may decline to publish the port binding (the `EXPOSE 5000` baked into `registry:2`'s Dockerfile *would* be inherited from the image, but relying on that inheritance is fragile and the official bollard examples set both). Codex P2 finding — cheap belt-and-braces. |
 
 ## 4. Repository layout (post-Slice-6)
 
@@ -93,13 +98,14 @@ overmind/
 ├── scripts/
 │   ├── install.sh                 # adds step 03 dir, step 11.5 build-tracer
 │   ├── worker-bootstrap.sh        # adds step 03.7 daemon.json; positional count 6 → 7
+│   ├── install.sh                 # adds step 10.5 default-config + step 11.5 build-tracer
 │   ├── test/
 │   │   ├── bootstrap_e2e.compose.yaml  # unchanged
 │   │   ├── slice5_e2e.sh          # unchanged
 │   │   └── slice6_e2e.sh          # NEW: opt-in OVERMIND_E2E=1, 4 cases (happy/idempotency/persistence/restart)
 │   └── lib/cidr.sh                # unchanged
 ├── systemd/
-│   ├── overmind.service           # unchanged (already Requires=docker.service)
+│   ├── overmind.service           # CHANGED: docker.service moves from After= to Requires=
 │   └── overmind-worker.service    # unchanged
 ├── docs/superpowers/specs/
 │   └── 2026-05-15-phase-1-slice-6-master-registry.md   # this spec
@@ -174,8 +180,16 @@ async fn create_and_start(docker: &Docker) -> Result<()> {
         }]),
         ..Default::default()
     };
+    // D25: declare ExposedPorts on the Config in addition to HostConfig.PortBindings.
+    // The Docker API ties port bindings to declared exposed ports; relying on the
+    // image's baked-in EXPOSE 5000 is fragile.
+    let exposed_ports: std::collections::HashMap<String, std::collections::HashMap<(), ()>> =
+        [(REGISTRY_CONTAINER_PORT.to_string(), std::collections::HashMap::new())]
+            .into_iter()
+            .collect();
     let config = Config::<String> {
         image: Some(REGISTRY_IMAGE.to_string()),
+        exposed_ports: Some(exposed_ports),
         host_config: Some(host_config),
         ..Default::default()
     };
@@ -287,6 +301,21 @@ fn run_master() -> ExitCode {
 **Why `block_on(async{ ... })` instead of `#[tokio::main]`:** the rest of the master CLI surface (`status`, `submit-test-job`, `bootstrap-worker`, `reset-nfs-marker`) is dispatch-from-`main`; each verb builds its own runtime. Keeping `run_master` symmetric avoids a refactor that's irrelevant to this slice.
 
 **Why the daemon stays single-threaded:** the existing `Builder::new_current_thread()` pattern from `submit-test-job`/`bootstrap-worker` is reused for consistency and to avoid surprising thread-count growth on the master. Multi-threading the daemon is a slice-7+ question (heartbeat fan-in).
+
+### 5.1bis `systemd/overmind.service` change (D15)
+
+```
+[Unit]
+Description=Overmind master daemon
+Documentation=https://github.com/Ciscodefran/overmind
+After=network-online.target rabbitmq-server.service nfs-kernel-server.service docker.service
+Wants=network-online.target
+Requires=rabbitmq-server.service nfs-kernel-server.service docker.service  # CHANGED — docker.service added
+```
+
+One-line change: `docker.service` moves from being only in `After=` to also being in `Requires=`. Systemd ordering already guarantees overmind starts *after* docker; with the new `Requires=`, systemd actively *pulls docker up* if it isn't running, and binds the lifecycles (docker stop → overmind stop). Both directions are correct: the slice-6 daemon's first action is a bollard connect to `/var/run/docker.sock`; if docker is down, the daemon cannot ensure the registry sidecar.
+
+Install.sh's `step_10_install_unit` already SHA-compares the source unit against the installed one, so the existing diff path picks this up automatically. `step_11_start` already restarts the service on unit change. No additional install.sh wiring needed for this part.
 
 ### 5.2 Registry data dir (`scripts/install.sh`)
 
@@ -493,6 +522,55 @@ The `docker_registry` value is required (slice 1 schema enforces it as `String`,
 
 **Drift guard:** the `script_does_not_embed_systemd_unit` test in `crates/master/tests/bootstrap.rs` is unaffected (the new step does not touch the unit). Add a new drift test: `worker_bootstrap_passes_docker_registry_as_seventh_positional` to lock the order in.
 
+### 5.5bis install.sh step 10.5 (default config, D23/D24)
+
+The pre-slice-6 installer never created `/etc/overmind/config.yaml`; subsequent operator commands (`bootstrap-worker`, `submit-test-job`) failed loudly on a missing config, which was tolerable as a manual prerequisite. Slice 6's `step 11.5 build-tracer` runs `overmind build-tracer` from inside install.sh, so a fresh install needs a config in place by then or the installer aborts. The fix is a new step that renders a minimal, localhost-defaulted config the first time install.sh runs:
+
+```bash
+# scripts/install.sh — between step_10_install_unit and step_11_start
+DEFAULT_CONFIG_DST=/etc/overmind/config.yaml
+
+is_done_10_5() { [[ -f "$DEFAULT_CONFIG_DST" ]]; }
+
+step_10_5_default_config() {
+  install -d -m 0755 -o root -g root /etc/overmind
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'YAML'
+# /etc/overmind/config.yaml — written by install.sh on first run.
+# Edit to add workers and switch master-facing host:port (docker_registry,
+# nfs_host). Re-running install.sh will NOT overwrite this file once it
+# exists; delete the file and re-run to regenerate defaults.
+master:
+  bind_addr: "0.0.0.0:8080"
+  nfs_export: "/srv/overmind"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_host: "localhost"
+
+workers: []
+YAML
+  install -m 0640 -o root -g overmind "$tmp" "$DEFAULT_CONFIG_DST"
+  rm -f "$tmp"
+  log_info "wrote default config to $DEFAULT_CONFIG_DST"
+}
+
+main() {
+  # …
+  step 10   "install-unit"    step_10_install_unit    is_done_10
+  step 10.5 "default-config"  step_10_5_default_config is_done_10_5
+  step 11   "start-service"   step_11_start           is_done_11
+  # …
+}
+```
+
+**Why is-done = "file exists" (not content-compare):** operators edit the config to add workers. We must NOT clobber their edits on re-install. The semantics are exactly "render-once unless removed". If the operator wants to regenerate defaults, they delete the file and re-run install.sh.
+
+**Why `root:overmind 0640`:** the master daemon (`User=overmind`) needs to read the config; root needs to edit it; everyone else does not need to see `rabbitmq_url` (which can carry credentials per the slice 4 follow-up issue 14 work). Matches the security boundary established by the slice 4 `/etc/overmind/worker.env` mode (0600 root:root) without going to the more restrictive 0600 — the master daemon needs read access.
+
+**Localhost defaults rationale:** `docker_registry: "localhost:5000"` makes step 11.5 build-tracer work end-to-end on a fresh single-host install (the master pushes to its own registry over loopback). Operators add workers and switch the host:port to their private-network FQDN as a post-install edit. The example `config.minimal.yaml` example body in `crates/master/src/config.rs` should be kept in sync with this default, so the test fixtures match the operator's reality.
+
 ### 5.6 install.sh step 11.5 (auto-build)
 
 ```bash
@@ -543,7 +621,7 @@ main() {
 
 **Why `is_done_11_5` always returns 1 (forces re-run):** the existing `docker build` is content-aware — when the Dockerfile and script haven't changed it short-circuits via the layer cache (sub-second). `docker push` is similarly cheap when the layers are already in the registry. So "re-run every install" is cheap and provides a useful repair semantic if the registry ever lost the image. Alternative (skip when the catalog already lists `overmind/tracer`) was rejected because it would skip rebuilds after operators edited the Dockerfile/script.
 
-**Why `--config /etc/overmind/config.yaml`:** install.sh runs `build-tracer` BEFORE step 12 finalize. The user's installed config path is `/etc/overmind/config.yaml` by convention (referenced by the master systemd unit). If the operator hasn't placed a config there yet, `build-tracer` exits `2`. **Open follow-up:** install.sh does not currently install a default config — that's an unfiled gap. For Slice 6 we assume the operator has placed `/etc/overmind/config.yaml` before running install.sh; the finalize banner already documents this; we surface a clearer error if it's missing. (Filing this gap as out-of-scope is consistent with how slice 1 handled it.)
+**Why no explicit `--config` flag:** the CLI's `--config` already defaults to `overmind::config::DEFAULT_CONFIG_PATH` (`/etc/overmind/config.yaml`), which step 10.5 (D23) guarantees exists. If the operator deleted the config between step 10.5 and step 11.5 (unlikely; would require interrupting and editing in-between), `build-tracer` exits `2` with a clear "config not found" error and step 11.5 surfaces that exit code.
 
 ### 5.7 `submit.rs` and `default_image` (`crates/master/src/submit.rs`)
 
@@ -675,7 +753,7 @@ Private registry:
 |----|------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | R1 | Master daemon needs docker.sock access; `User=overmind` + docker group only takes effect on login. | Install.sh step 06.5 (docker-group) runs `usermod -aG docker overmind`; the master systemd unit's `Type=simple` + `User=overmind` re-evaluates group membership on each unit start. Verified manually during install. Add an integration test that `overmind master` started under systemd can call `docker version` via bollard. |
 | R2 | Registry sidecar leaks bind-mount data if operator manually `docker rm -f overmind-registry`. | The bind mount is the *persistence layer* — operator removing the container doesn't lose data. The daemon will recreate the container on next restart and remount the same bind. Document this in the operational notes. |
-| R3 | `docker push` from install.sh requires the operator's master to have a config at `/etc/overmind/config.yaml`. | Already an implicit assumption of the systemd unit; install.sh banner already documents it. Slice-6 surfaces a clearer error when missing. Future slice can add `install.sh --config <path>` to copy a template. |
+| R3 | `docker push` from install.sh requires the operator's master to have a config at `/etc/overmind/config.yaml`. | Addressed by D23 / §5.5bis — install.sh step 10.5 renders a localhost-defaulted config the first time install.sh runs. Operators editing the config keep their changes (the step is is-done-if-file-exists). |
 | R4 | Operator with a pre-existing `/etc/docker/daemon.json` containing `insecure-registries` (different list). | The merge in step 03.7 overwrites the `insecure-registries` key entirely (`."insecure-registries" = [$r]`). Operators wanting multiple insecure registries need to add them post-bootstrap. Document this in the finalize banner and the worker-bootstrap.sh comment. |
 | R5 | `latest` tag means `docker pull` always re-hits the registry (no caching by digest). | Acceptable for Phase 1 (small image, private network). Phase 2 should pin by digest. Note in the spec; not changed in slice 6. |
 | R6 | New 7-arg signature on `worker-bootstrap.sh` breaks any external caller. | The only caller is `overmind bootstrap-worker`, which is in-tree. No external operator surface exists. The script's preflight rejects 6-arg calls with a clear error mentioning the new positional. |

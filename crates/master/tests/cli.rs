@@ -738,3 +738,46 @@ fn install_sh_step_10_5_runs_between_install_unit_and_start_service() {
         "ordering must be: install-unit < default-config < start-service (unit={unit}, cfg={cfg}, start={start})"
     );
 }
+
+#[test]
+fn install_sh_step_11_5_build_tracer_exists() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    assert!(
+        body.contains("step_11_5_build_tracer()"),
+        "missing step_11_5_build_tracer"
+    );
+    // Always-run semantics (docker build is cheap when cached).
+    assert!(
+        body.contains("is_done_11_5() { return 1; }"),
+        "is_done_11_5 must always return 1 (always-run)"
+    );
+    // Readiness poll.
+    assert!(
+        body.contains("http://localhost:5000/v2/_catalog"),
+        "step must poll /v2/_catalog"
+    );
+    // Build invoked as overmind user.
+    assert!(
+        body.contains("sudo -u overmind env") && body.contains("build-tracer"),
+        "step must run `overmind build-tracer` as the overmind user"
+    );
+    // Catalog sanity check.
+    assert!(
+        body.contains(r#""overmind/tracer""#),
+        "step must verify the catalog lists overmind/tracer"
+    );
+}
+
+#[test]
+fn install_sh_step_11_5_runs_between_start_service_and_finalize() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    let main_pos = body.find("\nmain() {").expect("main() exists");
+    let main_body = &body[main_pos..];
+    let start = main_body.find("start-service").expect("step 11 in main");
+    let build = main_body.find("build-tracer").expect("step 11.5 in main");
+    let finalize = main_body.find("finalize").expect("step 12 in main");
+    assert!(
+        start < build && build < finalize,
+        "ordering must be: start-service < build-tracer < finalize"
+    );
+}

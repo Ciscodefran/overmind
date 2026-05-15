@@ -442,6 +442,40 @@ step_11_start() {
   fi
 }
 
+# ===== Step 11.5: build + push tracer image to local registry (Slice 6) =====
+is_done_11_5() { return 1; }  # always re-run; build is cheap if image cache is warm
+
+step_11_5_build_tracer() {
+  # Wait for the master daemon's registry sidecar to be ready.
+  local deadline=$((SECONDS + 30))
+  until curl -fsS -o /dev/null http://localhost:5000/v2/_catalog 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      log_err "registry did not become ready within 30s (overmind master daemon may have failed to start)"
+      log_err "  recent journal:"
+      journalctl -u overmind --no-pager -n 30 >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
+  log_info "registry ready; building + pushing tracer image"
+
+  # --config uses overmind::config::DEFAULT_CONFIG_PATH (/etc/overmind/config.yaml).
+  # Step 10.5 guaranteed the file exists.
+  sudo -u overmind env \
+    HOME="$OVERMIND_HOME" \
+    /usr/local/bin/overmind \
+      build-tracer --context "${MIRROR_DIR}/docker/tracer"
+
+  # Sanity check: the catalog now lists overmind/tracer.
+  local catalog
+  catalog=$(curl -fsS http://localhost:5000/v2/_catalog)
+  if [[ "$catalog" != *'"overmind/tracer"'* ]]; then
+    log_err "tracer push reported success but registry catalog does not list it: $catalog"
+    exit 1
+  fi
+  log_info "tracer image is live in registry"
+}
+
 # ===== Step 12: finalize — print public key + worker setup instructions =====
 is_done_12() { return 1; }  # informational, runs every invocation
 
@@ -505,7 +539,8 @@ main() {
   step 10   "install-unit"    step_10_install_unit      is_done_10
   step 10.5 "default-config"  step_10_5_default_config  is_done_10_5
   step 11   "start-service"   step_11_start              is_done_11
-  step 12 "finalize" step_12_finalize is_done_12
+  step 11.5 "build-tracer"    step_11_5_build_tracer     is_done_11_5
+  step 12   "finalize"        step_12_finalize           is_done_12
   log_info "all steps complete"
 }
 

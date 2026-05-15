@@ -27,14 +27,14 @@ pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 
 /// Slice 5: bound for each best-effort cleanup step (kill, remove) on
 /// the timeout-cleanup path. Two of these run sequentially, so the
-/// worst-case extra blocking on `handle_delivery` is `2 * CLEANUP_TIMEOUT`
+/// worst-case extra blocking on `execute` is `2 * CLEANUP_TIMEOUT`
 /// even if the engine itself is wedged.
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Slice 5: outer deadline on `run_with_assertions` when `assert_nfs=true`.
 /// The watchdog fires SIGKILL at ~15 s, but a container blocked on a
 /// `hard` NFS mount can stay in kernel D-state and never let
-/// `wait_container` return. Without this outer bound, `handle_delivery`
+/// `wait_container` return. Without this outer bound, `execute`
 /// would pin the worker against its `basic_qos(1)` slot indefinitely.
 /// 25 s sits comfortably past the watchdog (3 × 5 s + 2 s ≈ 17 s) and
 /// well below the master's 30 s submit deadline.
@@ -53,7 +53,7 @@ pub trait DockerKill: Send + Sync {
 /// Slice 5: best-effort cleanup for a container whose owning
 /// `run_with_assertions` future was dropped by the outer timeout. Each
 /// step is independently bounded so a wedged engine still lets
-/// `handle_delivery` move on within `2 * CLEANUP_TIMEOUT`. Failures are
+/// `execute` move on within `2 * CLEANUP_TIMEOUT`. Failures are
 /// logged but never propagated — by the time we reach this path we have
 /// already decided to publish a Failure for the job.
 pub async fn cleanup_abandoned_container<C: DockerKill>(cleaner: &C, container_id: &str) {
@@ -241,7 +241,7 @@ pub(crate) fn past_deadline(deadline_at: &str) -> bool {
 /// Worker Job's deadline passed before execution, else `None`. No Docker,
 /// no **Lane Transition** — an expired Worker Job produces a Job Result
 /// without a Working Lane Transition (`CONTEXT.md`).
-pub fn expired_result(job: &Job, worker_id: &str) -> Option<JobResult> {
+pub(crate) fn expired_result(job: &Job, worker_id: &str) -> Option<JobResult> {
     if !past_deadline(&job.deadline_at) {
         return None;
     }
@@ -262,13 +262,266 @@ pub fn expired_result(job: &Job, worker_id: &str) -> Option<JobResult> {
 /// **Worker Job Execution**: executes one valid **Worker Job** and
 /// returns its **Worker Job Execution Output**. Implemented in Task 3.
 pub struct JobExecutor<'a> {
-    pub spawner: &'a DockerSpawner,
-    pub worker_id: &'a str,
+    spawner: &'a DockerSpawner,
+    worker_id: &'a str,
 }
 
 impl<'a> JobExecutor<'a> {
     pub fn new(spawner: &'a DockerSpawner, worker_id: &'a str) -> Self {
         Self { spawner, worker_id }
+    }
+
+    /// Execute one valid **Worker Job** and return its **Worker Job
+    /// Execution Output**. Emits Lane Transitions live through `sink`
+    /// while recording them into the returned `ExecutionOutput`.
+    pub async fn execute<S: LaneSink>(&self, job: Job, sink: &S) -> ExecutionOutput {
+        let worker_id = self.worker_id;
+        let spawner = self.spawner;
+        let mut log = EmitLog::new(sink);
+
+        // Expired Worker Job: a Job Result with no Working Lane
+        // Transition (CONTEXT.md).
+        if let Some(result) = expired_result(&job, worker_id) {
+            return ExecutionOutput {
+                result,
+                lane_transitions: log.into_recorded(),
+            };
+        }
+
+        // Announce the Working Lane Transition. Best-effort — a closed
+        // sink means the heartbeat task already exited.
+        log.emit(working_lane(&job.job_id));
+
+        let started_at = Some(overmind::protocol::now_rfc3339());
+        let job_id_for_log = job.job_id.clone();
+
+        let result = if job.assert_nfs {
+            match preflight_nfs(NFS_MARKER_HOST_PATH, PREFLIGHT_TIMEOUT, || async {
+                tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ())
+            })
+            .await
+            {
+                Ok(()) => {}
+                Err(msg) => {
+                    let ended_at = Some(overmind::protocol::now_rfc3339());
+                    let result = JobResult {
+                        job_id: job.job_id.clone(),
+                        worker_id: worker_id.to_string(),
+                        status: JobStatus::Failure,
+                        exit_code: None,
+                        container_id: None,
+                        started_at,
+                        ended_at,
+                        error: Some(msg),
+                        tracer_stdout: None,
+                        image_pulled: None,
+                    };
+                    // Revert the lane to Idle before exiting the
+                    // preflight-failure path (the trailing emit at the
+                    // bottom handles only the success/normal-failure
+                    // path).
+                    log.emit(idle_lane());
+                    return ExecutionOutput {
+                        result,
+                        lane_transitions: log.into_recorded(),
+                    };
+                }
+            }
+
+            // The watchdog and the outer timeout cleanup both need to
+            // read the container id once `run_with_assertions` has
+            // created it. A `watch::channel<Option<String>>` lets the
+            // runner update the value once, and both consumers
+            // `borrow()` it at their own pace without taking ownership.
+            let (id_tx, mut id_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+            let id_rx_for_wd = id_rx.clone();
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let killer = spawner.clone_handle();
+            let watchdog_handle = tokio::spawn(async move {
+                let mut id_rx_for_wd = id_rx_for_wd;
+                // Wait for the runner to populate the id (or for it to
+                // give up — sender drop signals run failure before
+                // create).
+                loop {
+                    if id_rx_for_wd.borrow().is_some() {
+                        break;
+                    }
+                    if id_rx_for_wd.changed().await.is_err() {
+                        return None; // run_with_assertions failed before create
+                    }
+                }
+                let container_id = id_rx_for_wd.borrow().clone().expect("Some after wait");
+                watchdog(
+                    killer,
+                    container_id,
+                    cancel_rx,
+                    || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
+                    std::time::Duration::from_secs(2),
+                    NFS_PROBE_INTERVAL,
+                    NFS_PROBE_FAILS_BEFORE_KILL,
+                )
+                .await
+            });
+
+            // Outer deadline: protects against `wait_container` never
+            // returning when a `hard` NFS mount holds the container's
+            // read syscall in kernel D-state (SIGKILL is queued but the
+            // syscall doesn't return until NFS does). The watchdog still
+            // fires kill first; this is the safety net that lets the
+            // worker move on when kill can't unblock the kernel.
+            let outcome = tokio::time::timeout(
+                ASSERT_NFS_RUN_DEADLINE,
+                spawner.run_with_assertions(&job.image, &job.cmd, id_tx, |container_id| {
+                    tracing::info!("spawned container {container_id} for job {job_id_for_log}");
+                }),
+            )
+            .await;
+            // Snapshot the id BEFORE matching `outcome`: on the timeout
+            // branch the runner's `remove_container` never ran, so this
+            // path has to issue the cleanup itself, and it needs the id
+            // to do so.
+            id_rx.borrow_and_update();
+            let abandoned_id = id_rx.borrow().clone();
+
+            // Stop the watchdog as soon as the container is done — on
+            // the happy path this fires before any probe interval
+            // elapses, so the watchdog returns None.
+            let _ = cancel_tx.send(true);
+            let watchdog_msg = watchdog_handle.await.unwrap_or(None);
+            let ended_at = Some(overmind::protocol::now_rfc3339());
+
+            match outcome {
+                Ok(Ok(out)) => {
+                    let error = watchdog_msg;
+                    let failed = error.is_some();
+                    let status = if failed {
+                        JobStatus::Failure
+                    } else {
+                        JobStatus::Success
+                    };
+                    JobResult {
+                        job_id: job.job_id.clone(),
+                        worker_id: worker_id.to_string(),
+                        status,
+                        exit_code: if failed { None } else { Some(out.exit_code) },
+                        container_id: Some(out.container_id),
+                        started_at,
+                        ended_at,
+                        error,
+                        tracer_stdout: if failed { None } else { Some(out.stdout) },
+                        image_pulled: Some(job.image.clone()),
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
+                    JobResult {
+                        job_id: job.job_id.clone(),
+                        worker_id: worker_id.to_string(),
+                        status: JobStatus::Failure,
+                        exit_code: None,
+                        container_id: None,
+                        started_at,
+                        ended_at,
+                        error: Some(format!("{e:#}")),
+                        tracer_stdout: None,
+                        image_pulled: None,
+                    }
+                }
+                Err(_elapsed) => {
+                    // Worker deadline beat both the watchdog kill and
+                    // `wait_container`. Almost certainly a wedged
+                    // container on a `hard` NFS mount. Prefer the
+                    // watchdog's specific diagnostic if it set one,
+                    // otherwise synthesize.
+                    let error = Some(watchdog_msg.unwrap_or_else(|| {
+                        format!(
+                            "NFS unreachable (in-flight): container wait timed out after {}s; container abandoned",
+                            ASSERT_NFS_RUN_DEADLINE.as_secs()
+                        )
+                    }));
+                    tracing::error!(
+                        "job {} container wait timed out after {}s; abandoning",
+                        job.job_id,
+                        ASSERT_NFS_RUN_DEADLINE.as_secs()
+                    );
+                    // Best-effort cleanup: the inner `run_with_assertions`
+                    // future was dropped at `wait_container.next().await`,
+                    // so its trailing `remove_container` never ran.
+                    // Without this, every NFS outage would leak a
+                    // container plus its bind mount to /mnt/overmind.
+                    if let Some(ref id) = abandoned_id {
+                        cleanup_abandoned_container(&spawner.clone_handle(), id).await;
+                    } else {
+                        tracing::warn!(
+                            "job {} timed out before container id was published — no cleanup target",
+                            job.job_id
+                        );
+                    }
+                    JobResult {
+                        job_id: job.job_id.clone(),
+                        worker_id: worker_id.to_string(),
+                        status: JobStatus::Failure,
+                        exit_code: None,
+                        container_id: abandoned_id,
+                        started_at,
+                        ended_at,
+                        error,
+                        tracer_stdout: None,
+                        image_pulled: None,
+                    }
+                }
+            }
+        } else {
+            // Non-assert path — Slice 2/3/4 behaviour, unchanged.
+            let outcome = spawner
+                .run(&job.image, &job.cmd, |container_id| {
+                    tracing::info!("spawned container {container_id} for job {job_id_for_log}");
+                })
+                .await;
+            let ended_at = Some(overmind::protocol::now_rfc3339());
+            match outcome {
+                Ok(out) => JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status: JobStatus::Success,
+                    exit_code: Some(out.exit_code),
+                    container_id: Some(out.container_id),
+                    started_at,
+                    ended_at,
+                    error: None,
+                    tracer_stdout: None,
+                    image_pulled: Some(job.image.clone()),
+                },
+                Err(e) => {
+                    tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
+                    JobResult {
+                        job_id: job.job_id.clone(),
+                        worker_id: worker_id.to_string(),
+                        status: JobStatus::Failure,
+                        exit_code: None,
+                        container_id: None,
+                        started_at,
+                        ended_at,
+                        error: Some(format!("{e:#}")),
+                        tracer_stdout: None,
+                        image_pulled: None,
+                    }
+                }
+            }
+        };
+
+        log.emit(idle_lane());
+
+        let output = ExecutionOutput {
+            result,
+            lane_transitions: log.into_recorded(),
+        };
+        tracing::debug!(
+            job_id = %output.result.job_id,
+            transitions = output.lane_transitions.len(),
+            "execution complete"
+        );
+        output
     }
 }
 
@@ -370,6 +623,47 @@ mod seam_tests {
             sink.seen(),
             vec![working_lane("job-1"), idle_lane()],
             "every recorded transition was also emitted live, in order"
+        );
+    }
+
+    #[test]
+    fn execution_output_carries_recorded_lane_transitions() {
+        // Seam contract: transitions emitted through EmitLog are both
+        // forwarded live to the sink AND carried out via
+        // ExecutionOutput.lane_transitions, in order.
+        let sink = RecordingSink::new();
+        let mut log = EmitLog::new(&sink);
+        log.emit(working_lane("job-1"));
+        log.emit(idle_lane());
+
+        let result = JobResult {
+            job_id: "job-1".to_string(),
+            worker_id: "w1".to_string(),
+            status: JobStatus::Success,
+            exit_code: Some(0),
+            container_id: Some("abc".to_string()),
+            started_at: None,
+            ended_at: None,
+            error: None,
+            tracer_stdout: None,
+            image_pulled: None,
+        };
+        let out = ExecutionOutput {
+            result,
+            lane_transitions: log.into_recorded(),
+        };
+
+        assert_eq!(out.result.job_id, "job-1");
+        assert_eq!(out.result.status, JobStatus::Success);
+        assert_eq!(
+            out.lane_transitions,
+            vec![working_lane("job-1"), idle_lane()],
+            "ExecutionOutput carries exactly the recorded transitions, in order"
+        );
+        assert_eq!(
+            sink.seen(),
+            vec![working_lane("job-1"), idle_lane()],
+            "the same transitions were forwarded live to the sink"
         );
     }
 }

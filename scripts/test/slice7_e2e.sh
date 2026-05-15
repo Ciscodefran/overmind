@@ -82,4 +82,53 @@ case_1() {
 
 case_1
 
-log "=== Case 1 PASS ==="
+# ============================================================
+# Case 2: worker stops → status shows stale=true within ~stale_threshold
+# ============================================================
+# Threshold is configured in /etc/overmind/config.yaml (master.heartbeat.
+# stale_threshold_seconds, default 30). To keep CI fast, the harness can
+# point at a test config with threshold=9 if STALE_THRESHOLD_SECS is set.
+case_2() {
+  log "=== Case 2: stale flip ==="
+  local threshold=${STALE_THRESHOLD_SECS:-30}
+  stop_worker
+  # Reaper runs every 5s by default. Worst-case window is threshold + reaper.
+  local deadline=$((SECONDS + threshold + 10))
+  while (( SECONDS < deadline )); do
+    local json
+    json=$(sudo -u overmind overmind --config "$CONFIG" status --json)
+    if echo "$json" | grep -q "\"$WORKER_ID\".*\"stale\":true"; then
+      log "stale flipped at SECONDS=$SECONDS (window ≤ threshold+10s)"
+      return 0
+    fi
+    sleep 1
+  done
+  log "FAIL Case 2: stale did NOT flip within threshold+10s"
+  log "  last status: $(sudo -u overmind overmind --config "$CONFIG" status --json)"
+  exit 1
+}
+
+# ============================================================
+# Case 3: worker re-starts → stale=false within one heartbeat interval
+# ============================================================
+case_3() {
+  log "=== Case 3: refresh after restart ==="
+  start_worker
+  local deadline=$((SECONDS + HB_INT + 3))
+  while (( SECONDS < deadline )); do
+    local json
+    json=$(sudo -u overmind overmind --config "$CONFIG" status --json)
+    if echo "$json" | grep -q "\"$WORKER_ID\".*\"stale\":false"; then
+      log "stale cleared at SECONDS=$SECONDS"
+      return 0
+    fi
+    sleep 1
+  done
+  log "FAIL Case 3: stale did NOT clear within HB+3s"
+  exit 1
+}
+
+case_2
+case_3
+
+log "=== Cases 1-3 PASS ==="

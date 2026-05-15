@@ -804,3 +804,20 @@ fn overmind_service_requires_docker_service() {
         "After= must keep docker.service for ordering; got: {after_line}"
     );
 }
+
+#[test]
+fn install_sh_finalize_banner_documents_registry() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    assert!(
+        body.contains("Private registry:"),
+        "finalize banner must include 'Private registry:' section"
+    );
+    assert!(
+        body.contains("/v2/_catalog"),
+        "finalize banner must point operators at the verification curl"
+    );
+    assert!(
+        body.contains("private overlay network's ACL"),
+        "finalize banner must mention operator network ACL responsibility"
+    );
+}

@@ -508,6 +508,17 @@ NFS mount (run on each worker host):
     | sudo tee -a /etc/fstab
   sudo mount /mnt/overmind
 
+Private registry:
+  - The master is now running a Docker registry on http://\$(hostname):5000
+  - Workers bootstrapped with \`overmind bootstrap-worker <id>\` will pull the
+    tracer image from this registry over your private network.
+  - This registry is unauthenticated and serves plain HTTP. Restrict access
+    via your private overlay network's ACL (Tailscale ACL, WireGuard peer
+    list, firewall — whichever you use). To verify externally, from a host
+    OUTSIDE the private network run:
+        curl --connect-timeout 3 http://\$(hostname):5000/v2/_catalog
+    This MUST fail with a connection timeout or refused.
+
 ================================================================================
 EOF
 }

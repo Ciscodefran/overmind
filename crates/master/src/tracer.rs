@@ -1,13 +1,54 @@
 //! Slice 6: master-side tracer image build + push.
 //!
 //! `image_tag` resolves the slice-6 tracer image URL from config.
-//! `build_and_push` shells out to `docker build` + `docker push`
-//! (added in the next task).
+//! `build_and_push` shells out to `docker build` + `docker push`.
+
+use anyhow::{bail, Context, Result};
+use std::path::Path;
+use std::process::Command;
 
 use crate::config::MasterConfig;
 
 pub fn image_tag(cfg: &MasterConfig) -> String {
     format!("{}/overmind/tracer:latest", cfg.master.docker_registry)
+}
+
+/// Build `<context>/Dockerfile` and push the result to the registry
+/// derived from `cfg.master.docker_registry`. Shells out to `docker`
+/// twice; stdout/stderr inherit the calling process's streams so the
+/// operator sees the build log in real time.
+///
+/// Errors:
+///   - `Dockerfile not found at <path>` — context doesn't contain a Dockerfile.
+///   - `docker build exited with status …` — non-zero from the build.
+///   - `docker push exited with status …` — non-zero from the push (registry
+///     unreachable, auth failure, etc.).
+pub fn build_and_push(cfg: &MasterConfig, context: &Path) -> Result<()> {
+    let dockerfile = context.join("Dockerfile");
+    if !dockerfile.is_file() {
+        bail!("Dockerfile not found at {}", dockerfile.display());
+    }
+    let tag = image_tag(cfg);
+
+    let status = Command::new("docker")
+        .args(["build", "-t", &tag])
+        .arg(context)
+        .status()
+        .context("invoking `docker build`")?;
+    if !status.success() {
+        bail!("`docker build` exited with status {status}");
+    }
+
+    let status = Command::new("docker")
+        .args(["push", &tag])
+        .status()
+        .context("invoking `docker push`")?;
+    if !status.success() {
+        bail!("`docker push` exited with status {status}");
+    }
+
+    tracing::info!("pushed {tag}");
+    Ok(())
 }
 
 #[cfg(test)]

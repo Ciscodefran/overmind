@@ -53,8 +53,8 @@ The slices it composes (5/6/7) stay byte-stable at every public seam. The only p
 | D10 | `verify-phase-1` worker selection?                        | No positional args → all enabled workers in `cfg.workers[]`. Positional args → only those IDs. Unknown ID or disabled worker named explicitly → exit 2 with the same `"unknown worker-id '<id>'"` / `"worker '<id>' is disabled"` error messages `submit-test-job` already produces. Disabled workers in the "all enabled" sweep are silently skipped (matches the existing `find_worker` discipline). |
 | D11 | Aggregate exit code on partial failure?                   | Exit 1 if any single worker fails. The summary line names the failures: `Phase 1 readiness: 1/2 workers OK; failed: worker-02 (heartbeat, registry)`. Exit 0 iff every probed worker passes every enabled assertion. Exit 2 reserved for CLI/config errors (unknown worker, missing config). |
 | D12 | Per-worker success line format?                           | One line, fixed key=value pairs: `OK worker=<id> round_trip=<N>ms heartbeat_age=<N>s nfs_marker=match registry=<host>`. Skipped assertions render as `heartbeat=skip` / `nfs_marker=skip` / `registry=skip`. Round-trip is always present (it's the submit-test-job latency, independent of the assertions). |
-| D13 | Per-worker failure line format?                           | Lead line names the worker, followed by one line per failing assertion with its evidence: `FAIL worker=<id>` then `  --assert-heartbeat: last_seen_at = 47s ago, > 30s threshold` (or `--assert-nfs: marker mismatch (pre=overmind-master-1700000123 worker=overmind-master-1700000123 post=overmind-master-1700000456)`, or `--assert-registry: image_pulled = docker.io/library/busybox:latest, expected prefix master.tailnet:5000/`). Indentation makes the structure scannable in CI logs. |
-| D14 | `submit-test-job` exit-code contract under assertions?    | Existing exit-0 / exit-1 / exit-2 buckets are preserved. Exit 0 ⇔ AMQP round-trip succeeded AND every enabled assertion passed. Exit 1 ⇔ AMQP round-trip failed OR any enabled assertion failed. Exit 2 ⇔ CLI/config error (unknown worker, missing config). This is identical to today's contract — assertions just join "AMQP succeeded" as another way to reach exit 1. |
+| D13 | Per-worker failure line format?                           | Lead line names the worker, followed by one indented line per failing channel. Order: `submit` (if `submit_error.is_some()`), then `--assert-heartbeat`, `--assert-nfs`, `--assert-registry` (each only if present and `Some(Err)`). Example for a stopped worker (submit timed out AND heartbeat is stale): `FAIL worker=worker-01` / `  submit: timed out after 30s waiting for worker-worker-01` / `  --assert-heartbeat: last_seen_at = 47s ago, > 30s threshold` / `  --assert-nfs: submit failed; cannot evaluate` / `  --assert-registry: submit failed; cannot evaluate`. The `cannot evaluate` lines are deliberately verbose — they tell the operator the assertion couldn't run, distinguishing it from a silently skipped assertion (which is rendered as `<channel>=skip` on the success path per D12). Indentation makes the structure scannable in CI logs. |
+| D14 | `submit-test-job` exit-code contract under assertions?    | Existing exit-0 / exit-1 / exit-2 buckets are preserved. Exit 0 ⇔ AMQP round-trip succeeded AND every enabled assertion passed. Exit 1 ⇔ AMQP round-trip failed OR any enabled assertion failed. Exit 2 ⇔ CLI/config error (unknown worker, disabled worker, missing config, unparseable config). **This contract is enforced at the CLI wrapper, not inside `submit_with_assertions`.** `run_submit_test_job` (and `verify_phase_1`) call `cfg.find_worker(id)` BEFORE entering the async assertion path; unknown/disabled returns exit 2 immediately with stderr matching slice-5/6/7 phrasing. `submit_with_assertions` trusts its input is a valid enabled worker — its returned `AssertionReport` collapses cleanly to exit-0/exit-1 via `report.passed()`. Without this split, the `AssertionReport.submit_error` channel would conflate "operator typo" with "runtime AMQP failure" and the CLI could only return exit 1 for both (the original Codex adversarial finding). |
 | D15 | Worker change for `image_pulled`?                         | One field. In `worker/src/runtime.rs`'s success path (where `JobResult { status: Success, ... }` is constructed), add `image_pulled: Some(job.image.clone())`. Failure / Expired paths leave it `None`. This is ~3 lines of code; no logic change. |
 | D16 | Heartbeat-age computation?                                | `chrono::Utc::now().signed_duration_since(DateTime::parse_from_rfc3339(&row.last_seen_at)?.with_timezone(&Utc))`. Negative values (worker clock ahead of master clock) clamp to 0 for display purposes but still count as fresh. Same parsing path as Slice 7's `humanize_last_seen` in `main.rs`. |
 | D17 | DB-access timing inside `submit_with_assertions`?         | Open the DB *once* per call, after the AMQP reply arrives, by awaiting `StateStore::open_read_only(&url).await` from the already-async `submit_with_assertions`. Slice 7's `StateStore` methods already wrap their `rusqlite` blocking work in `spawn_blocking` internally (Slice 7 D4); the verify path adds no second layer. `verify-phase-1` opens it once *per worker* — yes that's N opens for N workers, but each open is sub-millisecond and the alternative (one shared handle across the aggregator) leaks Slice 7's "one process-wide handle" pattern out of the daemon scope, which is undesirable for a one-shot CLI verb. The master CLI uses a current-thread tokio runtime (`Builder::new_current_thread`); the assertion helpers must therefore be plain `async fn` — `tokio::task::block_in_place` panics in that runtime and is forbidden in this path. |
@@ -86,6 +86,8 @@ The slices it composes (5/6/7) stay byte-stable at every public seam. The only p
 | D43 | What if `Job.image` changes mid-cluster (a worker has an outdated cache)?  | `image_pulled` echoes what the worker *passed to docker create*, which is `Job.image` — i.e. what the master sent in this round trip. There's no race: the master sent X, the worker pulled and ran X, the worker echoes X back. If two clusters share a broker (which is unsupported in Phase 1), one master's submit + the *other* master's reply consumption would produce mismatches earlier (correlation_id check) — assertion path never reached. |
 | D44 | What's the verify command's effect on the state DB?       | None. Verify opens `state.db` *read-only* (`OpenFlags::SQLITE_OPEN_READ_ONLY`); zero rows are written. The `submit` step *does* trigger a fresh heartbeat (next worker tick within ≤ `interval_seconds`) which the daemon writes to the DB, but that's the daemon's normal path — not verify's. |
 | D45 | Interaction with `overmind status`?                       | None. Verify and `status` both read the same DB through the same `open_read_only` entry point. Operators can run `overmind status` immediately after `overmind verify-phase-1` to see updated rows (the heartbeats triggered by the verify submits will have landed). No coordination needed. |
+| D46 | Test-only image override?                                 | `OVERMIND_TEST_IMAGE` env var. When set and non-empty, `submit_with_assertions` uses its value as `Job.image` instead of `submit::default_image(cfg)`. cfg.master.docker_registry is NOT touched — the master's `check_registry` assertion still computes the expected prefix from cfg, so an override to `docker.io/library/busybox:latest` against a cfg with `docker_registry: master.tailnet:5000` produces a true registry-prefix mismatch. This is the only sane way to drive Case 4 (the stopped-worker registry regression test): rewriting cfg.master.docker_registry would also rewrite `default_image` AND the expected prefix in `check_registry`, leaving nothing to mismatch against — the original Codex adversarial finding. Parallel to slice 5's `OVERMIND_TEST_CMD` / `OVERMIND_ASSERT_NFS_TEST_CMD` escape hatches; not advertised in `--help`; documented only in this spec. Empty / whitespace-only values fall through to `default_image(cfg)` (so `OVERMIND_TEST_IMAGE=""` is identical to unset). |
+| D47 | Heartbeat assertion independence from submit outcome?     | The heartbeat assertion is a *pure DB read* with no dependency on the AMQP round trip — it MUST run regardless of whether `submit_test_job_inner_raw` succeeded, failed, or timed out. If submit fails (worker stopped → queue exists, no consumer → 30 s message TTL → master times out waiting for reply), the `AssertionReport` is built with `submit_error: Some(...)` AND `heartbeat: Some(Err("last_seen_at = Ns ago, > 30s threshold"))` AND `nfs: Some(Err("submit failed; cannot evaluate"))` AND `registry: Some(Err("submit failed; cannot evaluate"))`. The renderer prints BOTH the submit error and the heartbeat failure, so the operator sees the full picture. Without this independence, the formal Phase 1 stopped-worker AC (`FAIL --assert-heartbeat: last_seen_at = ...`) would never fire — the original Codex adversarial finding. NFS and registry remain submit-dependent because they require fields from `JobResult`; their failure when submit failed is reported as "cannot evaluate" rather than left as `None` (silent skip), so operators can distinguish "assertion off" from "assertion couldn't run". |
 
 ## 4. Repository layout (post-Slice-8)
 
@@ -271,69 +273,99 @@ pub struct RegistryEvidence {
 ### 5.4 `submit_with_assertions` entry point
 
 ```rust
+/// Test-only image override. D46.
+const TEST_IMAGE_ENV: &str = "OVERMIND_TEST_IMAGE";
+
+/// Pre-validated invariant: `worker_id` exists in `cfg.workers[]` AND is
+/// enabled. The CLI wrappers (`run_submit_test_job`, `verify_phase_1`)
+/// MUST check this before calling — see D14. Violations cause a panic
+/// in debug builds (`debug_assert!`) and produce a generic submit_error
+/// in release.
 pub async fn submit_with_assertions(
     cfg: &MasterConfig,
     worker_id: &str,
     opts: AssertionOpts,
-    config_path: &std::path::Path,
 ) -> AssertionReport {
-    // 1. Fast-fail on unknown / disabled worker — same as submit_test_job.
-    //    Map to AssertionReport { submit_error: Some(...) } so verify-phase-1
-    //    can render a uniform line.
-    let worker = match cfg.find_worker(worker_id) {
-        None => return submit_error(worker_id, format!("unknown worker-id '{worker_id}' in {}", config_path.display())),
-        Some(w) if !w.enabled => return submit_error(worker_id, format!("worker '{worker_id}' is disabled in {}", config_path.display())),
-        Some(w) => w,
-    };
+    debug_assert!(
+        cfg.find_worker(worker_id).map(|w| w.enabled).unwrap_or(false),
+        "submit_with_assertions called with unvalidated worker_id '{worker_id}' — \
+         CLI wrappers must call cfg.find_worker first (D14)"
+    );
 
-    // 2. Pre-dispatch marker read (if --assert-nfs is enabled).
+    let threshold_secs = cfg.master.heartbeat.as_ref()
+        .map(|h| h.stale_threshold_seconds).unwrap_or(30);
+
+    // 1. Pre-dispatch marker read (if --assert-nfs is enabled).
+    //    Failure to read the local marker is a master-side NFS export
+    //    problem, not a runtime AMQP problem. We still want the
+    //    heartbeat assertion to fire (broker and DB are unrelated to
+    //    the NFS path) — so collect it first, then short-circuit with a
+    //    populated report.
     let marker_pre = if opts.nfs {
         match crate::nfs::read_local_marker(cfg) {
             Ok(s) => Some(s),
-            Err(e) => return submit_error(worker_id, format!("marker missing: {}", e)),
+            Err(e) => {
+                let heartbeat = if opts.heartbeat {
+                    Some(check_heartbeat(cfg, worker_id, threshold_secs).await)
+                } else { None };
+                return AssertionReport {
+                    worker_id: worker_id.to_string(),
+                    round_trip_ms: 0,
+                    heartbeat,
+                    nfs: Some(Err(format!("pre-dispatch marker read failed: {e}"))),
+                    registry: Some(Err("submit not attempted (NFS pre-dispatch failed)".into())),
+                    submit_error: Some(format!("aborted before submit: {e}")),
+                };
+            }
         }
     } else { None };
 
-    // 3. Dispatch the AMQP round trip via the existing slice-2/5 inner.
-    //    `submit_test_job_inner` is lifted to pub(crate) and returns the
-    //    raw JobResult instead of ExitCode so verify can inspect every
-    //    field. The old ExitCode-returning `submit_test_job` wraps the
-    //    raw inner for non-verify callers.
+    // 2. Image resolution: env override (D46) or the cfg-derived default.
+    let image = std::env::var(TEST_IMAGE_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::submit::default_image(cfg));
+
+    // 3. Dispatch the AMQP round trip via the lifted inner.
+    //    `submit_test_job_inner_raw` is the existing `submit_test_job_inner`
+    //    refactored to return `Result<JobResult>` instead of `Result<ExitCode>`.
+    //    The original ExitCode-returning `submit_test_job` is preserved as
+    //    a thin wrapper for legacy callers.
     let start = std::time::Instant::now();
     let raw = crate::submit::submit_test_job_inner_raw(
         worker_id,
         &cfg.master.rabbitmq_url,
-        &crate::submit::default_image(cfg),
+        &image,
         opts.job_assert_nfs(),
     ).await;
-
     let round_trip_ms = start.elapsed().as_millis();
-    let result = match raw {
-        Ok(r) => r,
-        Err(e) => return AssertionReport {
-            worker_id: worker_id.to_string(),
-            round_trip_ms,
-            heartbeat: None, nfs: None, registry: None,
-            submit_error: Some(format!("{e:#}")),
-        },
+
+    // 4. Heartbeat assertion — runs UNCONDITIONALLY when opts.heartbeat
+    //    is on, regardless of submit outcome (D47). Pure DB read; cheap.
+    let heartbeat = if opts.heartbeat {
+        Some(check_heartbeat(cfg, worker_id, threshold_secs).await)
+    } else { None };
+
+    // 5. Branch on submit result. NFS and registry need a JobResult.
+    let (result, submit_error) = match raw {
+        Ok(r) => (Some(r), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
     };
 
-    // 4. Heartbeat assertion (DB read-only) — async; opts.then_some(()) defers the await.
-    let heartbeat = if opts.heartbeat {
-        let threshold = cfg.master.heartbeat.as_ref()
-            .map(|h| h.stale_threshold_seconds).unwrap_or(30);
-        Some(check_heartbeat(cfg, worker_id, threshold).await)
-    } else { None };
+    // 6. NFS assertion (compare pre, post, worker_stdout). Surfaces a
+    //    "cannot evaluate" Err when submit failed — never a silent None.
+    let nfs = match (opts.nfs, &result) {
+        (true, Some(r)) => Some(check_nfs(cfg, marker_pre.expect("opts.nfs ⇒ marker_pre is Some"), r)),
+        (true, None) => Some(Err("submit failed; cannot evaluate".into())),
+        (false, _) => None,
+    };
 
-    // 5. NFS assertion (compare pre, post, worker_stdout). Sync helper.
-    let nfs = if opts.nfs {
-        Some(check_nfs(cfg, marker_pre.unwrap(), &result))
-    } else { None };
-
-    // 6. Registry assertion (prefix match). Sync helper.
-    let registry = if opts.registry {
-        Some(check_registry(&cfg.master.docker_registry, &result))
-    } else { None };
+    // 7. Registry assertion (prefix match). Same shape.
+    let registry = match (opts.registry, &result) {
+        (true, Some(r)) => Some(check_registry(&cfg.master.docker_registry, r)),
+        (true, None) => Some(Err("submit failed; cannot evaluate".into())),
+        (false, _) => None,
+    };
 
     AssertionReport {
         worker_id: worker_id.to_string(),
@@ -341,12 +373,10 @@ pub async fn submit_with_assertions(
         heartbeat,
         nfs,
         registry,
-        submit_error: None,
+        submit_error,
     }
 }
 ```
-
-(Sketch — the `submit_test_job_inner_raw` is the existing `submit_test_job_inner` refactored to return `Result<JobResult>` instead of `Result<ExitCode>`. The Slice-2 ExitCode-returning entry point is preserved as a thin wrapper, for callers that don't need the structured result.)
 
 ### 5.5 Assertion helpers
 
@@ -427,12 +457,15 @@ fn check_registry(
 
 ### 5.6 `verify_phase_1` aggregator
 
+`verify_phase_1` is the exit-2 gate (D14): every worker_id that reaches `submit_with_assertions` has already been confirmed present + enabled. Unknown / disabled IDs short-circuit the whole call to exit 2.
+
 ```rust
 pub async fn verify_phase_1(
     cfg: &MasterConfig,
     requested: &[String],
     config_path: &std::path::Path,
 ) -> std::process::ExitCode {
+    // CLI-layer validation per D14 — exit 2 for any usage/config error.
     let ids: Vec<String> = if requested.is_empty() {
         let xs: Vec<String> = cfg.workers.iter().filter(|w| w.enabled).map(|w| w.id.clone()).collect();
         if xs.is_empty() {
@@ -453,7 +486,7 @@ pub async fn verify_phase_1(
 
     let mut reports = Vec::with_capacity(ids.len());
     for id in &ids {
-        let r = submit_with_assertions(cfg, id, AssertionOpts::default(), config_path).await;
+        let r = submit_with_assertions(cfg, id, AssertionOpts::default()).await;
         render_one(&r);
         reports.push(r);
     }
@@ -515,9 +548,41 @@ enum Commands {
 }
 ```
 
-`run_submit_test_job` builds an `AssertionOpts` from the three bools and calls `verify::submit_with_assertions`; the result is rendered through `verify::render_one` and turned into an ExitCode via `report.passed()`.
+`run_submit_test_job` (a) loads + validates config (exit 2 on parse error — existing behaviour), (b) **calls `cfg.find_worker(worker_id)` and exits 2 with `"unknown worker-id ..."` / `"worker '<id>' is disabled ..."` stderr if the lookup fails or the worker is disabled (D14)**, (c) builds an `AssertionOpts` from the three CLI bools, (d) calls `verify::submit_with_assertions`, (e) renders via `verify::render_one`, (f) returns `ExitCode::SUCCESS` iff `report.passed()`, else `ExitCode::from(1)`. The pre-validation in step (b) is what guarantees the exit-2 contract — without it, the `AssertionReport.submit_error` channel would collapse operator typos into exit 1.
 
-`run_verify_phase_1` is a thin wrapper that initialises tracing + tokio and calls `verify::verify_phase_1`.
+```rust
+fn run_submit_test_job(
+    config_path: &std::path::Path,
+    worker_id: &str,
+    opts: verify::AssertionOpts,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => { let _ = writeln!(io::stderr(), "{e}"); return ExitCode::from(2); }
+    };
+    // D14: CLI-layer exit-2 gate. Must run BEFORE submit_with_assertions.
+    match cfg.find_worker(worker_id) {
+        None => {
+            let _ = writeln!(io::stderr(), "error: unknown worker-id '{worker_id}' in {}", config_path.display());
+            return ExitCode::from(2);
+        }
+        Some(w) if !w.enabled => {
+            let _ = writeln!(io::stderr(), "error: worker '{worker_id}' is disabled in {}", config_path.display());
+            return ExitCode::from(2);
+        }
+        Some(_) => {}
+    }
+    init_tracing();
+    let rt = /* tokio current-thread runtime, as today */;
+    rt.block_on(async move {
+        let report = overmind::verify::submit_with_assertions(&cfg, worker_id, opts).await;
+        overmind::verify::render_one(&report);
+        if report.passed() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    })
+}
+```
+
+`run_verify_phase_1` is a thin wrapper that loads config (exit 2 on parse error), initialises tracing + tokio, and calls `verify::verify_phase_1` (which internally enforces the same exit-2 gate per §5.6).
 
 ### 5.9 `Brainstorming.md` PRD §16 edit (D23)
 
@@ -540,9 +605,9 @@ Mapped to the issue's acceptance criteria:
 | AC | How verified |
 |----|--------------|
 | Healthy cluster → `overmind verify-phase-1` exits 0; per-worker `OK` lines | `slice8_e2e.sh` Case 1 — boot master + 1 worker, wait for first heartbeat (≤ 12 s), run `verify-phase-1`, assert exit 0, stdout contains `OK worker=` and `Phase 1 readiness: 1/1 workers OK`. |
-| Stop worker → `FAIL --assert-heartbeat`, exit 1 | `slice8_e2e.sh` Case 2 — `sudo systemctl stop overmind-worker`, wait > 30 s, run `verify-phase-1`, assert exit 1, stdout contains `FAIL worker=` and `--assert-heartbeat: last_seen_at = ` and a `> 30s threshold` substring. **Note**: the submit step in Case 2 will also error because the worker queue has no consumer — that produces a `submit_error` line, not an assertion line. The Case asserts on both message shapes; the failing assertion the AC names is best surfaced by also running Case 2b which leaves the worker daemon running but kills only its heartbeat task (covered by a unit test rather than e2e, since killing the heartbeat task selectively is not a clean operator action). |
+| Stop worker → `FAIL --assert-heartbeat`, exit 1 | `slice8_e2e.sh` Case 2 — `sudo systemctl stop overmind-worker`, wait `stale_threshold_seconds + reaper_interval_seconds + 2s` (defaults: 37 s; CI-compressed cfg makes it ~5 s), run `verify-phase-1`. Assert exit 1 AND stdout MUST contain ALL of: (a) `FAIL worker=`, (b) `--assert-heartbeat: last_seen_at = ` and `> 30s threshold` (or whatever the configured threshold is), AND (c) a `submit:` line reflecting the AMQP timeout (worker queue exists but has no consumer; messages sit until the 30 s per-message TTL expires). The combined assertion is what makes the AC deterministic: per D47 the heartbeat assertion runs independently of submit outcome, so both failure channels surface in one verify run. Without D47, the submit failure would mask the heartbeat failure and this AC would be unverifiable from `verify-phase-1` output. |
 | Edit `/srv/overmind/test-marker.txt` mid-flight → `FAIL --assert-nfs`, exit 1 | `slice8_e2e.sh` Case 3 — set `OVERMIND_ASSERT_NFS_TEST_CMD=["sh","-c","sleep 5; cat /mnt/overmind/test-marker.txt"]` (slice-5 escape hatch — D38), launch `verify-phase-1 worker-01 &`, sleep 1, root-`echo "tampered" > /srv/overmind/test-marker.txt`, wait. Assert exit 1 and stdout `--assert-nfs: marker changed mid-flight`. After the test, `overmind reset-nfs-marker` restores the file. |
-| Push worker at `docker.io/library/busybox:latest` → `FAIL --assert-registry`, exit 1 | `slice8_e2e.sh` Case 4 — temporarily override `cfg.master.docker_registry` to `docker.io/library` (or write a test config that does), `docker pull docker.io/library/busybox:latest` on the worker, run `verify-phase-1`, assert exit 1 and stdout `--assert-registry: image_pulled = docker.io/library/busybox:latest, expected prefix master.tailnet:5000/`. The case asserts on the substring `expected prefix` to avoid coupling on the operator's actual registry host. |
+| Worker pulls `docker.io/library/busybox:latest` → `FAIL --assert-registry`, exit 1 | `slice8_e2e.sh` Case 4 — leave `cfg.master.docker_registry` untouched (so the master's expected prefix stays at the configured private-registry host, e.g. `master.tailnet:5000`). Drive a real mismatch via the D46 escape hatch: `sudo -u overmind OVERMIND_TEST_IMAGE=docker.io/library/busybox:latest overmind verify-phase-1 worker-01`. The master publishes `Job.image = docker.io/library/busybox:latest`; the worker pulls it from Docker Hub (workers can reach the public internet in the test environment — this is the regression case the AC exists to catch), runs the slice-5 `cat /mnt/overmind/test-marker.txt` cmd (busybox has `cat`), and echoes `image_pulled = docker.io/library/busybox:latest` back. Master's `check_registry` compares against the unchanged `cfg.master.docker_registry`, producing FAIL with `--assert-registry: image_pulled = docker.io/library/busybox:latest, expected prefix <configured-host>/`. Assert exit 1 and stdout substring `--assert-registry: image_pulled = docker.io/library/busybox:latest, expected prefix ` (asserting on the *prefix* of the expected-prefix message avoids coupling the test to the operator's actual registry host). The two other assertions (`--assert-heartbeat`, `--assert-nfs`) pass in this case — the worker is healthy and busybox can read the marker file. The `nfs_marker=match` substring in the OK section of the per-worker line confirms the registry-only nature of the failure. **Pre-condition for the test environment**: the worker's `daemon.json` must allow pulls from Docker Hub (default behaviour; not modified by slice-6 installer). |
 | `--no-assert-*` reproduces slice-2 tracer behavior exactly | `slice8_e2e.sh` Case 5 — capture the broker-side `worker.<id>` queue body via a transient eavesdropper consumer; run `overmind submit-test-job worker-01 --no-assert-heartbeat --no-assert-nfs --no-assert-registry` and a control `overmind submit-test-job worker-01` against a slice-2-pinned binary (or against the same binary with an env that disables slice-8 paths); assert byte-equal payloads. |
 | `Brainstorming.md` PRD §16 mentions `overmind verify-phase-1` | `tests/docs.rs::brainstorming_phase_1_references_verify` — opens `Brainstorming.md`, finds the "Phase 1 — Cluster Foundation" section, asserts the regex `overmind\s+verify-phase-1` appears between that heading and the next `### ` heading. Catches accidental regressions if a future slice rewrites that section. |
 
@@ -552,6 +617,14 @@ Unit tests in `crates/master/tests/verify.rs`:
 - `passed_when_all_skipped` — `AssertionReport { heartbeat: None, nfs: None, registry: None, submit_error: None, ... }` returns `passed() == true`. Used by Slice-2 wire-parity Case 5.
 - `passed_when_all_pass` — three `Some(Ok(_))` evidences → `passed() == true`.
 - `passed_false_on_single_fail` — one `Some(Err(_))` → `passed() == false`.
+- `passed_false_when_submit_error_and_heartbeat_ok` — D47 invariant: `submit_error: Some(...)` + `heartbeat: Some(Ok(_))` + `nfs: Some(Err("cannot evaluate"))` + `registry: Some(Err("cannot evaluate"))` → `passed() == false`, but the report carries fresh-heartbeat evidence. The renderer test below asserts both channels appear in stdout.
+- `submit_error_does_not_suppress_heartbeat_field` — call `submit_with_assertions` against a worker_id whose AMQP submit will fail (mock the inner to return `Err`), with `opts.heartbeat = true` and a fixture DB row that is fresh. Assert `report.submit_error.is_some()` AND `report.heartbeat == Some(Ok(_))`. This is the D47 + Codex-finding regression guard at the integration level (still no real broker — the test mocks `submit_test_job_inner_raw`).
+- `submit_error_and_stale_heartbeat_both_surface` — same as above but DB row is older than threshold. Assert `report.submit_error.is_some()` AND `report.heartbeat == Some(Err(_))` matching `> Ns threshold`. This is the exact slice8_e2e Case 2 invariant at the unit-test layer.
+- `render_one_prints_submit_then_heartbeat` — feed `render_one` an `AssertionReport` with both submit_error and a heartbeat Err; capture stdout; assert both `submit:` and `--assert-heartbeat:` lines appear, in that order (D13).
+- `render_one_prints_cannot_evaluate_for_nfs_and_registry_when_submit_failed` — feed a report with `submit_error: Some(...)` + `nfs: Some(Err("submit failed; cannot evaluate"))` + `registry: Some(Err("submit failed; cannot evaluate"))`. Assert both lines render with the `cannot evaluate` literal (D13 wording is operator-facing and tested).
+- `test_image_env_overrides_default_image` — set `OVERMIND_TEST_IMAGE=foo/bar:latest` in the test's env, mock `submit_test_job_inner_raw` to capture its `image` arg, call `submit_with_assertions`. Assert the captured image is `foo/bar:latest`, not `<registry>/overmind/tracer:latest`. D46.
+- `test_image_env_empty_falls_through` — set `OVERMIND_TEST_IMAGE=` (empty) and `OVERMIND_TEST_IMAGE="   "` (whitespace); assert the captured image is the cfg-derived default in both cases.
+- `nfs_pre_dispatch_failure_short_circuits_submit_but_runs_heartbeat` — point cfg.master.nfs_export at a tempdir that does NOT contain the marker file; opts.nfs = true, opts.heartbeat = true with a fresh DB row. Assert `report.submit_error.is_some()`, `report.nfs == Some(Err(...))` with `pre-dispatch marker read failed` substring, `report.heartbeat == Some(Ok(_))`, AND the mock for `submit_test_job_inner_raw` was NOT called (no AMQP attempt when the master can't even read its own marker).
 - `check_heartbeat_fresh_passes` — write a fixture row with `last_seen_at = now`, `stale = 0`; assert PASS.
 - `check_heartbeat_stale_flag_fails` — fixture with `stale = 1`; assert FAIL with `stale flag set` substring.
 - `check_heartbeat_age_threshold_fails` — fixture with `last_seen_at = now - 60s`, `stale = 0`; assert FAIL with `> 30s threshold` substring.
@@ -573,13 +646,16 @@ Unit tests in `crates/master/tests/verify.rs`:
 
 - `verify_phase_1_help_text` — `cargo run -- verify-phase-1 --help` exits 0, stdout contains "Phase 1 exit criterion".
 - `verify_phase_1_unknown_worker_exits_2` — `verify-phase-1 nonexistent-worker` with a known-good config exits 2 and stderr contains `unknown worker-id`.
+- `verify_phase_1_disabled_worker_exits_2` — `verify-phase-1 worker-01` against a config where `worker-01.enabled = false` exits 2 and stderr contains `is disabled`. D14 regression guard: confirms the gate runs at the CLI wrapper, not inside `submit_with_assertions`.
 - `verify_phase_1_empty_cluster_exits_2` — config with `workers: []`, `verify-phase-1` exits 2 with `no enabled workers` stderr.
+- `submit_test_job_unknown_worker_exits_2` — `submit-test-job nonexistent-worker` exits 2 (NOT 1). Confirms the wrapper's pre-validation per D14; without it, the call would reach `submit_with_assertions`, fail in submit, and exit 1.
+- `submit_test_job_disabled_worker_exits_2` — same shape against a disabled worker. Same D14 regression guard.
 - `submit_test_job_no_assertions_matches_slice2` — invoking with all three `--no-assert-*` performs no DB lookup and no post-completion marker re-read (asserted by the absence of those traces in stderr; tracing target probes are stable across slices).
 
 ## 7. Risks / open questions
 
 - **R1 — `--assert-nfs` is not safe to run concurrently against the same master.** Two `submit-test-job --assert-nfs` calls in flight at the same wall-clock time will each read marker_pre, race against each other's marker_post re-read, and may FAIL each other deterministically. This is acceptable in Phase 1 (no operator runs verify concurrently) and matches Slice 5's existing implicit assumption. A future "lockfile around marker read/write" can fix it if it ever becomes a problem; out of scope here.
-- **R2 — Master daemon down during verify.** The AMQP submit step times out at 30 s per worker; `verify-phase-1` against N workers with the daemon down takes ~30N seconds before exiting 1. Operator-friendly behaviour would be a fast-fail on the first connection error (subsequent workers can't possibly succeed if the broker is unreachable). Deliberately deferred to keep Slice 8's logic simple — every worker round-trip is independent.
+- **R2 — Master daemon down during verify.** The AMQP submit step times out at 30 s per worker; `verify-phase-1` against N workers with the daemon down takes ~30N seconds before exiting 1. Operator-friendly behaviour would be a fast-fail on the first connection error (subsequent workers can't possibly succeed if the broker is unreachable). Deliberately deferred to keep Slice 8's logic simple — every worker round-trip is independent. **Note**: the slice-8 D47 invariant (heartbeat assertion runs independently of submit outcome) means that even with the daemon down, every worker gets a heartbeat verdict — the worst-case 30 s/worker wait IS work, not just dead time, because the operator gets `--assert-heartbeat` evidence for free at the end of each timeout.
 - **R3 — Marker mid-flight detection requires the test to keep the container running long enough for the operator-edit race.** Slice 5 already shipped `OVERMIND_ASSERT_NFS_TEST_CMD` for this exact purpose (long-running `cat` with sleep). The Case 3 e2e reuses that escape hatch.
 - **R4 — `image_pulled` is whatever the worker passed to `docker create`, not what registry actually served.** A misconfigured worker running a local mirror could lie about the image source. Phase 1 trusts the worker; Phase 2 may add image-digest verification against the registry's HTTP API, out of scope.
 - **R5 — clap's `ArgAction::SetFalse` interaction with `default_value_t = true`.** Verified locally that clap 4 accepts this pattern (flag appearance flips to false; absence keeps default true). The tests/cli.rs `verify_phase_1_help_text` plus a presence/absence test in tests/cli.rs codifies the behaviour.

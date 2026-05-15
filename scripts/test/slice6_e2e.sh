@@ -151,3 +151,59 @@ sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
 sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 \
   || fail "Case 1: submit-test-job --assert-nfs returned non-zero"
 ok "Case 1 (happy path)"
+
+log "Case 2: daemon.json idempotency — re-bootstrap does not restart docker"
+
+# Capture the pre-state on the worker.
+pre_sha=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  sudo sha256sum /etc/docker/daemon.json | awk '{print $1}')
+pre_start=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  sudo systemctl show docker --property=ActiveEnterTimestamp --value)
+
+# Re-run bootstrap (no actual config drift — same config that produced
+# the daemon.json we captured above).
+sudo -u overmind "$OVERMIND_BIN" --config "$CFG" bootstrap-worker worker-01 \
+  || fail "Case 2: re-bootstrap returned non-zero"
+
+post_sha=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  sudo sha256sum /etc/docker/daemon.json | awk '{print $1}')
+post_start=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  sudo systemctl show docker --property=ActiveEnterTimestamp --value)
+
+[[ "$pre_sha" == "$post_sha" ]] \
+  || fail "Case 2: daemon.json SHA changed across no-op bootstrap (pre=$pre_sha post=$post_sha)"
+[[ "$pre_start" == "$post_start" ]] \
+  || fail "Case 2: docker.service was restarted across no-op bootstrap (pre=$pre_start post=$post_start)"
+ok "Case 2 (daemon.json idempotency)"
+
+log "Case 3: registry persists across master daemon restart"
+
+# Stop the running daemon cleanly.
+kill -TERM "$MASTER_PID"
+wait "$MASTER_PID" 2>/dev/null || true
+# Container should be gone (Task 6 stops + removes on SIGTERM).
+sudo -u overmind docker ps -a --filter name=overmind-registry --format '{{.Status}}' \
+  | grep -q . \
+  && fail "Case 3 (pre-restart): overmind-registry container should be gone after SIGTERM"
+
+# Respawn the daemon. Per spec D3, the data dir persists, so the
+# overmind/tracer image must still be in the registry catalog
+# without a re-push.
+sudo -u overmind "$OVERMIND_BIN" --config "$CFG" master &
+MASTER_PID=$!
+for _ in $(seq 1 30); do
+  curl -fsS -o /dev/null http://localhost:5000/v2/_catalog 2>/dev/null && break
+  sleep 1
+done
+curl -fsS -o /dev/null http://localhost:5000/v2/_catalog 2>/dev/null \
+  || fail "Case 3: registry never came back after daemon respawn"
+
+# The image must still be there — without us pushing again.
+curl -fsS http://localhost:5000/v2/_catalog | jq -r '.repositories[]' | grep -qx 'overmind/tracer' \
+  || fail "Case 3: tracer image lost across daemon restart (catalog: $(curl -fsS http://localhost:5000/v2/_catalog))"
+
+# And the worker can pull it (proves the image bytes really survived).
+sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
+  sudo -u overmind docker pull "$GATEWAY:5000/overmind/tracer:latest" \
+  || fail "Case 3: worker pull failed after daemon restart"
+ok "Case 3 (persistence)"

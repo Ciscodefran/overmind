@@ -181,8 +181,15 @@ step_03_7_docker_daemon_json() {
   else
     current='{}'
   fi
-  # Merge: preserve any other operator dockerd keys (storage-driver, etc.).
-  desired=$(printf '%s' "$current" | jq --arg r "$DOCKER_REGISTRY" '."insecure-registries" = [$r]')
+  # Merge: preserve any other operator dockerd keys (storage-driver,
+  # etc.) AND preserve any pre-existing entries in `insecure-registries`
+  # (per Codex PR review high finding #2). The previous implementation
+  # replaced the whole array, silently breaking workers that already
+  # trusted another internal registry. `unique` keeps the array
+  # de-duplicated when this step runs more than once with the same
+  # value.
+  desired=$(printf '%s' "$current" | jq --arg r "$DOCKER_REGISTRY" \
+    '."insecure-registries" = ((."insecure-registries" // []) + [$r] | unique)')
   current_sha=$(printf '%s' "$current" | sha256sum | awk '{print $1}')
   desired_sha=$(printf '%s' "$desired" | sha256sum | awk '{print $1}')
 

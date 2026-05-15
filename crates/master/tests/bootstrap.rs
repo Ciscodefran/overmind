@@ -154,6 +154,19 @@ fn worker_bootstrap_has_daemon_json_step() {
         body.contains("systemctl restart docker.service"),
         "step must restart docker.service on change"
     );
+    // Codex PR review high finding #2: the jq expression must MERGE
+    // with the existing array, not replace it. Workers that already
+    // trust another internal registry must keep that trust after
+    // bootstrap; re-runs must be idempotent (unique de-dupes).
+    assert!(
+        body.contains("(.\"insecure-registries\" // []) + [$r] | unique"),
+        "step must merge into existing insecure-registries and de-dup, not replace"
+    );
+    // And the replace-style assignment must be GONE.
+    assert!(
+        !body.contains("\"insecure-registries\" = [$r]"),
+        "the replace-style `[$r]` assignment was a clobber bug; it must not return"
+    );
 }
 
 /// Slice 6: the call to `run_remote_script` must pass

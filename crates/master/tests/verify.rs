@@ -521,3 +521,108 @@ async fn submit_with_assertions_nfs_pre_dispatch_failure_short_circuits_submit()
     let hb = report.heartbeat.unwrap();
     assert!(hb.is_ok(), "heartbeat must run independently of NFS pre-dispatch (D47)");
 }
+
+// -- T10: verify_phase_1 aggregator + renderers ------------------------------
+
+fn ok_evidence() -> AssertionReport {
+    AssertionReport {
+        worker_id: "w1".into(),
+        round_trip_ms: 42,
+        heartbeat: Some(Ok(HeartbeatEvidence { age_secs: 3, stale: false })),
+        nfs: Some(Ok(NfsEvidence {
+            marker_pre: "x".into(), marker_post: "x".into(), worker_stdout: "x".into(),
+        })),
+        registry: Some(Ok(RegistryEvidence {
+            image_pulled: "r/i:t".into(), expected_prefix: "r/".into(),
+        })),
+        submit_error: None,
+    }
+}
+
+#[test]
+fn render_one_ok_line_contains_all_keys() {
+    let s = overmind::verify::render_one_to_string(&ok_evidence());
+    assert!(s.starts_with("OK worker=w1"), "got: {s}");
+    assert!(s.contains("round_trip=42ms"), "got: {s}");
+    assert!(s.contains("heartbeat_age=3s"), "got: {s}");
+    assert!(s.contains("nfs_marker=match"), "got: {s}");
+    // expected_prefix has trailing slash; render trims it for the OK line.
+    assert!(s.contains("registry=r"), "got: {s}");
+}
+
+#[test]
+fn render_one_skipped_assertions_render_as_skip() {
+    let mut r = ok_evidence();
+    r.heartbeat = None;
+    r.nfs = None;
+    r.registry = None;
+    let s = overmind::verify::render_one_to_string(&r);
+    assert!(s.contains("heartbeat=skip"), "got: {s}");
+    assert!(s.contains("nfs_marker=skip"), "got: {s}");
+    assert!(s.contains("registry=skip"), "got: {s}");
+}
+
+#[test]
+fn render_one_failure_includes_submit_and_heartbeat_lines_in_order() {
+    // D13: submit_error printed before assertion failures.
+    let r = AssertionReport {
+        worker_id: "w1".into(),
+        round_trip_ms: 30000,
+        heartbeat: Some(Err("last_seen_at = 47s ago, > 30s threshold".into())),
+        nfs: Some(Err("submit failed; cannot evaluate".into())),
+        registry: Some(Err("submit failed; cannot evaluate".into())),
+        submit_error: Some("timed out after 30s waiting for worker-w1".into()),
+    };
+    let s = overmind::verify::render_one_to_string(&r);
+    assert!(s.contains("FAIL worker=w1"), "got: {s}");
+    let submit_idx = s.find("submit:").expect("submit line");
+    let hb_idx = s.find("--assert-heartbeat:").expect("heartbeat line");
+    assert!(submit_idx < hb_idx, "submit must appear before heartbeat in output");
+    assert!(s.contains("> 30s threshold"), "got: {s}");
+    assert!(s.contains("--assert-nfs: submit failed; cannot evaluate"));
+    assert!(s.contains("--assert-registry: submit failed; cannot evaluate"));
+}
+
+#[test]
+fn render_aggregate_all_pass() {
+    let s = overmind::verify::render_aggregate_to_string(&[ok_evidence()]);
+    assert_eq!(s.trim(), "Phase 1 readiness: 1/1 workers OK");
+}
+
+#[test]
+fn render_aggregate_partial_fail_names_failed_workers() {
+    let mut bad = ok_evidence();
+    bad.worker_id = "w2".into();
+    bad.heartbeat = Some(Err("stale".into()));
+    bad.registry = Some(Err("prefix".into()));
+    let s = overmind::verify::render_aggregate_to_string(&[ok_evidence(), bad]);
+    assert!(s.contains("1/2 workers OK"), "got: {s}");
+    assert!(s.contains("failed: w2(heartbeat,registry)") ||
+            s.contains("failed: w2(heartbeat, registry)"), "got: {s}");
+}
+
+#[tokio::test]
+async fn verify_phase_1_unknown_worker_in_args_exits_2() {
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+    let code = overmind::verify::verify_phase_1(
+        &cfg, &["ghost".to_string()], std::path::Path::new("/etc/overmind/config.yaml")).await;
+    // ExitCode doesn't expose its inner value cleanly; use Debug repr.
+    let repr = format!("{code:?}");
+    assert!(repr.contains("2"), "expected exit code 2, got {repr}");
+}
+
+#[tokio::test]
+async fn verify_phase_1_empty_cluster_exits_2() {
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    let mut cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+    cfg.workers.clear();
+    let code = overmind::verify::verify_phase_1(
+        &cfg, &[], std::path::Path::new("/etc/overmind/config.yaml")).await;
+    let repr = format!("{code:?}");
+    assert!(repr.contains("2"), "expected exit code 2, got {repr}");
+}

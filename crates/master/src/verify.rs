@@ -324,3 +324,152 @@ pub async fn submit_with_assertions(
         submit_error,
     }
 }
+
+use std::fmt::Write as _;
+
+/// Render a single `AssertionReport` to a multi-line String.
+///
+/// On success: a single-line `OK worker=<id> round_trip=<N>ms` followed by
+/// one space-prefixed `<channel>=<value>` pair per assertion (skipped
+/// assertions render as `<channel>=skip`). The registry value trims the
+/// trailing `/` from `expected_prefix` (D12).
+///
+/// On failure: a `FAIL worker=<id>\n` lead followed by one indented
+/// `  <channel>: <evidence>` line per failing channel. Order is submit,
+/// heartbeat, nfs, registry (D13).
+pub fn render_one_to_string(r: &AssertionReport) -> String {
+    let mut out = String::new();
+    if r.passed() {
+        let _ = write!(out, "OK worker={} round_trip={}ms", r.worker_id, r.round_trip_ms);
+        let hb = match &r.heartbeat {
+            Some(Ok(e)) => format!(" heartbeat_age={}s", e.age_secs),
+            Some(Err(_)) => unreachable!("passed() implies no Err"),
+            None => " heartbeat=skip".to_string(),
+        };
+        let nfs = match &r.nfs {
+            Some(Ok(_)) => " nfs_marker=match".to_string(),
+            Some(Err(_)) => unreachable!("passed() implies no Err"),
+            None => " nfs_marker=skip".to_string(),
+        };
+        let reg = match &r.registry {
+            Some(Ok(e)) => format!(
+                " registry={}",
+                e.expected_prefix.trim_end_matches('/')
+            ),
+            Some(Err(_)) => unreachable!("passed() implies no Err"),
+            None => " registry=skip".to_string(),
+        };
+        out.push_str(&hb);
+        out.push_str(&nfs);
+        out.push_str(&reg);
+    } else {
+        let _ = writeln!(out, "FAIL worker={}", r.worker_id);
+        if let Some(e) = &r.submit_error {
+            let _ = writeln!(out, "  submit: {e}");
+        }
+        if let Some(Err(e)) = &r.heartbeat {
+            let _ = writeln!(out, "  --assert-heartbeat: {e}");
+        }
+        if let Some(Err(e)) = &r.nfs {
+            let _ = writeln!(out, "  --assert-nfs: {e}");
+        }
+        if let Some(Err(e)) = &r.registry {
+            let _ = writeln!(out, "  --assert-registry: {e}");
+        }
+    }
+    out
+}
+
+/// Print `render_one_to_string(r)` to stdout.
+pub fn render_one(r: &AssertionReport) {
+    println!("{}", render_one_to_string(r));
+}
+
+/// Render the aggregate readiness line for a slice of `AssertionReport`s.
+///
+/// All pass: `Phase 1 readiness: <P>/<N> workers OK`.
+/// Partial fail: `Phase 1 readiness: <P>/<N> workers OK; failed: <id>(<reasons>)[,...]`
+/// where `<reasons>` is a comma-joined subset of `{submit, heartbeat, nfs,
+/// registry}` in that order (D33).
+pub fn render_aggregate_to_string(reports: &[AssertionReport]) -> String {
+    let total = reports.len();
+    let passed = reports.iter().filter(|r| r.passed()).count();
+    if passed == total {
+        return format!("Phase 1 readiness: {passed}/{total} workers OK");
+    }
+    let mut failed_summary = String::new();
+    for r in reports.iter().filter(|r| !r.passed()) {
+        let mut reasons: Vec<&str> = Vec::new();
+        if r.submit_error.is_some() { reasons.push("submit"); }
+        if matches!(r.heartbeat, Some(Err(_))) { reasons.push("heartbeat"); }
+        if matches!(r.nfs, Some(Err(_))) { reasons.push("nfs"); }
+        if matches!(r.registry, Some(Err(_))) { reasons.push("registry"); }
+        if !failed_summary.is_empty() { failed_summary.push(','); }
+        let _ = write!(failed_summary, "{}({})", r.worker_id, reasons.join(","));
+    }
+    format!("Phase 1 readiness: {passed}/{total} workers OK; failed: {failed_summary}")
+}
+
+/// Print `render_aggregate_to_string(reports)` to stdout.
+pub fn render_aggregate(reports: &[AssertionReport]) {
+    println!("{}", render_aggregate_to_string(reports));
+}
+
+/// Run `submit_with_assertions` against each enabled (or each requested)
+/// worker sequentially, printing per-worker `render_one` lines as we go,
+/// then the aggregate `render_aggregate` line, then return the Phase 1
+/// exit code.
+///
+/// Exit codes (D11, D14):
+/// - `ExitCode::SUCCESS` (0) iff every report `passed()`.
+/// - `ExitCode::from(1)` if any worker's report failed.
+/// - `ExitCode::from(2)` for usage/config errors (unknown worker_id,
+///   disabled worker, empty enabled-worker list). These print
+///   `error: ...` to stderr and short-circuit before any AMQP work.
+///
+/// The exit-2 gate is enforced HERE rather than inside
+/// `submit_with_assertions` so the assertion path can trust its inputs
+/// (T9's `debug_assert!`).
+pub async fn verify_phase_1(
+    cfg: &MasterConfig,
+    requested: &[String],
+    config_path: &std::path::Path,
+) -> std::process::ExitCode {
+    let ids: Vec<String> = if requested.is_empty() {
+        let xs: Vec<String> = cfg.workers.iter().filter(|w| w.enabled).map(|w| w.id.clone()).collect();
+        if xs.is_empty() {
+            eprintln!("error: no enabled workers in {}", config_path.display());
+            return std::process::ExitCode::from(2);
+        }
+        xs
+    } else {
+        for r in requested {
+            match cfg.find_worker(r) {
+                None => {
+                    eprintln!("error: unknown worker-id '{r}' in {}", config_path.display());
+                    return std::process::ExitCode::from(2);
+                }
+                Some(w) if !w.enabled => {
+                    eprintln!("error: worker '{r}' is disabled in {}", config_path.display());
+                    return std::process::ExitCode::from(2);
+                }
+                Some(_) => {}
+            }
+        }
+        requested.to_vec()
+    };
+
+    let mut reports = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let r = submit_with_assertions(cfg, id, AssertionOpts::default()).await;
+        render_one(&r);
+        reports.push(r);
+    }
+    render_aggregate(&reports);
+
+    if reports.iter().all(|r| r.passed()) {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::from(1)
+    }
+}

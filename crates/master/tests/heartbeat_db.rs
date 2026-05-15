@@ -250,3 +250,61 @@ async fn list_workers_returns_rows_ordered_by_id() {
     let ids: Vec<String> = s.list_workers().await.unwrap().into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec!["worker-01", "worker-02", "worker-03"]);
 }
+
+#[tokio::test]
+async fn mark_stale_flags_old_rows() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    // 60s ago is older than the 30s threshold → should become stale.
+    let ts_old = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    s.upsert_worker("worker-old", "{}", &ts_old).await.unwrap();
+    let n = s.mark_stale(30).await.unwrap();
+    assert!(n >= 1, "at least one row updated, got {n}");
+    let rows = s.list_workers().await.unwrap();
+    assert!(rows[0].stale, "old row marked stale");
+}
+
+#[tokio::test]
+async fn mark_stale_clears_flag_on_fresh_rows() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    // Manually insert an already-stale fresh row to prove the reaper
+    // un-flips it. (upsert_worker would have set stale=0 itself.)
+    let ts_fresh = chrono::Utc::now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    {
+        let conn = rusqlite::Connection::open(
+            overmind::state::resolve_sqlite_path(&url).unwrap(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workers (id, last_seen_at, last_payload, stale)
+             VALUES (?1, ?2, '{}', 1)",
+            rusqlite::params!["worker-fresh", &ts_fresh],
+        )
+        .unwrap();
+    }
+    s.mark_stale(30).await.unwrap();
+    let rows = s.list_workers().await.unwrap();
+    let fresh = rows.iter().find(|r| r.id == "worker-fresh").unwrap();
+    assert!(!fresh.stale, "fresh row un-flipped from stale");
+}
+
+#[tokio::test]
+async fn mark_stale_flips_in_both_directions() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    let ts_old = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts_new = chrono::Utc::now()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    s.upsert_worker("w-old", "{}", &ts_old).await.unwrap();
+    s.upsert_worker("w-new", "{}", &ts_new).await.unwrap();
+    s.mark_stale(30).await.unwrap();
+    let rows = s.list_workers().await.unwrap();
+    let map: std::collections::HashMap<String, bool> =
+        rows.into_iter().map(|r| (r.id, r.stale)).collect();
+    assert_eq!(map["w-old"], true, "old marked stale");
+    assert_eq!(map["w-new"], false, "new stays fresh");
+}

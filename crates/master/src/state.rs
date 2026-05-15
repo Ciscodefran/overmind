@@ -238,6 +238,35 @@ impl StateStore {
         .context("spawn_blocking upsert")?
     }
 
+    /// Single-statement reaper: set `stale=1` where `last_seen_at` is
+    /// older than `threshold_secs` ago, `stale=0` otherwise. Returns
+    /// the row count touched (the same for every call once rows exist).
+    ///
+    /// SQL: relies on SQLite's `strftime('%s', ts)` semantics, which
+    /// parse RFC3339 strings produced by `chrono::DateTime::to_rfc3339_opts`.
+    pub async fn mark_stale(&self, threshold_secs: u64) -> Result<usize> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let modifier = format!("-{threshold_secs} seconds");
+        tokio::task::spawn_blocking(move || -> Result<usize> {
+            let conn = pool.blocking_lock();
+            let n = conn
+                .execute(
+                    "UPDATE workers SET stale = CASE
+                        WHEN strftime('%s', last_seen_at)
+                           < strftime('%s', 'now', ?1)
+                        THEN 1 ELSE 0 END",
+                    params![modifier],
+                )
+                .with_context(|| {
+                    format!("mark_stale (threshold {threshold_secs}s)")
+                })?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking mark_stale")?
+    }
+
     pub async fn list_workers(&self) -> Result<Vec<WorkerRow>> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<WorkerRow>> {

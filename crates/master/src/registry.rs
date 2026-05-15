@@ -36,6 +36,165 @@ pub const REGISTRY_CONTAINER_PORT: &str = "5000/tcp";
 /// the systemd unit's `TimeoutStopSec=30s`.
 pub const STOP_TIMEOUT_SECS: i64 = 10;
 
+use anyhow::{Context, Result};
+use bollard::container::{
+    Config, CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
+    StopContainerOptions,
+};
+use bollard::image::CreateImageOptions;
+use bollard::models::{HostConfig, Mount, MountTypeEnum, PortBinding};
+use bollard::Docker;
+use futures_util::StreamExt;
+use std::collections::HashMap;
+
+/// Idempotent. After this returns `Ok`, the `overmind-registry` container
+/// is running on `0.0.0.0:REGISTRY_HOST_PORT` with the data bind mount
+/// in place. Three states are handled:
+///   - missing → pull (if needed) → create → start
+///   - present + stopped → start
+///   - present + running → no-op
+pub async fn ensure_running(docker: &Docker) -> Result<()> {
+    match docker.inspect_container(CONTAINER_NAME, None).await {
+        Ok(info) => {
+            let running = info.state.and_then(|s| s.running).unwrap_or(false);
+            if running {
+                tracing::info!("overmind-registry already running");
+                return Ok(());
+            }
+            tracing::info!("overmind-registry exists but stopped; starting");
+            docker
+                .start_container::<String>(CONTAINER_NAME, None::<StartContainerOptions<String>>)
+                .await
+                .context("starting existing overmind-registry")?;
+            Ok(())
+        }
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => create_and_start(docker).await,
+        Err(e) => Err(e).context("inspecting overmind-registry"),
+    }
+}
+
+async fn create_and_start(docker: &Docker) -> Result<()> {
+    pull_if_missing(docker, REGISTRY_IMAGE).await?;
+
+    let host_config = HostConfig {
+        port_bindings: Some(
+            [(
+                REGISTRY_CONTAINER_PORT.to_string(),
+                Some(vec![PortBinding {
+                    host_ip: Some("0.0.0.0".to_string()),
+                    host_port: Some(REGISTRY_HOST_PORT.to_string()),
+                }]),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+        mounts: Some(vec![Mount {
+            target: Some(REGISTRY_DATA_CONTAINER_PATH.to_string()),
+            source: Some(REGISTRY_DATA_HOST_PATH.to_string()),
+            typ: Some(MountTypeEnum::BIND),
+            read_only: Some(false),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+
+    // D25: declare ExposedPorts in addition to PortBindings. The Docker
+    // API ties bindings to declared exposed ports; relying on the
+    // image's baked EXPOSE is fragile (codex P2 review finding).
+    let exposed_ports: HashMap<String, HashMap<(), ()>> =
+        [(REGISTRY_CONTAINER_PORT.to_string(), HashMap::new())]
+            .into_iter()
+            .collect();
+
+    let config = Config::<String> {
+        image: Some(REGISTRY_IMAGE.to_string()),
+        exposed_ports: Some(exposed_ports),
+        host_config: Some(host_config),
+        ..Default::default()
+    };
+
+    docker
+        .create_container::<String, String>(
+            Some(CreateContainerOptions {
+                name: CONTAINER_NAME.to_string(),
+                platform: None,
+            }),
+            config,
+        )
+        .await
+        .context("creating overmind-registry")?;
+    docker
+        .start_container::<String>(CONTAINER_NAME, None::<StartContainerOptions<String>>)
+        .await
+        .context("starting overmind-registry")?;
+    tracing::info!("overmind-registry created and started");
+    Ok(())
+}
+
+async fn pull_if_missing(docker: &Docker, image: &str) -> Result<()> {
+    if docker.inspect_image(image).await.is_ok() {
+        return Ok(());
+    }
+    tracing::info!("pulling {image}");
+    let opts = CreateImageOptions {
+        from_image: image.to_string(),
+        ..Default::default()
+    };
+    let mut stream = docker.create_image(Some(opts), None, None);
+    while let Some(chunk) = stream.next().await {
+        chunk.with_context(|| format!("pulling {image}"))?;
+    }
+    Ok(())
+}
+
+/// Best-effort cleanup. Errors are logged and swallowed so the daemon's
+/// SIGTERM path is never blocked by docker engine misbehaviour. Handles
+/// `304 Not Modified` (already stopped) and `404 Not Found` (already
+/// gone) as benign — both can happen on a normal shutdown.
+pub async fn stop_and_remove(docker: &Docker) {
+    if let Err(e) = docker
+        .stop_container(
+            CONTAINER_NAME,
+            Some(StopContainerOptions { t: STOP_TIMEOUT_SECS }),
+        )
+        .await
+    {
+        let benign = matches!(
+            &e,
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 304 | 404,
+                ..
+            }
+        );
+        if !benign {
+            tracing::warn!("stopping overmind-registry: {e:#}");
+        }
+    }
+    if let Err(e) = docker
+        .remove_container(
+            CONTAINER_NAME,
+            Some(RemoveContainerOptions {
+                force: false,
+                ..Default::default()
+            }),
+        )
+        .await
+    {
+        let benign = matches!(
+            &e,
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            }
+        );
+        if !benign {
+            tracing::warn!("removing overmind-registry: {e:#}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

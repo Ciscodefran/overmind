@@ -138,11 +138,17 @@ impl DockerSpawner {
     /// container, captures stdout up to `MAX_STDOUT_BYTES` and drops
     /// `auto_remove` so attach can drain without racing the engine's
     /// remove. The container is removed (force=true) after wait returns.
+    ///
+    /// `id_tx` is a `watch::Sender<Option<String>>` that the caller can
+    /// also peek from. We update it to `Some(id)` as soon as the
+    /// container exists, so a caller watching from an outer timeout can
+    /// still recover the id to issue best-effort kill + remove cleanup
+    /// after this future is dropped.
     pub async fn run_with_assertions<F>(
         &self,
         image: &str,
         cmd: &[String],
-        id_tx: tokio::sync::oneshot::Sender<String>,
+        id_tx: tokio::sync::watch::Sender<Option<String>>,
         on_started: F,
     ) -> Result<ContainerWithStdout>
     where
@@ -176,7 +182,7 @@ impl DockerSpawner {
             .await
             .context("creating assertion container")?;
         let container_id = created.id;
-        let _ = id_tx.send(container_id.clone());
+        let _ = id_tx.send(Some(container_id.clone()));
 
         // Subscribe to wait_container BEFORE start — same fast-exit
         // safety as `run`.
@@ -292,12 +298,39 @@ impl DockerSpawner {
             Err(e) => Err(e).context("kill_container"),
         }
     }
+
+    /// Slice 5: force-remove a container by id. Used by the timeout
+    /// cleanup path in `runtime.rs` to reap a container whose
+    /// `run_with_assertions` future was dropped before its own
+    /// `remove_container` ran. 404 means "already gone" — treat as Ok.
+    pub async fn remove_force(&self, container_id: &str) -> Result<()> {
+        match self
+            .client
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(e) => Err(e).context("remove_container"),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::runtime::DockerKill for DockerSpawner {
     async fn kill(&self, container_id: &str) -> anyhow::Result<()> {
         DockerSpawner::kill(self, container_id).await
+    }
+    async fn remove_force(&self, container_id: &str) -> anyhow::Result<()> {
+        DockerSpawner::remove_force(self, container_id).await
     }
 }
 
@@ -318,7 +351,7 @@ mod docker_tests {
     async fn run_with_assertions_captures_stdout_under_cap() {
         let Some(spawner) = docker_or_skip() else { return };
         let _ = std::fs::create_dir_all("/mnt/overmind");
-        let (id_tx, _id_rx) = tokio::sync::oneshot::channel();
+        let (id_tx, _id_rx) = tokio::sync::watch::channel(None);
         let result = spawner
             .run_with_assertions(
                 "busybox:latest",
@@ -338,7 +371,7 @@ mod docker_tests {
         let Some(spawner) = docker_or_skip() else { return };
         let _ = std::fs::create_dir_all("/mnt/overmind");
         // Print 8 KiB of 'a' — exceeds MAX_STDOUT_BYTES = 4096.
-        let (id_tx, _id_rx) = tokio::sync::oneshot::channel();
+        let (id_tx, _id_rx) = tokio::sync::watch::channel(None);
         let result = spawner
             .run_with_assertions(
                 "busybox:latest",

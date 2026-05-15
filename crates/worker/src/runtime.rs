@@ -18,6 +18,12 @@ pub const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 pub const NFS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 
+/// Slice 5: bound for each best-effort cleanup step (kill, remove) on
+/// the timeout-cleanup path. Two of these run sequentially, so the
+/// worst-case extra blocking on `handle_delivery` is `2 * CLEANUP_TIMEOUT`
+/// even if the engine itself is wedged.
+pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Slice 5: outer deadline on `run_with_assertions` when `assert_nfs=true`.
 /// The watchdog fires SIGKILL at ~15 s, but a container blocked on a
 /// `hard` NFS mount can stay in kernel D-state and never let
@@ -27,12 +33,39 @@ pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 /// well below the master's 30 s submit deadline.
 pub const ASSERT_NFS_RUN_DEADLINE: Duration = Duration::from_secs(25);
 
-/// Slice 5: small surface over Docker's kill semantics, so the watchdog
-/// is testable without bollard. Implemented for `crate::docker::DockerSpawner`
-/// in production (Task 13).
+/// Slice 5: small surface over Docker's kill + force-remove semantics,
+/// so the watchdog and the timeout-cleanup path are testable without
+/// bollard. Implemented for `crate::docker::DockerSpawner` in
+/// production.
 #[async_trait::async_trait]
 pub trait DockerKill: Send + Sync {
     async fn kill(&self, container_id: &str) -> anyhow::Result<()>;
+    async fn remove_force(&self, container_id: &str) -> anyhow::Result<()>;
+}
+
+/// Slice 5: best-effort cleanup for a container whose owning
+/// `run_with_assertions` future was dropped by the outer timeout. Each
+/// step is independently bounded so a wedged engine still lets
+/// `handle_delivery` move on within `2 * CLEANUP_TIMEOUT`. Failures are
+/// logged but never propagated — by the time we reach this path we have
+/// already decided to publish a Failure for the job.
+pub async fn cleanup_abandoned_container<C: DockerKill>(cleaner: &C, container_id: &str) {
+    match tokio::time::timeout(CLEANUP_TIMEOUT, cleaner.kill(container_id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("timeout-cleanup: kill failed for {container_id}: {e:#}"),
+        Err(_) => tracing::warn!(
+            "timeout-cleanup: kill timed out for {container_id} after {}s",
+            CLEANUP_TIMEOUT.as_secs()
+        ),
+    }
+    match tokio::time::timeout(CLEANUP_TIMEOUT, cleaner.remove_force(container_id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("timeout-cleanup: remove failed for {container_id}: {e:#}"),
+        Err(_) => tracing::warn!(
+            "timeout-cleanup: remove timed out for {container_id} after {}s",
+            CLEANUP_TIMEOUT.as_secs()
+        ),
+    }
 }
 
 /// Slice 5: pre-spawn NFS reachability check. Returns Ok if the marker
@@ -275,18 +308,28 @@ async fn handle_delivery(
             }
         }
 
-        // The watchdog runs as a separate task. It receives the container
-        // id over `id_rx` (sent by run_with_assertions immediately after
-        // create_container), then polls until cancelled or the failure
-        // threshold is hit.
-        let (id_tx, id_rx) = tokio::sync::oneshot::channel::<String>();
+        // The watchdog and the outer timeout cleanup both need to read
+        // the container id once `run_with_assertions` has created it.
+        // A `watch::channel<Option<String>>` lets the runner update the
+        // value once, and both consumers `borrow()` it at their own
+        // pace without taking ownership.
+        let (id_tx, mut id_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+        let id_rx_for_wd = id_rx.clone();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let killer = spawner.clone_handle();
         let watchdog_handle = tokio::spawn(async move {
-            let container_id = match id_rx.await {
-                Ok(id) => id,
-                Err(_) => return None, // run_with_assertions failed before create
-            };
+            let mut id_rx_for_wd = id_rx_for_wd;
+            // Wait for the runner to populate the id (or for it to give
+            // up — sender drop signals run failure before create).
+            loop {
+                if id_rx_for_wd.borrow().is_some() {
+                    break;
+                }
+                if id_rx_for_wd.changed().await.is_err() {
+                    return None; // run_with_assertions failed before create
+                }
+            }
+            let container_id = id_rx_for_wd.borrow().clone().expect("Some after wait");
             watchdog(
                 killer,
                 container_id,
@@ -312,6 +355,12 @@ async fn handle_delivery(
             }),
         )
         .await;
+        // Snapshot the id BEFORE matching `outcome`: on the timeout
+        // branch the runner's `remove_container` never ran, so handle_
+        // delivery has to issue the cleanup itself, and it needs the
+        // id to do so.
+        id_rx.borrow_and_update();
+        let abandoned_id = id_rx.borrow().clone();
 
         // Stop the watchdog as soon as the container is done — on the
         // happy path this fires before any probe interval elapses, so
@@ -367,12 +416,25 @@ async fn handle_delivery(
                     job.job_id,
                     ASSERT_NFS_RUN_DEADLINE.as_secs()
                 );
+                // Best-effort cleanup: the inner `run_with_assertions`
+                // future was dropped at `wait_container.next().await`,
+                // so its trailing `remove_container` never ran. Without
+                // this, every NFS outage would leak a container plus
+                // its bind mount to /mnt/overmind.
+                if let Some(ref id) = abandoned_id {
+                    cleanup_abandoned_container(&spawner.clone_handle(), id).await;
+                } else {
+                    tracing::warn!(
+                        "job {} timed out before container id was published — no cleanup target",
+                        job.job_id
+                    );
+                }
                 JobResult {
                     job_id: job.job_id.clone(),
                     worker_id: worker_id.to_string(),
                     status: JobStatus::Failure,
                     exit_code: None,
-                    container_id: None,
+                    container_id: abandoned_id,
                     started_at,
                     ended_at,
                     error,
@@ -466,6 +528,7 @@ mod watchdog_tests {
 
     struct RecordingKill {
         kills: Arc<AtomicU32>,
+        removes: Arc<AtomicU32>,
     }
 
     #[async_trait::async_trait]
@@ -474,12 +537,25 @@ mod watchdog_tests {
             self.kills.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+        async fn remove_force(&self, _container_id: &str) -> anyhow::Result<()> {
+            self.removes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn recording_killer() -> (RecordingKill, Arc<AtomicU32>, Arc<AtomicU32>) {
+        let kills = Arc::new(AtomicU32::new(0));
+        let removes = Arc::new(AtomicU32::new(0));
+        let killer = RecordingKill {
+            kills: kills.clone(),
+            removes: removes.clone(),
+        };
+        (killer, kills, removes)
     }
 
     #[tokio::test(start_paused = true)]
     async fn watchdog_kills_after_threshold_consecutive_failures() {
-        let kills = Arc::new(AtomicU32::new(0));
-        let killer = RecordingKill { kills: kills.clone() };
+        let (killer, kills, _) = recording_killer();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let probe_calls = Arc::new(AtomicU32::new(0));
         let probe_calls_for_closure = probe_calls.clone();
@@ -514,8 +590,7 @@ mod watchdog_tests {
 
     #[tokio::test(start_paused = true)]
     async fn watchdog_recovery_resets_consecutive_counter() {
-        let kills = Arc::new(AtomicU32::new(0));
-        let killer = RecordingKill { kills: kills.clone() };
+        let (killer, kills, _) = recording_killer();
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let calls = Arc::new(AtomicU32::new(0));
         let calls_for_closure = calls.clone();
@@ -553,6 +628,70 @@ mod watchdog_tests {
         let outcome = handle.await.expect("watchdog joined");
         assert!(outcome.is_none(), "expected None (cancel before threshold)");
         assert_eq!(kills.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_abandoned_container_issues_kill_then_remove() {
+        let (killer, kills, removes) = recording_killer();
+        super::cleanup_abandoned_container(&killer, "wedged-container-id").await;
+        assert_eq!(kills.load(Ordering::SeqCst), 1, "expected exactly one kill");
+        assert_eq!(removes.load(Ordering::SeqCst), 1, "expected exactly one remove_force");
+    }
+
+    struct KillFailsRemoveSucceeds {
+        kills: Arc<AtomicU32>,
+        removes: Arc<AtomicU32>,
+    }
+    #[async_trait::async_trait]
+    impl DockerKill for KillFailsRemoveSucceeds {
+        async fn kill(&self, _: &str) -> anyhow::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("simulated kill failure"))
+        }
+        async fn remove_force(&self, _: &str) -> anyhow::Result<()> {
+            self.removes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_continues_to_remove_even_when_kill_errors() {
+        let kills = Arc::new(AtomicU32::new(0));
+        let removes = Arc::new(AtomicU32::new(0));
+        let cleaner = KillFailsRemoveSucceeds {
+            kills: kills.clone(),
+            removes: removes.clone(),
+        };
+        super::cleanup_abandoned_container(&cleaner, "abandoned-id").await;
+        // Kill returned Err but we still tried remove_force — without
+        // this guarantee, a transient engine error on kill would orphan
+        // the container forever.
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert_eq!(removes.load(Ordering::SeqCst), 1);
+    }
+
+    struct KillHangs;
+    #[async_trait::async_trait]
+    impl DockerKill for KillHangs {
+        async fn kill(&self, _: &str) -> anyhow::Result<()> {
+            std::future::pending::<anyhow::Result<()>>().await
+        }
+        async fn remove_force(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_kill_timeout_does_not_block_remove() {
+        let cleaner = KillHangs;
+        let handle = tokio::spawn(async move {
+            super::cleanup_abandoned_container(&cleaner, "wedged-id").await
+        });
+        // Advance past the per-step bound. Kill should time out and
+        // cleanup should then attempt (and complete) remove_force.
+        tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
+        tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
+        handle.await.expect("cleanup joined within bounded timeouts");
     }
 }
 

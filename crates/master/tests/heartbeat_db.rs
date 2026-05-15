@@ -44,8 +44,8 @@ fn store_error_missing_displays_human_message() {
 
 #[test]
 fn run_migrations_creates_v1_schema_and_records_version() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    overmind::state::run_migrations(&conn).unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    overmind::state::run_migrations(&mut conn).unwrap();
     let version: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_version",
@@ -68,9 +68,9 @@ fn run_migrations_creates_v1_schema_and_records_version() {
 
 #[test]
 fn run_migrations_is_idempotent() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    overmind::state::run_migrations(&conn).unwrap();
-    overmind::state::run_migrations(&conn).unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    overmind::state::run_migrations(&mut conn).unwrap();
+    overmind::state::run_migrations(&mut conn).unwrap();
     let version: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_version",

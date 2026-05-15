@@ -13,8 +13,7 @@
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Typed error for `StateStore::open_read_only`. The daemon-side
 /// `StateStore::open` returns `anyhow::Result<...>` (errors are not
@@ -112,7 +111,7 @@ impl StateStore {
         }
         let path_clone = path.clone();
         let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
-            let conn = Connection::open_with_flags(
+            let mut conn = Connection::open_with_flags(
                 &path_clone,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_CREATE
@@ -129,7 +128,7 @@ impl StateStore {
                 .context("setting busy_timeout=5000")?;
             conn.pragma_update(None, "foreign_keys", "ON")
                 .context("setting foreign_keys=ON")?;
-            run_migrations(&conn)?;
+            run_migrations(&mut conn)?;
             // Defence-in-depth (D38): force 0640 even outside systemd.
             #[cfg(unix)]
             {
@@ -192,7 +191,7 @@ impl StateStore {
     pub async fn journal_mode_for_test(&self) -> Result<String> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || -> Result<String> {
-            let conn = pool.blocking_lock();
+            let conn = pool.lock().expect("state store mutex poisoned");
             let mode: String = conn
                 .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
                 .context("PRAGMA journal_mode")?;
@@ -214,7 +213,7 @@ impl StateStore {
         let payload = payload_json.to_string();
         let ts = ts_rfc3339.to_string();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let conn = pool.blocking_lock();
+            let conn = pool.lock().expect("state store mutex poisoned");
             conn.execute(
                 "INSERT INTO workers (id, last_seen_at, last_payload, stale)
                  VALUES (?1, ?2, ?3, 0)
@@ -242,7 +241,7 @@ impl StateStore {
         let pool = self.pool.clone();
         let modifier = format!("-{threshold_secs} seconds");
         tokio::task::spawn_blocking(move || -> Result<usize> {
-            let conn = pool.blocking_lock();
+            let conn = pool.lock().expect("state store mutex poisoned");
             let n = conn
                 .execute(
                     "UPDATE workers SET stale = CASE
@@ -261,7 +260,7 @@ impl StateStore {
     pub async fn list_workers(&self) -> Result<Vec<WorkerRow>> {
         let pool = self.pool.clone();
         tokio::task::spawn_blocking(move || -> Result<Vec<WorkerRow>> {
-            let conn = pool.blocking_lock();
+            let conn = pool.lock().expect("state store mutex poisoned");
             let mut stmt = conn
                 .prepare(
                     "SELECT id, last_seen_at, last_payload, stale
@@ -308,7 +307,7 @@ const MIGRATIONS: &[(i64, &str)] = &[(
 /// `schema_version` book-keeping table on first run. Idempotent:
 /// subsequent runs are no-ops once `MAX(version)` matches the highest
 /// entry in `MIGRATIONS`.
-pub fn run_migrations(conn: &Connection) -> Result<()> {
+pub fn run_migrations(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_version (
              version INTEGER NOT NULL PRIMARY KEY
@@ -324,10 +323,15 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         .context("reading current schema version")?;
     for (v, sql) in MIGRATIONS {
         if *v > current {
-            let batch =
-                format!("BEGIN; {sql} INSERT INTO schema_version(version) VALUES ({v}); COMMIT;");
-            conn.execute_batch(&batch)
+            let tx = conn
+                .transaction()
+                .with_context(|| format!("begin tx for migration v{v}"))?;
+            tx.execute_batch(sql)
                 .with_context(|| format!("applying migration v{v}"))?;
+            tx.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
+                .with_context(|| format!("recording migration v{v}"))?;
+            tx.commit()
+                .with_context(|| format!("commit migration v{v}"))?;
         }
     }
     Ok(())

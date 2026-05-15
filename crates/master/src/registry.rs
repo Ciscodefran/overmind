@@ -157,7 +157,9 @@ pub async fn stop_and_remove(docker: &Docker) {
     if let Err(e) = docker
         .stop_container(
             CONTAINER_NAME,
-            Some(StopContainerOptions { t: STOP_TIMEOUT_SECS }),
+            Some(StopContainerOptions {
+                t: STOP_TIMEOUT_SECS,
+            }),
         )
         .await
     {

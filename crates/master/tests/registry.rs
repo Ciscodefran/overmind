@@ -23,10 +23,14 @@ async fn cleanup(docker: &Docker) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ensure_running_creates_when_absent() {
-    let Some(docker) = docker_or_skip() else { return };
+    let Some(docker) = docker_or_skip() else {
+        return;
+    };
     cleanup(&docker).await;
 
-    registry::ensure_running(&docker).await.expect("ensure_running");
+    registry::ensure_running(&docker)
+        .await
+        .expect("ensure_running");
     let info = docker
         .inspect_container(registry::CONTAINER_NAME, None)
         .await
@@ -42,11 +46,17 @@ async fn ensure_running_creates_when_absent() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn ensure_running_is_idempotent_when_already_running() {
-    let Some(docker) = docker_or_skip() else { return };
+    let Some(docker) = docker_or_skip() else {
+        return;
+    };
     cleanup(&docker).await;
 
-    registry::ensure_running(&docker).await.expect("first ensure");
-    registry::ensure_running(&docker).await.expect("second ensure");
+    registry::ensure_running(&docker)
+        .await
+        .expect("first ensure");
+    registry::ensure_running(&docker)
+        .await
+        .expect("second ensure");
     let info = docker
         .inspect_container(registry::CONTAINER_NAME, None)
         .await
@@ -58,7 +68,9 @@ async fn ensure_running_is_idempotent_when_already_running() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn stop_and_remove_on_missing_container_does_not_panic() {
-    let Some(docker) = docker_or_skip() else { return };
+    let Some(docker) = docker_or_skip() else {
+        return;
+    };
     // Force the missing state by removing first.
     cleanup(&docker).await;
     // Second call against the now-missing container must be silent.

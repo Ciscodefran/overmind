@@ -171,7 +171,15 @@ pub async fn submit_test_job(
         None
     };
 
-    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url, &default_image(cfg), assert_nfs, local_marker.as_deref()).await {
+    match submit_test_job_inner(
+        worker_id,
+        &cfg.master.rabbitmq_url,
+        &default_image(cfg),
+        assert_nfs,
+        local_marker.as_deref(),
+    )
+    .await
+    {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("submit failed: {e:#}");
@@ -373,12 +381,7 @@ async fn handle_reply(
     }
 }
 
-fn diff_marker(
-    result: JobResult,
-    job_id: &str,
-    expected: &str,
-    start: Instant,
-) -> ExitCode {
+fn diff_marker(result: JobResult, job_id: &str, expected: &str, start: Instant) -> ExitCode {
     let elapsed_ms = start.elapsed().as_millis();
     match result.status {
         JobStatus::Success => match (result.exit_code, result.tracer_stdout.as_deref()) {
@@ -456,6 +459,7 @@ mod tests {
                 docker_registry: registry.to_string(),
                 nfs_export: "/srv/overmind".to_string(),
                 nfs_host: Some("localhost".to_string()),
+                heartbeat: None,
             },
             workers: vec![],
         }

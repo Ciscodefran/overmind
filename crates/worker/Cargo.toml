@@ -15,10 +15,11 @@ anyhow.workspace = true
 async-trait.workspace = true
 bollard.workspace = true
 chrono.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 futures-util.workspace = true
 lapin.workspace = true
 serde_json.workspace = true
+sysinfo.workspace = true
 tokio.workspace = true
 tokio-executor-trait.workspace = true
 tokio-reactor-trait.workspace = true

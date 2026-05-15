@@ -62,6 +62,7 @@ mod tests {
                 docker_registry: "localhost:5000".to_string(),
                 nfs_export: export.to_string(),
                 nfs_host: Some("localhost".to_string()),
+                heartbeat: None,
             },
             workers: vec![],
         }
@@ -70,7 +71,10 @@ mod tests {
     #[test]
     fn marker_path_joins_nfs_export_with_marker_filename() {
         let cfg = cfg_with_export("/srv/overmind");
-        assert_eq!(marker_path(&cfg), Path::new("/srv/overmind/test-marker.txt"));
+        assert_eq!(
+            marker_path(&cfg),
+            Path::new("/srv/overmind/test-marker.txt")
+        );
     }
 
     #[test]

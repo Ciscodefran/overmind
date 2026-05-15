@@ -4,6 +4,7 @@ use clap::Parser;
 use std::process::ExitCode;
 
 mod docker;
+mod heartbeat;
 mod runtime;
 
 #[derive(Debug, Parser)]
@@ -23,6 +24,16 @@ struct Cli {
     /// `OVERMIND_MASTER_AMQP` env var, then to `amqp://localhost:5672`.
     #[arg(long = "master-amqp", value_name = "URL")]
     master_amqp: Option<String>,
+
+    /// Heartbeat publish interval in seconds. Default 10. Reads the
+    /// `OVERMIND_HEARTBEAT_INTERVAL_SECS` env var as a fallback.
+    #[arg(
+        long = "heartbeat-interval-secs",
+        value_name = "N",
+        env = "OVERMIND_HEARTBEAT_INTERVAL_SECS",
+        default_value_t = 10
+    )]
+    heartbeat_interval_secs: u64,
 }
 
 fn main() -> ExitCode {
@@ -59,7 +70,9 @@ async fn async_main(cli: Cli) -> ExitCode {
         overmind::amqp::DEFAULT_AMQP_URL.to_string()
     };
 
-    match runtime::WorkerRuntime::run(&cli.id, &amqp_url).await {
+    let interval = std::time::Duration::from_secs(cli.heartbeat_interval_secs.max(1));
+
+    match runtime::WorkerRuntime::run(&cli.id, &amqp_url, interval).await {
         Ok(()) => ExitCode::from(0),
         Err(e) => {
             tracing::error!("worker exited with error: {e:#}");

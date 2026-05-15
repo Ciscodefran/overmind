@@ -1,0 +1,338 @@
+//! Slice 7: SQLite-backed master state DB.
+//!
+//! The master daemon persists each incoming worker heartbeat into a
+//! single `workers` table. `StateStore::open` (Task 6) is the daemon
+//! entry point (RW + CREATE + migrate); `StateStore::open_read_only`
+//! (Task 7) is the `overmind status` entry point (RO, no side effects,
+//! typed `StoreError::Missing` for "DB file absent").
+//!
+//! WAL mode + `synchronous=NORMAL` + `busy_timeout=5000` are set on
+//! every RW open. The mode of the DB file is forced to 0640 on open
+//! (defence-in-depth alongside systemd `UMask=0027` — see spec D38).
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Typed error for `StateStore::open_read_only`. The daemon-side
+/// `StateStore::open` returns `anyhow::Result<...>` (errors are not
+/// typed) because it's allowed to create the file; this enum exists
+/// solely to let `overmind status` distinguish "DB file does not
+/// exist" (exit 2 with a friendly diagnostic) from "DB present but
+/// unreadable / corrupt" (exit 1).
+///
+/// Hand-rolled `Display` / `Error` / `From` to match the project's
+/// existing `ConfigError` style — no `thiserror` dep.
+#[derive(Debug)]
+pub enum StoreError {
+    Missing { path: PathBuf },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Missing { path } => write!(
+                f,
+                "state DB {} does not exist — has 'overmind master' run yet?",
+                path.display()
+            ),
+            StoreError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StoreError::Missing { .. } => None,
+            StoreError::Other(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for StoreError {
+    fn from(e: anyhow::Error) -> Self {
+        StoreError::Other(e)
+    }
+}
+
+/// Parse a `database_url` of the form `sqlite:///abs/path` or
+/// `sqlite:relative-or-absolute/path`. Rejects schemes other than
+/// `sqlite`. Used by both the daemon and `overmind status`.
+pub fn resolve_sqlite_path(url: &str) -> Result<PathBuf> {
+    let stripped = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("database_url must use sqlite:// or sqlite: scheme; got {url:?}")
+        })?;
+    if stripped.is_empty() {
+        anyhow::bail!("database_url {url:?} has empty path");
+    }
+    Ok(PathBuf::from(stripped))
+}
+
+use rusqlite::OpenFlags;
+
+#[derive(Clone)]
+pub struct StateStore {
+    pool: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for StateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerRow {
+    pub id: String,
+    pub last_seen_at: String,
+    pub last_payload: String,
+    pub stale: bool,
+}
+
+impl StateStore {
+    /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
+    /// runs migrations, and chmods the file to 0640.
+    pub async fn open(database_url: &str) -> Result<Self> {
+        let path = resolve_sqlite_path(database_url)?;
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
+        }
+        let path_clone = path.clone();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let mut conn = Connection::open_with_flags(
+                &path_clone,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("opening {}", path_clone.display()))?;
+            // PRAGMAs — see spec D29.
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .context("setting journal_mode=WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")
+                .context("setting synchronous=NORMAL")?;
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .context("setting busy_timeout=5000")?;
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .context("setting foreign_keys=ON")?;
+            run_migrations(&mut conn)?;
+            // Defence-in-depth (D38): force 0640 even outside systemd.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o640);
+                if let Err(e) = std::fs::set_permissions(&path_clone, perms) {
+                    tracing::warn!("setting 0640 on {}: {e}", path_clone.display());
+                }
+            }
+            Ok(conn)
+        })
+        .await
+        .context("spawn_blocking open")??;
+        Ok(Self {
+            pool: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    /// Read-only entry point for `overmind status`. Returns
+    /// `StoreError::Missing` when the file is absent so callers can
+    /// produce a "has the daemon run yet?" diagnostic instead of
+    /// silently materialising an empty schema.
+    pub async fn open_read_only(database_url: &str) -> Result<Self, StoreError> {
+        let path = resolve_sqlite_path(database_url).map_err(StoreError::Other)?;
+        if !path.exists() {
+            return Err(StoreError::Missing { path });
+        }
+        let path_clone = path.clone();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let conn = Connection::open_with_flags(
+                &path_clone,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("opening {} read-only", path_clone.display()))?;
+            // Safe to set on a RO connection — `busy_timeout` only
+            // affects local waits, never disk writes.
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .context("setting busy_timeout on RO connection")?;
+            Ok(conn)
+        })
+        .await
+        .map_err(|e| StoreError::Other(anyhow::anyhow!(e)))??;
+        Ok(Self {
+            pool: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Test-only PRAGMA read so the unit suite can confirm WAL is on
+    /// without having to know rusqlite's pragma API. Returns the
+    /// current `journal_mode` value (e.g. "wal").
+    #[doc(hidden)]
+    pub async fn journal_mode_for_test(&self) -> Result<String> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+                .context("PRAGMA journal_mode")?;
+            Ok(mode)
+        })
+        .await
+        .context("spawn_blocking pragma")?
+    }
+
+    pub async fn upsert_worker(
+        &self,
+        id: &str,
+        payload_json: &str,
+        ts_rfc3339: &str,
+    ) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let payload = payload_json.to_string();
+        let ts = ts_rfc3339.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            conn.execute(
+                "INSERT INTO workers (id, last_seen_at, last_payload, stale)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                   last_seen_at = excluded.last_seen_at,
+                   last_payload = excluded.last_payload,
+                   stale        = 0",
+                params![id, ts, payload],
+            )
+            .with_context(|| format!("upserting worker {id}"))?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking upsert")?
+    }
+
+    /// Single-statement reaper: set `stale=1` where `last_seen_at` is
+    /// older than `threshold_secs` ago, `stale=0` otherwise. Returns
+    /// the row count touched (the same for every call once rows exist).
+    ///
+    /// SQL: relies on SQLite's `strftime('%s', ts)` semantics, which
+    /// parse RFC3339 strings produced by `chrono::DateTime::to_rfc3339_opts`.
+    pub async fn mark_stale(&self, threshold_secs: u64) -> Result<usize> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let modifier = format!("-{threshold_secs} seconds");
+        tokio::task::spawn_blocking(move || -> Result<usize> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n = conn
+                .execute(
+                    "UPDATE workers SET stale = CASE
+                        WHEN strftime('%s', last_seen_at)
+                           < strftime('%s', 'now', ?1)
+                        THEN 1 ELSE 0 END",
+                    params![modifier],
+                )
+                .with_context(|| format!("mark_stale (threshold {threshold_secs}s)"))?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking mark_stale")?
+    }
+
+    pub async fn list_workers(&self) -> Result<Vec<WorkerRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<WorkerRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, last_seen_at, last_payload, stale
+                     FROM workers ORDER BY id ASC",
+                )
+                .context("preparing list_workers query")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(WorkerRow {
+                        id: row.get(0)?,
+                        last_seen_at: row.get(1)?,
+                        last_payload: row.get(2)?,
+                        stale: row.get::<_, i64>(3)? != 0,
+                    })
+                })
+                .context("running list_workers")?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("collecting list_workers")?;
+            Ok(rows)
+        })
+        .await
+        .context("spawn_blocking list_workers")?
+    }
+}
+
+/// Linear migration set. Each tuple is `(target_version, SQL)`. The
+/// runner applies migrations whose `target_version > current`,
+/// in array order, each in its own transaction together with the
+/// `INSERT INTO schema_version` row that marks it applied.
+///
+/// v1: workers table only. Future slices append new entries; do not
+/// renumber.
+const MIGRATIONS: &[(i64, &str)] = &[(
+    1,
+    "CREATE TABLE workers (
+         id            TEXT NOT NULL PRIMARY KEY,
+         last_seen_at  TEXT NOT NULL,
+         last_payload  TEXT NOT NULL,
+         stale         INTEGER NOT NULL DEFAULT 0
+     );",
+)];
+
+/// Apply any pending migrations against `conn`. Creates the
+/// `schema_version` book-keeping table on first run. Idempotent:
+/// subsequent runs are no-ops once `MAX(version)` matches the highest
+/// entry in `MIGRATIONS`.
+pub fn run_migrations(conn: &mut Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_version (
+             version INTEGER NOT NULL PRIMARY KEY
+         );",
+    )
+    .context("creating schema_version table")?;
+    let current: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |row| row.get(0),
+        )
+        .context("reading current schema version")?;
+    for (v, sql) in MIGRATIONS {
+        if *v > current {
+            let tx = conn
+                .transaction()
+                .with_context(|| format!("begin tx for migration v{v}"))?;
+            tx.execute_batch(sql)
+                .with_context(|| format!("applying migration v{v}"))?;
+            tx.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
+                .with_context(|| format!("recording migration v{v}"))?;
+            tx.commit()
+                .with_context(|| format!("commit migration v{v}"))?;
+        }
+    }
+    Ok(())
+}

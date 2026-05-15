@@ -96,9 +96,7 @@ impl AmqpClient {
         // its caller. Same credential-leak class Issue #14 closed.
         let conn = Connection::connect(url, props)
             .await
-            .with_context(|| {
-                format!("connecting to AMQP broker at {}", redact_userinfo(url))
-            })?;
+            .with_context(|| format!("connecting to AMQP broker at {}", redact_userinfo(url)))?;
         Ok(Self { conn })
     }
 
@@ -116,6 +114,21 @@ impl AmqpClient {
             .confirm_select(ConfirmSelectOptions::default())
             .await
             .context("enabling publisher confirms")?;
+        Ok(channel)
+    }
+
+    /// Open a channel **without** publisher confirms. For consume-only
+    /// channels (ingestor) or fire-and-forget publish paths (worker
+    /// heartbeat), confirms add an extra RPC at setup + per-publish
+    /// state tracking that the caller never reads — spec §3 D15 calls
+    /// this out explicitly for the heartbeat path. Matches the
+    /// `passive_consumer_count` precedent at line ~153.
+    pub async fn open_channel_no_confirms(&self) -> Result<Channel> {
+        let channel = self
+            .conn
+            .create_channel()
+            .await
+            .context("opening AMQP channel (no confirms)")?;
         Ok(channel)
     }
 }
@@ -252,13 +265,7 @@ pub async fn publish_reply(
         .with_correlation_id(correlation_id.into())
         .with_delivery_mode(1); // transient
     channel
-        .basic_publish(
-            "",
-            reply_to,
-            BasicPublishOptions::default(),
-            payload,
-            props,
-        )
+        .basic_publish("", reply_to, BasicPublishOptions::default(), payload, props)
         .await
         .with_context(|| format!("publishing reply to {reply_to}"))?
         .await
@@ -282,6 +289,103 @@ pub async fn channel_has_unroutable_returns(channel: &Channel) -> Result<bool> {
     Ok(!returned.is_empty())
 }
 
+// ===== Slice 7: heartbeat exchange / queue / publish =====
+
+/// Topic exchange that carries worker → master heartbeat payloads.
+/// Routing key on each message is `worker.{id}.state`.
+pub const HEARTBEAT_EXCHANGE: &str = "overmind.state";
+
+/// Master-side queue bound to `worker.*.state` on `HEARTBEAT_EXCHANGE`.
+pub const HEARTBEAT_QUEUE: &str = "master.heartbeats";
+
+/// Per-message TTL on `HEARTBEAT_QUEUE`. 3× the default 10 s heartbeat
+/// so a transient (~20 s) master outage drops ≤3 messages per worker
+/// on resume instead of pinning broker disk.
+pub const HEARTBEAT_QUEUE_TTL_MS: u32 = 30_000;
+
+/// Cap on queue length (default `x-overflow=drop-head` — prefer fresh
+/// state over stale).
+pub const HEARTBEAT_QUEUE_MAX_LEN: u32 = 1000;
+
+/// Idempotent. Declares the topic exchange. Safe to call from both
+/// master and worker on every startup.
+pub async fn declare_state_exchange(channel: &Channel) -> Result<()> {
+    use lapin::options::ExchangeDeclareOptions;
+    channel
+        .exchange_declare(
+            HEARTBEAT_EXCHANGE,
+            lapin::ExchangeKind::Topic,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .with_context(|| format!("declaring exchange {HEARTBEAT_EXCHANGE}"))?;
+    Ok(())
+}
+
+/// Master-only: declare the heartbeat queue with TTL + max-length, then
+/// bind it to `worker.*.state` on `HEARTBEAT_EXCHANGE`.
+pub async fn declare_master_heartbeat_queue(channel: &Channel) -> Result<()> {
+    use lapin::options::{QueueBindOptions, QueueDeclareOptions};
+    use lapin::types::AMQPValue;
+    let mut args = FieldTable::default();
+    args.insert(
+        "x-message-ttl".into(),
+        AMQPValue::LongUInt(HEARTBEAT_QUEUE_TTL_MS),
+    );
+    args.insert(
+        "x-max-length".into(),
+        AMQPValue::LongUInt(HEARTBEAT_QUEUE_MAX_LEN),
+    );
+    channel
+        .queue_declare(
+            HEARTBEAT_QUEUE,
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            args,
+        )
+        .await
+        .with_context(|| format!("declaring queue {HEARTBEAT_QUEUE}"))?;
+    channel
+        .queue_bind(
+            HEARTBEAT_QUEUE,
+            HEARTBEAT_EXCHANGE,
+            "worker.*.state",
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await
+        .with_context(|| {
+            format!("binding {HEARTBEAT_QUEUE} to {HEARTBEAT_EXCHANGE} as worker.*.state")
+        })?;
+    Ok(())
+}
+
+/// Worker-side publish helper. Transient delivery (delivery_mode=1),
+/// no publisher confirms — heartbeats are best-effort.
+pub async fn publish_heartbeat(channel: &Channel, worker_id: &str, payload: &[u8]) -> Result<()> {
+    let routing_key = format!("worker.{worker_id}.state");
+    let props = BasicProperties::default()
+        .with_content_type("application/json".into())
+        .with_delivery_mode(1);
+    channel
+        .basic_publish(
+            HEARTBEAT_EXCHANGE,
+            &routing_key,
+            BasicPublishOptions::default(),
+            payload,
+            props,
+        )
+        .await
+        .with_context(|| format!("publishing heartbeat to {routing_key}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,10 +400,7 @@ mod tests {
 
     #[test]
     fn redact_userinfo_handles_amqps_scheme() {
-        assert_eq!(
-            redact_userinfo("amqps://u:p@h:5671"),
-            "amqps://***@h:5671"
-        );
+        assert_eq!(redact_userinfo("amqps://u:p@h:5671"), "amqps://***@h:5671");
     }
 
     #[test]
@@ -326,10 +427,7 @@ mod tests {
     #[test]
     fn redact_userinfo_only_redacts_userinfo_at_authority() {
         // The `@` after the first `/` is part of the path, not userinfo.
-        assert_eq!(
-            redact_userinfo("amqp://u:p@a/b@c"),
-            "amqp://***@a/b@c"
-        );
+        assert_eq!(redact_userinfo("amqp://u:p@a/b@c"), "amqp://***@a/b@c");
     }
 
     #[test]
@@ -375,5 +473,16 @@ mod tests {
     #[test]
     fn redact_userinfo_returns_redacted_for_input_with_null() {
         assert_eq!(redact_userinfo("amqp://u:p@h\0"), "<redacted>");
+    }
+
+    #[test]
+    fn heartbeat_constants_are_stable() {
+        // Locks the wire-contract values — operators read these names
+        // in `slice7_e2e.sh` and any future ops doc. A typo'd rename
+        // here would silently break worker→master routing.
+        assert_eq!(HEARTBEAT_EXCHANGE, "overmind.state");
+        assert_eq!(HEARTBEAT_QUEUE, "master.heartbeats");
+        assert_eq!(HEARTBEAT_QUEUE_TTL_MS, 30_000);
+        assert_eq!(HEARTBEAT_QUEUE_MAX_LEN, 1000);
     }
 }

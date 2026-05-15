@@ -130,10 +130,9 @@ impl DockerSpawner {
 
         // Subscribe to wait_container BEFORE start_container so we
         // can't miss a fast exit. bollard documents this pattern.
-        let mut wait_stream = self.client.wait_container::<String>(
-            &container_id,
-            None::<WaitContainerOptions<String>>,
-        );
+        let mut wait_stream = self
+            .client
+            .wait_container::<String>(&container_id, None::<WaitContainerOptions<String>>);
 
         self.client
             .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
@@ -161,7 +160,9 @@ impl DockerSpawner {
     /// watchdog task can independently call `kill`. `bollard::Docker`
     /// implements `Clone`.
     pub fn clone_handle(&self) -> DockerSpawner {
-        Self { client: self.client.clone() }
+        Self {
+            client: self.client.clone(),
+        }
     }
 
     /// Slice 5 variant of `run`. Bind-mounts `/mnt/overmind:ro` inside the
@@ -246,7 +247,9 @@ impl DockerSpawner {
                 let mut truncated = false;
                 let mut output = attach.output;
                 while let Some(chunk) = output.next().await {
-                    let Ok(out) = chunk else { break; };
+                    let Ok(out) = chunk else {
+                        break;
+                    };
                     if let LogOutput::StdOut { message } = out {
                         if buf.len() < MAX_STDOUT_BYTES {
                             let room = MAX_STDOUT_BYTES.saturating_sub(buf.len());
@@ -276,12 +279,10 @@ impl DockerSpawner {
                 .context("wait_container stream closed before producing a result")?
                 .context("waiting for assertion container exit")?;
 
-            let (mut stdout, truncated) = drain_handle
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!("attach drain task join error: {e}");
-                    (String::new(), false)
-                });
+            let (mut stdout, truncated) = drain_handle.await.unwrap_or_else(|e| {
+                tracing::warn!("attach drain task join error: {e}");
+                (String::new(), false)
+            });
             if truncated && !stdout.ends_with(TRUNC_SUFFIX) {
                 stdout.push_str(TRUNC_SUFFIX);
             }
@@ -324,9 +325,9 @@ impl DockerSpawner {
                     Ok(Err(rm)) => tracing::warn!(
                         "post-error cleanup: remove failed for {container_id}: {rm:#}"
                     ),
-                    Err(_) => tracing::warn!(
-                        "post-error cleanup: remove timed out for {container_id}"
-                    ),
+                    Err(_) => {
+                        tracing::warn!("post-error cleanup: remove timed out for {container_id}")
+                    }
                 }
                 return Err(e);
             }
@@ -428,7 +429,9 @@ mod docker_tests {
         assert!(!is_mutable_tag("busybox:1.36"));
         assert!(!is_mutable_tag("alpine:3.19"));
         assert!(!is_mutable_tag("localhost:5000/overmind/tracer:v1"));
-        assert!(!is_mutable_tag("master.tailnet:5000/overmind/tracer:2026-05-15"));
+        assert!(!is_mutable_tag(
+            "master.tailnet:5000/overmind/tracer:2026-05-15"
+        ));
     }
 
     #[test]
@@ -454,13 +457,19 @@ mod docker_tests {
 
     #[tokio::test]
     async fn run_with_assertions_captures_stdout_under_cap() {
-        let Some(spawner) = docker_or_skip() else { return };
+        let Some(spawner) = docker_or_skip() else {
+            return;
+        };
         let _ = std::fs::create_dir_all("/mnt/overmind");
         let (id_tx, _id_rx) = tokio::sync::watch::channel(None);
         let result = spawner
             .run_with_assertions(
                 "busybox:latest",
-                &["sh".into(), "-c".into(), "printf 'overmind-master-1700000000\\n'".into()],
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'overmind-master-1700000000\\n'".into(),
+                ],
                 id_tx,
                 |_| {},
             )
@@ -473,7 +482,9 @@ mod docker_tests {
 
     #[tokio::test]
     async fn run_with_assertions_truncates_at_max_bytes() {
-        let Some(spawner) = docker_or_skip() else { return };
+        let Some(spawner) = docker_or_skip() else {
+            return;
+        };
         let _ = std::fs::create_dir_all("/mnt/overmind");
         // Print 8 KiB of 'a' — exceeds MAX_STDOUT_BYTES = 4096.
         let (id_tx, _id_rx) = tokio::sync::watch::channel(None);

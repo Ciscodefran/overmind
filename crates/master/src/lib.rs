@@ -3,8 +3,10 @@
 pub mod amqp;
 pub mod bootstrap;
 pub mod config;
+pub mod heartbeat;
 pub mod nfs;
 pub mod protocol;
 pub mod registry;
+pub mod state;
 pub mod submit;
 pub mod tracer;

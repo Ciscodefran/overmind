@@ -40,6 +40,19 @@ pub struct MasterSection {
     /// clear error when this is `None` or whitespace-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_host: Option<String>,
+
+    /// Slice 7: heartbeat cadence + stale-detection knobs.
+    ///
+    /// All three fields are individually `serde(default)`, so a partial
+    /// subsection (e.g. `heartbeat: { interval_seconds: 7 }`) merges
+    /// against the defaults `(10, 30, 5)`. The whole subsection is
+    /// `Option`, so pre-Slice-7 configs continue to load.
+    ///
+    /// `validate()` enforces:
+    ///   - 0 < interval_seconds <= stale_threshold_seconds
+    ///   - 0 < reaper_interval_seconds <= stale_threshold_seconds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<HeartbeatConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,6 +71,37 @@ pub struct WorkerEntry {
 pub enum WorkerOs {
     Ubuntu,
     Macos,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatConfig {
+    #[serde(default = "default_interval_seconds")]
+    pub interval_seconds: u64,
+    #[serde(default = "default_stale_threshold_seconds")]
+    pub stale_threshold_seconds: u64,
+    #[serde(default = "default_reaper_interval_seconds")]
+    pub reaper_interval_seconds: u64,
+}
+
+impl Default for HeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: default_interval_seconds(),
+            stale_threshold_seconds: default_stale_threshold_seconds(),
+            reaper_interval_seconds: default_reaper_interval_seconds(),
+        }
+    }
+}
+
+fn default_interval_seconds() -> u64 {
+    10
+}
+fn default_stale_threshold_seconds() -> u64 {
+    30
+}
+fn default_reaper_interval_seconds() -> u64 {
+    5
 }
 
 #[derive(Debug)]
@@ -98,8 +142,8 @@ impl std::error::Error for ConfigError {
 /// wrapper that does both and is what `main.rs` calls.
 pub fn read_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
     let bytes = std::fs::read(path).map_err(|e| ConfigError::Io(e, path.to_path_buf()))?;
-    let cfg: MasterConfig = serde_yml::from_slice(&bytes)
-        .map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
+    let cfg: MasterConfig =
+        serde_yml::from_slice(&bytes).map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
     Ok(cfg)
 }
 
@@ -136,10 +180,54 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         }
     }
 
+    if let Some(ref hb) = cfg.master.heartbeat {
+        if hb.interval_seconds == 0 {
+            return Err(to_err("master.heartbeat.interval_seconds is 0".to_string()));
+        }
+        if hb.stale_threshold_seconds == 0 {
+            return Err(to_err(
+                "master.heartbeat.stale_threshold_seconds is 0".to_string(),
+            ));
+        }
+        if hb.reaper_interval_seconds == 0 {
+            return Err(to_err(
+                "master.heartbeat.reaper_interval_seconds is 0".to_string(),
+            ));
+        }
+        if hb.interval_seconds > hb.stale_threshold_seconds {
+            return Err(to_err(format!(
+                "master.heartbeat.interval_seconds ({}) > stale_threshold_seconds ({})",
+                hb.interval_seconds, hb.stale_threshold_seconds,
+            )));
+        }
+        if hb.reaper_interval_seconds > hb.stale_threshold_seconds {
+            return Err(to_err(format!(
+                "master.heartbeat.reaper_interval_seconds ({}) > stale_threshold_seconds ({})",
+                hb.reaper_interval_seconds, hb.stale_threshold_seconds,
+            )));
+        }
+    }
+
     let mut seen = std::collections::HashSet::<&str>::new();
     for (idx, w) in cfg.workers.iter().enumerate() {
         if w.id.trim().is_empty() {
             return Err(to_err(format!("workers[{idx}].id is empty")));
+        }
+        // AMQP topic routing requires worker IDs free of '.', '#', '*', and
+        // whitespace — a worker with id `rack.1` would publish on
+        // `worker.rack.1.state` (4 segments), which never matches the
+        // 3-segment `worker.*.state` binding. Restrict to a safe grammar
+        // that also works for filenames / queue names / log lines. See D51.
+        if !w
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(to_err(format!(
+                "workers[{}].id {:?} contains characters outside [A-Za-z0-9_-]; \
+                 AMQP topic routing requires worker IDs free of '.', '#', '*', and whitespace",
+                idx, w.id
+            )));
         }
         if w.host.trim().is_empty() {
             return Err(to_err(format!("workers[{idx}].host is empty")));
@@ -148,10 +236,7 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
             return Err(to_err(format!("workers[{idx}].ssh_user is empty")));
         }
         if w.max_lanes == 0 {
-            return Err(to_err(format!(
-                "workers[{idx}] '{}' has max_lanes=0",
-                w.id
-            )));
+            return Err(to_err(format!("workers[{idx}] '{}' has max_lanes=0", w.id)));
         }
         if !seen.insert(w.id.as_str()) {
             return Err(to_err(format!("duplicate worker id '{}'", w.id)));
@@ -458,10 +543,9 @@ workers:
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.rabbitmq_url is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.rabbitmq_url is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -485,10 +569,9 @@ workers:
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.rabbitmq_url is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.rabbitmq_url is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -660,7 +743,11 @@ workers: []
 "#;
         let f = write_tmp_yaml(body);
         let cfg = load_from_path(f.path()).expect("pre-Slice-5 config must load");
-        assert!(cfg.master.nfs_host.is_none(), "expected nfs_host: None, got {:?}", cfg.master.nfs_host);
+        assert!(
+            cfg.master.nfs_host.is_none(),
+            "expected nfs_host: None, got {:?}",
+            cfg.master.nfs_host
+        );
     }
 
     #[test]
@@ -669,10 +756,9 @@ workers: []
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.nfs_host is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.nfs_host is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -683,10 +769,9 @@ workers: []
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.nfs_host is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.nfs_host is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }

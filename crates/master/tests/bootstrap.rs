@@ -75,7 +75,10 @@ fn script_does_not_embed_systemd_unit() {
 fn script_does_not_redirect_into_a_local_unit_file() {
     // Lexical guard against the obvious "rewrite locally" anti-pattern.
     let script = include_str!("../../../scripts/worker-bootstrap.sh");
-    let bad_patterns = ["cat > /etc/systemd/system/overmind-worker.service", "cat >overmind-worker.service"];
+    let bad_patterns = [
+        "cat > /etc/systemd/system/overmind-worker.service",
+        "cat >overmind-worker.service",
+    ];
     for pat in bad_patterns {
         assert!(
             !script.contains(pat),
@@ -225,10 +228,16 @@ fn worker_bootstrap_runs_daemon_json_step_in_main() {
 #[test]
 fn rendered_unit_contains_no_amqp_url() {
     let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();
-    assert!(!rendered.contains("amqp://"),
-        "rendered unit must not contain any AMQP URL substring: {rendered}");
-    assert!(rendered.contains("EnvironmentFile=/etc/overmind/worker.env"),
-        "rendered unit must reference the env file: {rendered}");
-    assert!(!rendered.contains("--master-amqp"),
-        "rendered unit must not have --master-amqp on ExecStart=: {rendered}");
+    assert!(
+        !rendered.contains("amqp://"),
+        "rendered unit must not contain any AMQP URL substring: {rendered}"
+    );
+    assert!(
+        rendered.contains("EnvironmentFile=/etc/overmind/worker.env"),
+        "rendered unit must reference the env file: {rendered}"
+    );
+    assert!(
+        !rendered.contains("--master-amqp"),
+        "rendered unit must not have --master-amqp on ExecStart=: {rendered}"
+    );
 }

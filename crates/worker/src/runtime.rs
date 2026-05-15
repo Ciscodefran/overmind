@@ -149,7 +149,7 @@ where
 pub struct WorkerRuntime;
 
 impl WorkerRuntime {
-    pub async fn run(worker_id: &str, amqp_url: &str) -> Result<()> {
+    pub async fn run(worker_id: &str, amqp_url: &str, heartbeat_interval: Duration) -> Result<()> {
         tracing::info!(
             "overmind-worker starting (id={worker_id}, amqp={})",
             overmind::amqp::redact_userinfo(amqp_url)
@@ -178,8 +178,27 @@ impl WorkerRuntime {
 
         let spawner = DockerSpawner::connect()?;
 
+        // Slice 7: lane-state watch channel. Phase 1 always has one lane.
+        let initial_lanes = vec![overmind::protocol::LaneState {
+            id: 0,
+            state: overmind::protocol::LaneStatus::Idle,
+            job_id: None,
+        }];
+        let (lanes_tx, lanes_rx) = tokio::sync::watch::channel(initial_lanes);
+
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         spawn_signal_listener(shutdown_tx)?;
+
+        // Slice 7: heartbeat publisher.
+        let hb_task = crate::heartbeat::HeartbeatTask::new(
+            worker_id,
+            &client,
+            heartbeat_interval,
+            lanes_rx.clone(),
+            shutdown_rx.clone(),
+        )
+        .await?;
+        let hb_handle = tokio::spawn(hb_task.run());
 
         loop {
             tokio::select! {
@@ -193,7 +212,7 @@ impl WorkerRuntime {
                 maybe_delivery = consumer.next() => {
                     match maybe_delivery {
                         Some(Ok(delivery)) => {
-                            handle_delivery(&channel, &spawner, worker_id, delivery).await;
+                            handle_delivery(&channel, &spawner, worker_id, delivery, &lanes_tx).await;
                         }
                         Some(Err(e)) => {
                             tracing::error!("consumer error: {e}");
@@ -207,6 +226,10 @@ impl WorkerRuntime {
                 }
             }
         }
+
+        // Slice 7: give the heartbeat task a brief grace to publish
+        // a terminal "all idle" beat before tearing down lapin.
+        let _ = tokio::time::timeout(Duration::from_secs(2), hb_handle).await;
 
         // Best-effort orderly teardown.
         drop(consumer);
@@ -234,6 +257,7 @@ async fn handle_delivery(
     spawner: &DockerSpawner,
     worker_id: &str,
     delivery: Delivery,
+    lanes_tx: &tokio::sync::watch::Sender<Vec<overmind::protocol::LaneState>>,
 ) {
     let job: Job = match serde_json::from_slice(&delivery.data) {
         Ok(j) => j,
@@ -278,15 +302,21 @@ async fn handle_delivery(
         return;
     }
 
+    // Slice 7: announce lane transition to Working. Best-effort —
+    // a failed send means the heartbeat task already exited.
+    let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+        id: 0,
+        state: overmind::protocol::LaneStatus::Working,
+        job_id: Some(job.job_id.clone()),
+    }]);
+
     let started_at = Some(overmind::protocol::now_rfc3339());
     let job_id_for_log = job.job_id.clone();
 
     let result = if job.assert_nfs {
-        match preflight_nfs(
-            NFS_MARKER_HOST_PATH,
-            PREFLIGHT_TIMEOUT,
-            || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
-        )
+        match preflight_nfs(NFS_MARKER_HOST_PATH, PREFLIGHT_TIMEOUT, || async {
+            tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ())
+        })
         .await
         {
             Ok(()) => {}
@@ -303,6 +333,16 @@ async fn handle_delivery(
                     error: Some(msg),
                     tracer_stdout: None,
                 };
+                // Slice 7 T18 fix: revert lane to Idle before exiting the
+                // preflight-failure path (the trailing publish_and_ack at
+                // function bottom handles only the success/normal-failure
+                // path). Without this the lane stays Working until the
+                // next delivery.
+                let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+                    id: 0,
+                    state: overmind::protocol::LaneStatus::Idle,
+                    job_id: None,
+                }]);
                 publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
                 return;
             }
@@ -373,7 +413,11 @@ async fn handle_delivery(
             Ok(Ok(out)) => {
                 let error = watchdog_msg;
                 let failed = error.is_some();
-                let status = if failed { JobStatus::Failure } else { JobStatus::Success };
+                let status = if failed {
+                    JobStatus::Failure
+                } else {
+                    JobStatus::Success
+                };
                 JobResult {
                     job_id: job.job_id.clone(),
                     worker_id: worker_id.to_string(),
@@ -480,6 +524,12 @@ async fn handle_delivery(
         }
     };
 
+    let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+        id: 0,
+        state: overmind::protocol::LaneStatus::Idle,
+        job_id: None,
+    }]);
+
     publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
 }
 
@@ -581,10 +631,16 @@ mod watchdog_tests {
             tokio::time::advance(Duration::from_millis(11)).await;
         }
         let outcome = handle.await.expect("watchdog joined");
-        assert!(outcome.is_some(), "expected error message on threshold breach");
+        assert!(
+            outcome.is_some(),
+            "expected error message on threshold breach"
+        );
         let msg = outcome.unwrap();
         assert!(msg.starts_with("NFS unreachable (in-flight)"), "got: {msg}");
-        assert!(kills.load(Ordering::SeqCst) >= 1, "expected kill to be called");
+        assert!(
+            kills.load(Ordering::SeqCst) >= 1,
+            "expected kill to be called"
+        );
         drop(cancel_tx);
     }
 
@@ -635,7 +691,11 @@ mod watchdog_tests {
         let (killer, kills, removes) = recording_killer();
         super::cleanup_abandoned_container(&killer, "wedged-container-id").await;
         assert_eq!(kills.load(Ordering::SeqCst), 1, "expected exactly one kill");
-        assert_eq!(removes.load(Ordering::SeqCst), 1, "expected exactly one remove_force");
+        assert_eq!(
+            removes.load(Ordering::SeqCst),
+            1,
+            "expected exactly one remove_force"
+        );
     }
 
     struct KillFailsRemoveSucceeds {
@@ -684,14 +744,17 @@ mod watchdog_tests {
     #[tokio::test(start_paused = true)]
     async fn cleanup_kill_timeout_does_not_block_remove() {
         let cleaner = KillHangs;
-        let handle = tokio::spawn(async move {
-            super::cleanup_abandoned_container(&cleaner, "wedged-id").await
-        });
+        let handle =
+            tokio::spawn(
+                async move { super::cleanup_abandoned_container(&cleaner, "wedged-id").await },
+            );
         // Advance past the per-step bound. Kill should time out and
         // cleanup should then attempt (and complete) remove_force.
         tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
         tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
-        handle.await.expect("cleanup joined within bounded timeouts");
+        handle
+            .await
+            .expect("cleanup joined within bounded timeouts");
     }
 }
 
@@ -704,23 +767,22 @@ mod preflight_tests {
 
     #[tokio::test]
     async fn preflight_marker_missing_returns_marker_missing() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
+        })
         .await;
         let err = result.unwrap_err();
-        assert!(err.starts_with("marker missing: /test/marker.txt"), "got: {err}");
+        assert!(
+            err.starts_with("marker missing: /test/marker.txt"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]
     async fn preflight_permission_denied_returns_nfs_unreachable() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
         .await;
         let err = result.unwrap_err();
         assert!(err.starts_with("NFS unreachable:"), "got: {err}");
@@ -729,23 +791,22 @@ mod preflight_tests {
 
     #[tokio::test]
     async fn preflight_timeout_returns_nfs_unreachable_timeout() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_millis(50),
-            || async { pending::<io::Result<()>>().await },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_millis(50), || async {
+            pending::<io::Result<()>>().await
+        })
         .await;
         let err = result.unwrap_err();
-        assert!(err.starts_with("NFS unreachable: metadata timeout"), "got: {err}");
+        assert!(
+            err.starts_with("NFS unreachable: metadata timeout"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]
     async fn preflight_ok_returns_ok() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Ok::<(), io::Error>(()) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Ok::<(), io::Error>(())
+        })
         .await;
         assert!(result.is_ok());
     }

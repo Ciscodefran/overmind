@@ -35,7 +35,11 @@ fn bin() -> std::path::PathBuf {
 #[test]
 fn version_flag_prints_version_and_exits_zero() {
     let out = Command::new(bin()).arg("--version").output().unwrap();
-    assert!(out.status.success(), "expected exit 0, got {:?}", out.status);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}",
+        out.status
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.starts_with("overmind "),
@@ -47,7 +51,9 @@ fn version_flag_prints_version_and_exits_zero() {
 fn short_version_flag_works() {
     let out = Command::new(bin()).arg("-V").output().unwrap();
     assert!(out.status.success());
-    assert!(String::from_utf8(out.stdout).unwrap().starts_with("overmind "));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("overmind "));
 }
 
 #[test]
@@ -120,6 +126,34 @@ fn master_responds_to_sigterm_within_thirty_seconds() {
 }
 
 #[test]
+fn master_exits_2_on_missing_config() {
+    // Slice 7: run_master() now loads the config up-front (it needs
+    // rabbitmq_url + database_url + heartbeat.*). A bad/missing config
+    // must short-circuit with exit 2 BEFORE any tokio runtime or
+    // Docker/AMQP/SQLite work happens.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let bogus = tmp.path().join("does-not-exist.yaml");
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&bogus)
+        .arg("master")
+        .output()
+        .expect("spawn overmind master");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for missing config, got {:?}; stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(bogus.to_str().unwrap()),
+        "stderr should name the missing config path, got: {stderr}"
+    );
+}
+
+#[test]
 fn unknown_subcommand_exits_two_with_error_on_stderr() {
     let out = Command::new(bin()).arg("bogus").output().unwrap();
     assert_eq!(
@@ -139,7 +173,6 @@ fn unknown_subcommand_exits_two_with_error_on_stderr() {
         "stderr should mention the bad subcommand name, got: {stderr:?}"
     );
 }
-
 
 #[test]
 fn submit_test_job_without_worker_id_exits_two() {
@@ -189,17 +222,30 @@ fn help_mentions_submit_test_job() {
 }
 
 #[test]
-fn status_prints_yaml_and_exits_0() {
+fn config_show_prints_yaml_and_exits_0() {
+    // Slice 7 (D21/D46): pre-Slice-7 `status` dumped the parsed config as
+    // YAML; that behaviour was moved to `config show`. `status` itself now
+    // queries the state DB.
     let f = write_tmp_config(MINIMAL_CONFIG);
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .args(["--config", f.path().to_str().unwrap(), "config-show"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "expected exit 0, got {:?}; stderr={}", out.status,
-        String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("worker-01"), "stdout did not contain worker-01: {stdout}");
-    assert!(stdout.contains("rabbitmq_url"), "stdout did not look like YAML: {stdout}");
+    assert!(
+        stdout.contains("worker-01"),
+        "stdout did not contain worker-01: {stdout}"
+    );
+    assert!(
+        stdout.contains("rabbitmq_url"),
+        "stdout did not look like YAML: {stdout}"
+    );
 }
 
 #[test]
@@ -209,11 +255,21 @@ fn status_missing_file_exits_2() {
         .args(["--config", path, "status"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "expected exit 2, got {:?}", out.status);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2, got {:?}",
+        out.status
+    );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains(path), "stderr should mention path, got: {stderr}");
-    assert!(stderr.contains("failed to read") || stderr.contains("No such file"),
-        "stderr should describe the io error, got: {stderr}");
+    assert!(
+        stderr.contains(path),
+        "stderr should mention path, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("failed to read") || stderr.contains("No such file"),
+        "stderr should describe the io error, got: {stderr}"
+    );
 }
 
 #[test]
@@ -225,7 +281,10 @@ fn status_malformed_yaml_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("failed to parse"), "stderr should describe parse error, got: {stderr}");
+    assert!(
+        stderr.contains("failed to parse"),
+        "stderr should describe parse error, got: {stderr}"
+    );
 }
 
 #[test]
@@ -233,7 +292,10 @@ fn help_mentions_config() {
     let out = Command::new(bin()).arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("--config"), "--help should list --config, got: {stdout}");
+    assert!(
+        stdout.contains("--config"),
+        "--help should list --config, got: {stdout}"
+    );
 }
 
 #[test]
@@ -241,19 +303,36 @@ fn submit_test_job_unknown_worker_id_exits_1_fast() {
     let f = write_tmp_config(MINIMAL_CONFIG);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "submit-test-job",
+            "ghost",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
-    assert_eq!(out.status.code(), Some(1), "expected exit 1, got {:?}; stderr={}",
-        out.status, String::from_utf8_lossy(&out.stderr));
-    assert!(elapsed.as_secs_f64() < 1.0,
-        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1, got {:?}; stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}",
+        elapsed
+    );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("unknown worker-id 'ghost'"),
-        "stderr should name the missing worker, got: {stderr}");
-    assert!(stderr.contains(f.path().to_str().unwrap()),
-        "stderr should name the config path, got: {stderr}");
+    assert!(
+        stderr.contains("unknown worker-id 'ghost'"),
+        "stderr should name the missing worker, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(f.path().to_str().unwrap()),
+        "stderr should name the config path, got: {stderr}"
+    );
 }
 
 #[test]
@@ -277,16 +356,26 @@ workers:
     let f = write_tmp_config(body);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "ghost"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "submit-test-job",
+            "ghost",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
     assert_eq!(out.status.code(), Some(1));
-    assert!(elapsed.as_secs_f64() < 1.0,
-        "expected fast-fail under 1s (no AMQP attempt), took {:?}", elapsed);
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "expected fast-fail under 1s (no AMQP attempt), took {:?}",
+        elapsed
+    );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("worker 'ghost' is disabled"),
-        "stderr should report the disabled worker, got: {stderr}");
+    assert!(
+        stderr.contains("worker 'ghost' is disabled"),
+        "stderr should report the disabled worker, got: {stderr}"
+    );
 }
 
 #[test]
@@ -313,16 +402,28 @@ workers:
 "#;
     let f = write_tmp_config(body);
     let out = Command::new(bin())
-        .env("OVERMIND_MASTER_AMQP", "amqp://poison-broker-must-not-be-used:5672")
-        .args(["--config", f.path().to_str().unwrap(), "submit-test-job", "worker-01"])
+        .env(
+            "OVERMIND_MASTER_AMQP",
+            "amqp://poison-broker-must-not-be-used:5672",
+        )
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "submit-test-job",
+            "worker-01",
+        ])
         .output()
         .unwrap();
     assert_ne!(out.status.code(), Some(0));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("127.0.0.1:1"),
-        "stderr should reveal the config URL was used, got: {stderr}");
-    assert!(!stderr.contains("poison-broker-must-not-be-used"),
-        "stderr leaked the env var URL — env override is still active: {stderr}");
+    assert!(
+        stderr.contains("127.0.0.1:1"),
+        "stderr should reveal the config URL was used, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("poison-broker-must-not-be-used"),
+        "stderr leaked the env var URL — env override is still active: {stderr}"
+    );
 }
 
 #[test]
@@ -330,7 +431,12 @@ fn bootstrap_worker_unknown_id_exits_1_fast() {
     let f = write_tmp_config(MINIMAL_CONFIG);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ghost"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "bootstrap-worker",
+            "ghost",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
@@ -378,7 +484,12 @@ workers:
     let f = write_tmp_config(body);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ghost"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "bootstrap-worker",
+            "ghost",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
@@ -412,7 +523,12 @@ workers:
     let f = write_tmp_config(body);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "mac-01"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "bootstrap-worker",
+            "mac-01",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
@@ -449,7 +565,12 @@ workers:
     let f = write_tmp_config(body);
     let start = Instant::now();
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ubuntu-01"])
+        .args([
+            "--config",
+            f.path().to_str().unwrap(),
+            "bootstrap-worker",
+            "ubuntu-01",
+        ])
         .output()
         .unwrap();
     let elapsed = start.elapsed();
@@ -472,7 +593,10 @@ fn bootstrap_worker_missing_config_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains(path), "stderr should name the missing path, got: {stderr}");
+    assert!(
+        stderr.contains(path),
+        "stderr should name the missing path, got: {stderr}"
+    );
 }
 
 #[test]
@@ -481,7 +605,11 @@ fn bootstrap_worker_help_mentions_ssh_identity() {
         .args(["bootstrap-worker", "--help"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "expected exit 0, got {:?}", out.status);
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}",
+        out.status
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains("--ssh-identity"),
@@ -525,7 +653,11 @@ workers: []
         .output()
         .expect("spawn");
 
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let marker_path = export_dir.join("test-marker.txt");
     let body = fs::read_to_string(&marker_path).expect("marker exists");
     assert!(body.starts_with("overmind-master-"), "got: {body:?}");
@@ -659,14 +791,15 @@ fn build_tracer_without_config_returns_exit_2() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = dir.path().join("does-not-exist.yaml");
     let out = Command::new(bin())
-        .args([
-            "--config",
-            cfg.to_str().expect("utf8 path"),
-            "build-tracer",
-        ])
+        .args(["--config", cfg.to_str().expect("utf8 path"), "build-tracer"])
         .output()
         .expect("invoke");
-    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -784,8 +917,8 @@ fn install_sh_step_11_5_runs_between_start_service_and_finalize() {
 
 #[test]
 fn overmind_service_requires_docker_service() {
-    let body = std::fs::read_to_string("../../systemd/overmind.service")
-        .expect("read overmind.service");
+    let body =
+        std::fs::read_to_string("../../systemd/overmind.service").expect("read overmind.service");
     let requires_line = body
         .lines()
         .find(|l| l.starts_with("Requires="))
@@ -819,5 +952,14 @@ fn install_sh_finalize_banner_documents_registry() {
     assert!(
         body.contains("private overlay network's ACL"),
         "finalize banner must mention operator network ACL responsibility"
+    );
+}
+
+#[test]
+fn overmind_service_pins_umask_0027() {
+    let unit = include_str!("../../../systemd/overmind.service");
+    assert!(
+        unit.lines().any(|l| l.trim() == "UMask=0027"),
+        "systemd/overmind.service must set UMask=0027 (D38). Current unit:\n{unit}"
     );
 }

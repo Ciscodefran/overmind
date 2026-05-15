@@ -38,7 +38,10 @@ fn job_result_success_round_trips_with_exit_code() {
         tracer_stdout: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
-    assert!(json.contains(r#""status":"Success""#), "status must be a bare string tag, got: {json}");
+    assert!(
+        json.contains(r#""status":"Success""#),
+        "status must be a bare string tag, got: {json}"
+    );
     let parsed: JobResult = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(parsed.exit_code, Some(0));
     assert_eq!(parsed.status, JobStatus::Success);
@@ -155,9 +158,15 @@ fn sample_result(tracer_stdout: Option<String>) -> JobResult {
 fn job_result_round_trip_with_tracer_stdout() {
     let r = sample_result(Some("overmind-master-1700000000\n".to_string()));
     let s = serde_json::to_string(&r).expect("serialize");
-    assert!(s.contains("\"tracer_stdout\":\"overmind-master-1700000000\\n\""), "got: {s}");
+    assert!(
+        s.contains("\"tracer_stdout\":\"overmind-master-1700000000\\n\""),
+        "got: {s}"
+    );
     let back: JobResult = serde_json::from_str(&s).expect("deserialize");
-    assert_eq!(back.tracer_stdout.as_deref(), Some("overmind-master-1700000000\n"));
+    assert_eq!(
+        back.tracer_stdout.as_deref(),
+        Some("overmind-master-1700000000\n")
+    );
 }
 
 #[test]
@@ -178,4 +187,84 @@ fn old_job_result_without_tracer_stdout_parses_to_none() {
     }"#;
     let r: JobResult = serde_json::from_str(s).expect("deserialize");
     assert!(r.tracer_stdout.is_none());
+}
+
+#[test]
+fn heartbeat_serializes_under_1kb_with_realistic_payload() {
+    use overmind::protocol::{Heartbeat, HostMetrics, LaneState, LaneStatus};
+    let hb = Heartbeat {
+        lanes: vec![LaneState {
+            id: 0,
+            state: LaneStatus::Working,
+            job_id: Some("job-abcdef01234567".to_string()),
+        }],
+        host: HostMetrics {
+            cpu_pct: 42.5,
+            mem_used_gb: 3.125,
+            disk_free_gb: 84.0,
+        },
+        ts: "2026-05-15T10:00:00.000Z".to_string(),
+    };
+    let bytes = serde_json::to_vec(&hb).expect("serialize");
+    assert!(
+        bytes.len() < 1024,
+        "heartbeat serialized to {} bytes (budget 1024)",
+        bytes.len()
+    );
+}
+
+#[test]
+fn heartbeat_round_trips_through_json() {
+    use overmind::protocol::{Heartbeat, HostMetrics, LaneState, LaneStatus};
+    let hb = Heartbeat {
+        lanes: vec![
+            LaneState {
+                id: 0,
+                state: LaneStatus::Idle,
+                job_id: None,
+            },
+            LaneState {
+                id: 1,
+                state: LaneStatus::Setup,
+                job_id: Some("j1".into()),
+            },
+            LaneState {
+                id: 2,
+                state: LaneStatus::Working,
+                job_id: Some("j2".into()),
+            },
+        ],
+        host: HostMetrics {
+            cpu_pct: 12.4,
+            mem_used_gb: 3.1,
+            disk_free_gb: 84.0,
+        },
+        ts: "2026-05-15T10:00:00.000Z".to_string(),
+    };
+    let json = serde_json::to_string(&hb).expect("serialize");
+    let back: Heartbeat = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back.lanes.len(), 3);
+    assert_eq!(back.lanes[0].state, LaneStatus::Idle);
+    assert_eq!(back.lanes[1].state, LaneStatus::Setup);
+    assert_eq!(back.lanes[2].state, LaneStatus::Working);
+    assert_eq!(back.lanes[2].job_id.as_deref(), Some("j2"));
+    assert!((back.host.cpu_pct - 12.4).abs() < 1e-9);
+    assert_eq!(back.ts, "2026-05-15T10:00:00.000Z");
+}
+
+#[test]
+fn lane_status_serializes_lowercase() {
+    use overmind::protocol::LaneStatus;
+    assert_eq!(
+        serde_json::to_string(&LaneStatus::Idle).unwrap(),
+        "\"idle\""
+    );
+    assert_eq!(
+        serde_json::to_string(&LaneStatus::Setup).unwrap(),
+        "\"setup\""
+    );
+    assert_eq!(
+        serde_json::to_string(&LaneStatus::Working).unwrap(),
+        "\"working\""
+    );
 }

@@ -59,3 +59,49 @@ pub struct JobResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracer_stdout: Option<String>,
 }
+
+/// Slice 7: per-lane state in a worker heartbeat payload. Phase 1 has
+/// at most one lane (`basic_qos=1`); the `Vec` shape is forward-
+/// compatible with Phase 2c's multi-lane workers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaneState {
+    pub id: u32,
+    pub state: LaneStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+/// Slice 7 minimal set. Phase 2c grows this to ~9 variants
+/// (`pending_user`, `crashed_silent`, etc.).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LaneStatus {
+    Idle,
+    Setup,
+    Working,
+}
+
+/// Slice 7: host-level metrics carried with each heartbeat. All three
+/// fields are best-effort instantaneous reads from `sysinfo`. `cpu_pct`
+/// is averaged across cores (0.0–100.0); `mem_used_gb` is RSS-equivalent;
+/// `disk_free_gb` is `available_space` on the deepest matching mount
+/// (Slice 7 spec D50 / worker `select_disk_mount`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HostMetrics {
+    pub cpu_pct: f64,
+    pub mem_used_gb: f64,
+    pub disk_free_gb: f64,
+}
+
+/// Slice 7: structured worker heartbeat. Published to the topic
+/// exchange `overmind.state` with routing key `worker.{id}.state` every
+/// `heartbeat.interval_seconds` (default 10 s). The master persists the
+/// most recent payload per worker into `state.db`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub lanes: Vec<LaneState>,
+    pub host: HostMetrics,
+    /// RFC3339 worker-clock timestamp. The master writes this verbatim
+    /// into `workers.last_seen_at` (D17).
+    pub ts: String,
+}

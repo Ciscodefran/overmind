@@ -628,3 +628,43 @@ workers:
         "expected master-side preflight error mentioning marker path, stderr: {stderr}"
     );
 }
+
+// ===== Slice 6: build-tracer =====
+
+#[test]
+fn build_tracer_help_documents_context_flag() {
+    let out = Command::new(bin())
+        .args(["build-tracer", "--help"])
+        .output()
+        .expect("invoke");
+    assert!(
+        out.status.success(),
+        "exit: {:?}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body = String::from_utf8(out.stdout).expect("utf8");
+    assert!(
+        body.contains("--context"),
+        "expected --context in help, got: {body}"
+    );
+}
+
+#[test]
+fn build_tracer_without_config_returns_exit_2() {
+    // The CLI's --config default is /etc/overmind/config.yaml. On a CI
+    // box that path doesn't exist, so loading it must fail with the
+    // usage-error exit code (2). We point at a deliberately missing
+    // file so behaviour is identical wherever the test runs.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = dir.path().join("does-not-exist.yaml");
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.to_str().expect("utf8 path"),
+            "build-tracer",
+        ])
+        .output()
+        .expect("invoke");
+    assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}

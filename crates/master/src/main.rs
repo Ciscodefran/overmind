@@ -65,6 +65,15 @@ enum Commands {
     /// Use this to recover after `rm`ing the marker for an --assert-nfs
     /// test, or any time you want a fresh ts.
     ResetNfsMarker,
+    /// Build docker/tracer/Dockerfile and push to
+    /// <docker_registry>/overmind/tracer:latest. Run once after install
+    /// (install.sh step 11.5 does this automatically) or any time you
+    /// want to refresh the tracer image.
+    BuildTracer {
+        /// Path to the build context (must contain Dockerfile).
+        #[arg(long, value_name = "PATH", default_value = "./docker/tracer")]
+        context: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -97,6 +106,7 @@ fn main() -> ExitCode {
             run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
         }
         Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
+        Some(Commands::BuildTracer { context }) => run_build_tracer(&cli.config, &context),
     }
 }
 
@@ -243,6 +253,24 @@ fn run_bootstrap_worker(
         config_path,
         ssh_identity,
     ))
+}
+
+fn run_build_tracer(config_path: &std::path::Path, context: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    match overmind::tracer::build_and_push(&cfg, context) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: build-tracer failed: {e:#}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_reset_nfs_marker(config_path: &std::path::Path) -> ExitCode {

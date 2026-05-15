@@ -6,5 +6,6 @@ pub mod config;
 pub mod nfs;
 pub mod protocol;
 pub mod registry;
+pub mod state;
 pub mod submit;
 pub mod tracer;

@@ -387,7 +387,7 @@ impl DockerSpawner {
 }
 
 #[async_trait::async_trait]
-impl crate::runtime::DockerKill for DockerSpawner {
+impl crate::execution::DockerKill for DockerSpawner {
     async fn kill(&self, container_id: &str) -> anyhow::Result<()> {
         DockerSpawner::kill(self, container_id).await
     }

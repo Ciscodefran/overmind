@@ -1,0 +1,58 @@
+# Overmind Context
+
+Overmind coordinates a master and workers to execute jobs on remote worker hosts and verify cluster foundation behavior.
+
+## Language
+
+**Worker Job**:
+A unit of work assigned to one worker that produces exactly one **Job Result**.
+_Avoid_: Delivery, message, task
+
+**Worker AMQP Consume Loop**:
+The worker boundary that consumes AMQP deliveries, validates the AMQP envelope, delegates valid **Worker Jobs**, publishes replies, and acknowledges deliveries.
+_Avoid_: Worker runtime, executor
+
+**Worker Job Execution**:
+The worker boundary that executes one valid **Worker Job**, handles execution deadlines and assertions, maps Docker outcomes, and returns the resulting **Job Result** plus lane transitions.
+_Avoid_: AMQP handler, consume loop
+
+**Worker Execution Module**:
+The worker module that owns **Worker Job Execution** behavior independently from AMQP delivery handling.
+_Avoid_: Runtime, consume loop
+
+**Job Result**:
+The outcome returned by a **Worker Job** execution and published back to the master.
+_Avoid_: Reply, response, Docker result
+
+**Lane Transition**:
+A worker-local state change that the runtime publishes to heartbeat state, such as idle to working or working to idle.
+_Avoid_: Cleanup, result state
+
+**Worker Job Execution Output**:
+The local output of **Worker Job Execution**, consisting of one **Job Result** and any recorded **Lane Transitions** observed during execution.
+_Avoid_: JobResult, AMQP reply
+
+## Relationships
+
+- A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
+- A **Worker AMQP Consume Loop** delegates valid jobs to the **Worker Execution Module**.
+- A **Worker Job Execution** produces exactly one **Worker Job Execution Output** for one **Worker Job**.
+- A **Worker Job Execution** emits **Lane Transitions** as execution progresses so heartbeat state changes remain timely.
+- A **Worker Job Execution Output** contains exactly one **Job Result** and may record emitted **Lane Transitions** for verification.
+- An expired **Worker Job** produces a **Job Result** without a working **Lane Transition**.
+- A **Job Result** is master-visible wire protocol; a **Lane Transition** is worker-local heartbeat state.
+
+## Example Dialogue
+
+> **Dev:** "Should the consume loop decide whether an NFS assertion failure is a Docker failure?"
+> **Domain expert:** "No. Once the AMQP envelope has been validated, **Worker Job Execution** owns that decision and returns the **Job Result**."
+
+> **Dev:** "Should we add lane state to **Job Result** so the master can see cleanup?"
+> **Domain expert:** "No. **Job Result** is the AMQP reply; **Lane Transitions** stay separate in **Worker Job Execution Output** and feed heartbeat state."
+
+> **Dev:** "Can **Worker Job Execution** return all **Lane Transitions** after the job finishes?"
+> **Domain expert:** "It may record them, but it must emit them during execution so heartbeats show the worker as working while the job is still running."
+
+## Flagged Ambiguities
+
+- "runtime" was used to mean both AMQP delivery handling and job execution. Resolved: **Worker AMQP Consume Loop** handles AMQP lifecycle; **Worker Job Execution** handles valid job semantics.

@@ -59,11 +59,15 @@ pub struct JobResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracer_stdout: Option<String>,
 
-    /// Slice 8: image reference the worker passed to `docker create`,
-    /// echoed back on the success path. Master compares this against
-    /// `cfg.master.docker_registry` for the `--assert-registry` check.
-    /// None on Failure/Expired (no container was created) and on
-    /// pre-slice-8 worker binaries.
+    /// Slice 8: image reference the worker passed to `docker create`.
+    /// Populated on every reply path where a container creation was
+    /// attempted (the slice-2 tracer Success branch and the slice-5
+    /// assert-NFS branch — including the assert-NFS subcase where the
+    /// watchdog flips `status` to Failure post-creation). Master compares
+    /// this against `cfg.master.docker_registry` for the
+    /// `--assert-registry` check. None on paths where no `docker create`
+    /// happened (Expired, NFS preflight errors, docker-spawn errors) and
+    /// on pre-slice-8 worker binaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pulled: Option<String>,
 }

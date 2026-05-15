@@ -430,7 +430,7 @@ async fn handle_delivery(
                     ended_at,
                     error,
                     tracer_stdout: if failed { None } else { Some(out.stdout) },
-                    image_pulled: None,
+                    image_pulled: Some(job.image.clone()),
                 }
             }
             Ok(Err(e)) => {
@@ -511,7 +511,7 @@ async fn handle_delivery(
                 ended_at,
                 error: None,
                 tracer_stdout: None,
-                image_pulled: None,
+                image_pulled: Some(job.image.clone()),
             },
             Err(e) => {
                 tracing::error!("docker run failed for job {}: {e:#}", job.job_id);

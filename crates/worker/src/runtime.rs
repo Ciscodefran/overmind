@@ -18,6 +18,15 @@ pub const NFS_MARKER_HOST_PATH: &str = "/mnt/overmind/test-marker.txt";
 pub const NFS_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 pub const NFS_PROBE_FAILS_BEFORE_KILL: u32 = 3;
 
+/// Slice 5: outer deadline on `run_with_assertions` when `assert_nfs=true`.
+/// The watchdog fires SIGKILL at ~15 s, but a container blocked on a
+/// `hard` NFS mount can stay in kernel D-state and never let
+/// `wait_container` return. Without this outer bound, `handle_delivery`
+/// would pin the worker against its `basic_qos(1)` slot indefinitely.
+/// 25 s sits comfortably past the watchdog (3 × 5 s + 2 s ≈ 17 s) and
+/// well below the master's 30 s submit deadline.
+pub const ASSERT_NFS_RUN_DEADLINE: Duration = Duration::from_secs(25);
+
 /// Slice 5: small surface over Docker's kill semantics, so the watchdog
 /// is testable without bollard. Implemented for `crate::docker::DockerSpawner`
 /// in production (Task 13).
@@ -290,11 +299,19 @@ async fn handle_delivery(
             .await
         });
 
-        let outcome = spawner
-            .run_with_assertions(&job.image, &job.cmd, id_tx, |container_id| {
+        // Outer deadline: protects against `wait_container` never
+        // returning when a `hard` NFS mount holds the container's read
+        // syscall in kernel D-state (SIGKILL is queued but the syscall
+        // doesn't return until NFS does). The watchdog still fires kill
+        // first; this is the safety net that lets the worker move on
+        // when kill can't unblock the kernel.
+        let outcome = tokio::time::timeout(
+            ASSERT_NFS_RUN_DEADLINE,
+            spawner.run_with_assertions(&job.image, &job.cmd, id_tx, |container_id| {
                 tracing::info!("spawned container {container_id} for job {job_id_for_log}");
-            })
-            .await;
+            }),
+        )
+        .await;
 
         // Stop the watchdog as soon as the container is done — on the
         // happy path this fires before any probe interval elapses, so
@@ -304,7 +321,7 @@ async fn handle_delivery(
         let ended_at = Some(overmind::protocol::now_rfc3339());
 
         match outcome {
-            Ok(out) => {
+            Ok(Ok(out)) => {
                 let error = watchdog_msg;
                 let failed = error.is_some();
                 let status = if failed { JobStatus::Failure } else { JobStatus::Success };
@@ -320,7 +337,7 @@ async fn handle_delivery(
                     tracer_stdout: if failed { None } else { Some(out.stdout) },
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
                 JobResult {
                     job_id: job.job_id.clone(),
@@ -331,6 +348,34 @@ async fn handle_delivery(
                     started_at,
                     ended_at,
                     error: Some(format!("{e:#}")),
+                    tracer_stdout: None,
+                }
+            }
+            Err(_elapsed) => {
+                // Worker deadline beat both the watchdog kill and
+                // `wait_container`. Almost certainly a wedged container
+                // on a `hard` NFS mount. Prefer the watchdog's specific
+                // diagnostic if it set one, otherwise synthesize.
+                let error = Some(watchdog_msg.unwrap_or_else(|| {
+                    format!(
+                        "NFS unreachable (in-flight): container wait timed out after {}s; container abandoned",
+                        ASSERT_NFS_RUN_DEADLINE.as_secs()
+                    )
+                }));
+                tracing::error!(
+                    "job {} container wait timed out after {}s; abandoning",
+                    job.job_id,
+                    ASSERT_NFS_RUN_DEADLINE.as_secs()
+                );
+                JobResult {
+                    job_id: job.job_id.clone(),
+                    worker_id: worker_id.to_string(),
+                    status: JobStatus::Failure,
+                    exit_code: None,
+                    container_id: None,
+                    started_at,
+                    ended_at,
+                    error,
                     tracer_stdout: None,
                 }
             }

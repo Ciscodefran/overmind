@@ -290,3 +290,53 @@ fn check_nfs_post_read_failure_surfaces() {
     let err = overmind::verify::check_nfs(&cfg, "anything".into(), &r).unwrap_err();
     assert!(err.contains("reading post-completion marker"), "got: {err}");
 }
+
+// -- T8: check_registry ------------------------------------------------------
+
+fn result_with_image(image: Option<&str>) -> JobResult {
+    JobResult {
+        job_id: "j".into(),
+        worker_id: "w".into(),
+        status: JobStatus::Success,
+        exit_code: Some(0),
+        container_id: Some("c".into()),
+        started_at: None,
+        ended_at: None,
+        error: None,
+        tracer_stdout: None,
+        image_pulled: image.map(str::to_string),
+    }
+}
+
+#[test]
+fn check_registry_match_passes() {
+    let r = result_with_image(Some("master.tailnet:5000/overmind/tracer:latest"));
+    let ev = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap();
+    assert_eq!(ev.image_pulled, "master.tailnet:5000/overmind/tracer:latest");
+    assert_eq!(ev.expected_prefix, "master.tailnet:5000/");
+}
+
+#[test]
+fn check_registry_prefix_without_slash_does_not_count() {
+    // D3: trailing-slash discipline. A registry host name that prefix-
+    // matches another host (or a typo'd suffix) must FAIL.
+    let r = result_with_image(Some("master.tailnet:5000abc/foo/bar:latest"));
+    let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
+    assert!(err.contains("expected prefix master.tailnet:5000/"), "got: {err}");
+}
+
+#[test]
+fn check_registry_docker_hub_image_fails() {
+    let r = result_with_image(Some("docker.io/library/busybox:latest"));
+    let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
+    assert!(err.contains("image_pulled = docker.io/library/busybox:latest"), "got: {err}");
+    assert!(err.contains("expected prefix master.tailnet:5000/"), "got: {err}");
+}
+
+#[test]
+fn check_registry_missing_field_fails_with_diagnostic() {
+    let r = result_with_image(None);
+    let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
+    assert!(err.contains("worker did not return image_pulled"), "got: {err}");
+    assert!(err.contains("predates slice 8"), "got: {err}");
+}

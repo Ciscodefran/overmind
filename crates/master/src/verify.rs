@@ -182,3 +182,27 @@ pub fn check_nfs(
         worker_stdout: got.to_string(),
     })
 }
+
+/// Slice 8 registry assertion: confirm the image the worker echoed back
+/// is from the master's configured private registry. Compares
+/// `result.image_pulled` against `format!("{docker_registry}/")` (with
+/// trailing slash — D3, prevents `r:5000` from prefix-matching
+/// `r:5000abc/...`).
+pub fn check_registry(
+    docker_registry: &str,
+    result: &JobResult,
+) -> Result<RegistryEvidence, String> {
+    let image_pulled = result
+        .image_pulled
+        .clone()
+        .ok_or_else(|| {
+            "worker did not return image_pulled (worker binary predates slice 8)".to_string()
+        })?;
+    let expected_prefix = format!("{docker_registry}/");
+    if !image_pulled.starts_with(&expected_prefix) {
+        return Err(format!(
+            "image_pulled = {image_pulled}, expected prefix {expected_prefix}"
+        ));
+    }
+    Ok(RegistryEvidence { image_pulled, expected_prefix })
+}

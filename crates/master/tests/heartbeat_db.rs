@@ -192,3 +192,61 @@ async fn open_read_only_does_not_create_parent_dir() {
         "open_read_only MUST NOT create directories"
     );
 }
+
+#[tokio::test]
+async fn upsert_worker_inserts_then_lists() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    s.upsert_worker(
+        "worker-01",
+        r#"{"lanes":[],"host":{"cpu_pct":1.0,"mem_used_gb":2.0,"disk_free_gb":3.0},"ts":"2026-05-15T10:00:00.000Z"}"#,
+        "2026-05-15T10:00:00.000Z",
+    )
+    .await
+    .unwrap();
+    let rows = s.list_workers().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "worker-01");
+    assert_eq!(rows[0].last_seen_at, "2026-05-15T10:00:00.000Z");
+    assert!(!rows[0].stale, "freshly upserted row is not stale");
+    assert!(rows[0].last_payload.contains("cpu_pct"));
+}
+
+#[tokio::test]
+async fn upsert_worker_replaces_on_conflict_and_clears_stale() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    // First upsert.
+    s.upsert_worker("worker-01", "{\"v\":1}", "2026-05-15T10:00:00.000Z")
+        .await
+        .unwrap();
+    // Manually flip stale=1 in the DB to simulate a reaper run.
+    {
+        let conn = rusqlite::Connection::open(
+            overmind::state::resolve_sqlite_path(&url).unwrap(),
+        )
+        .unwrap();
+        conn.execute("UPDATE workers SET stale = 1 WHERE id = ?1", ["worker-01"])
+            .unwrap();
+    }
+    // Second upsert with a newer payload + ts.
+    s.upsert_worker("worker-01", "{\"v\":2}", "2026-05-15T10:00:10.000Z")
+        .await
+        .unwrap();
+    let rows = s.list_workers().await.unwrap();
+    assert_eq!(rows.len(), 1, "still one row — INSERT OR REPLACE keyed on id");
+    assert_eq!(rows[0].last_seen_at, "2026-05-15T10:00:10.000Z");
+    assert_eq!(rows[0].last_payload, "{\"v\":2}");
+    assert!(!rows[0].stale, "upsert clears stale flag");
+}
+
+#[tokio::test]
+async fn list_workers_returns_rows_ordered_by_id() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+    s.upsert_worker("worker-03", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
+    s.upsert_worker("worker-01", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
+    s.upsert_worker("worker-02", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
+    let ids: Vec<String> = s.list_workers().await.unwrap().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec!["worker-01", "worker-02", "worker-03"]);
+}

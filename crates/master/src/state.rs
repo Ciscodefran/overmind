@@ -209,10 +209,61 @@ impl StateStore {
         .context("spawn_blocking pragma")?
     }
 
-    /// Stub — implemented in Task 8. Returns an empty Vec for now so
-    /// Task 6 tests can compile.
+    pub async fn upsert_worker(
+        &self,
+        id: &str,
+        payload_json: &str,
+        ts_rfc3339: &str,
+    ) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        let payload = payload_json.to_string();
+        let ts = ts_rfc3339.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.blocking_lock();
+            conn.execute(
+                "INSERT INTO workers (id, last_seen_at, last_payload, stale)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(id) DO UPDATE SET
+                   last_seen_at = excluded.last_seen_at,
+                   last_payload = excluded.last_payload,
+                   stale        = 0",
+                params![id, ts, payload],
+            )
+            .with_context(|| format!("upserting worker {id}"))?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking upsert")?
+    }
+
     pub async fn list_workers(&self) -> Result<Vec<WorkerRow>> {
-        Ok(Vec::new())
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<WorkerRow>> {
+            let conn = pool.blocking_lock();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, last_seen_at, last_payload, stale
+                     FROM workers ORDER BY id ASC",
+                )
+                .context("preparing list_workers query")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(WorkerRow {
+                        id: row.get(0)?,
+                        last_seen_at: row.get(1)?,
+                        last_payload: row.get(2)?,
+                        stale: row.get::<_, i64>(3)? != 0,
+                    })
+                })
+                .context("running list_workers")?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .context("collecting list_workers")?;
+            Ok(rows)
+        })
+        .await
+        .context("spawn_blocking list_workers")?
     }
 }
 

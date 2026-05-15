@@ -248,8 +248,10 @@ impl DockerSpawner {
             stdout.push_str(TRUNC_SUFFIX);
         }
 
-        // Force-remove now that we have the exit code + stdout.
-        let _ = self
+        // Force-remove now that we have the exit code + stdout. Spec
+        // §11 step 9: log on error (auto_remove is off on this path, so
+        // a silent failure here would leak containers on the worker).
+        if let Err(e) = self
             .client
             .remove_container(
                 &container_id,
@@ -258,7 +260,10 @@ impl DockerSpawner {
                     ..Default::default()
                 }),
             )
-            .await;
+            .await
+        {
+            tracing::warn!("failed to remove assertion container {container_id}: {e:#}");
+        }
 
         Ok(ContainerWithStdout {
             container_id,

@@ -78,13 +78,13 @@ The Slice 1 install path, Slice 4 worker bootstrap, Slice 5 NFS path, and Slice 
 | D32 | Heartbeat type lives in the `overmind` lib?             | Yes — `protocol.rs` already houses `Job` / `JobResult`. We add `Heartbeat`, `LaneState`, `LaneStatus` (enum), `HostMetrics` next to them. Worker depends on `overmind` via path already; this avoids a fourth crate. |
 | D33 | Concurrent worker writes — corruption test?             | New test `tests/heartbeat_concurrent.rs` spawns 4 ingestor tasks against one StateStore writing 200 unique-id heartbeats each (no shared id). Asserts the table has exactly 800 rows, no errors, no `SQLITE_BUSY` propagated. This validates the WAL + busy_timeout combination. |
 | D34 | 2 KB/sec sanity-check test?                             | A unit test in `protocol.rs` serializes 1000 sample heartbeats with varying lane states and asserts `mean(len) < 1024`. We do NOT measure wire traffic during integration tests — the issue AC says "sanity check; not a hard SLA". |
-| D35 | install.sh / systemd unit changes?                      | None. The Slice 6 unit (`After=`, `Requires=`) and dirs already cover `/var/lib/overmind`. The default config rendered in step 10.5 already sets `database_url: "sqlite:///var/lib/overmind/state.db"`. The state DB is created lazily by the master daemon on first start. |
+| D35 | install.sh / systemd unit changes?                      | **systemd/overmind.service gains `UMask=0027`.** install.sh and the dir layout are otherwise unchanged. The Slice 6 unit (`After=`, `Requires=`) and dirs already cover `/var/lib/overmind`. The default config rendered in step 10.5 already sets `database_url: "sqlite:///var/lib/overmind/state.db"`. The state DB is created lazily by the master daemon on first start, and the new `UMask=0027` is what makes rusqlite's `open()` produce `0640` for `state.db` *and* the `state.db-wal` / `state.db-shm` peer files SQLite spawns in WAL mode (see D38). |
 | D36 | Bootstrap-worker changes?                               | None. `render_env_file` is unchanged (no new env var per D27). The worker's `--heartbeat-interval-secs` flag defaults to 10 s with no override; the unit's `ExecStart` therefore stays byte-identical. A future slice that introduces operator-tunable per-worker intervals can add the flag to ExecStart + worker.env in one focused change. |
 | D37 | Worker-bootstrap.sh changes?                            | None. Script signature, positional surface, and `daemon.json` flow are all unchanged from Slice 6. The worker's mount of `/mnt/overmind` is established by Slice 4/5 already. |
-| D38 | UID separation?                                         | Per `[[feedback_uid_separation]]`: the state.db file is owned `overmind:overmind` (the master daemon's runtime user, allocator-chosen UID). Permissions `0640`. Workers never touch the DB. No UID 1000 hard-coding. |
+| D38 | UID separation + file mode on `state.db`?               | Per `[[feedback_uid_separation]]`: ownership `overmind:overmind` (master-daemon runtime user, allocator-chosen UID). Workers never touch the DB. No UID 1000 hard-coding. **The `0640` mode is enforced by two belts:** (a) systemd `UMask=0027` on `overmind.service` (D35) — load-bearing, covers SQLite's `state.db-wal` / `state.db-shm` peer files automatically; (b) a defensive `std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640))` call inside `StateStore::open` immediately after rusqlite opens the file — covers the dev-run path (cargo run) where systemd's umask is not in effect, and survives the case where an operator's earlier 0644 file already exists on disk. The WAL/SHM files are NOT chmod'd individually (they're recreated by SQLite on demand); systemd UMask is the contract that keeps them at 0640. |
 | D39 | Provider-neutral language?                              | Per `[[feedback_provider_neutral_networking]]`: the heartbeat path moves over the broker, which is private-network reachable. Spec text never names Tailscale; the existing Brainstorming.md "Tailscale" references are pre-existing and not touched. |
 | D40 | Test-script privilege boundary?                         | Per `[[feedback_test_scripts_use_overmind_user]]`: `slice7_e2e.sh` uses `sudo -u overmind` for every `overmind` and `overmind-worker` invocation, matching slices 4/5/6. The host user need not be in any group. |
-| D41 | Exit codes for `overmind status`?                       | `0` table printed successfully (even when empty); `2` config error (missing config, unparseable, invalid `database_url`); `1` DB read error (file missing → "daemon has not run yet"; corruption → propagate rusqlite message). Matches the slice-3/4/5/6 policy. |
+| D41 | Exit codes for `overmind status`?                       | `0` table printed successfully (even when empty rows in a real DB); `2` config error OR `StoreError::Missing` (config missing/unparseable, invalid `database_url`, **or** the DB file does not exist — both are "operator hasn't completed setup" class errors that the CLI must distinguish from "daemon ran but no heartbeats yet"); `1` DB present but unreadable / corrupt (propagate rusqlite message). Matches the slice-3/4/5/6 policy. |
 | D42 | Daemon-side error handling for ingestor?                | Ingestor task wraps every per-message body in a try-block that logs at WARN on JSON parse error, ERROR on SQLite write error, and continues. The task only exits when (a) the consumer stream returns `None` (broker disconnect — lapin auto-reconnects on next consume) or (b) the shutdown signal flips. The daemon does NOT restart itself on ingestor errors; systemd's `Restart=on-failure` will pick up a non-zero exit if the whole task panics. |
 | D43 | Daemon-side error handling for reaper?                  | Reaper task uses `tokio::time::interval` (5 s). Each tick runs the `UPDATE` inside `spawn_blocking`; errors log at WARN and the loop continues. A pathological broken connection (e.g. file deleted on disk) keeps logging, but no automatic remediation — the master daemon assumes its filesystem is consistent. |
 | D44 | Heartbeat compaction at master?                         | None. Every heartbeat overwrites the prior row (INSERT OR REPLACE keyed on id). No history table in Phase 1. A future slice may add a `worker_events` audit log; out of scope here. |
@@ -92,6 +92,8 @@ The Slice 1 install path, Slice 4 worker bootstrap, Slice 5 NFS path, and Slice 
 | D46 | New `overmind config show` command?                     | Yes — straightforward 5-line subcommand identical to current `run_status`. Preserves the YAML-dump behaviour callers (tests, operators copy-pasting status output) currently rely on. |
 | D47 | Migration of internal callers of `overmind status`?     | `crates/master/tests/cli.rs` and any docs that mention `overmind status` for config-purposes update to `overmind config show`. The grep blast radius is small (single test file). |
 | D48 | `sysinfo` build cost?                                   | sysinfo 0.30 is ~25k LOC including system bindings, but compiles cleanly without C deps on Linux. Workspace build time goes up by ~3 s on a warm cache; cold-cache cost is comparable to `serde`. Acceptable. |
+| D49 | Read-only DB path for `overmind status`?                | **`StateStore::open_read_only(url) -> Result<Self, StoreError>` is a distinct entry point from `open(url)`.** It opens the SQLite file with `OpenFlags::SQLITE_OPEN_READ_ONLY \| SQLITE_OPEN_URI \| SQLITE_OPEN_NO_MUTEX`, does NOT `create_dir_all`, does NOT issue `CREATE`/`PRAGMA` writes, and does NOT run the migration loop. Returns a typed `StoreError::Missing { path }` when the file does not exist (rather than reading into a freshly-fabricated empty DB). `run_status` maps `StoreError::Missing` to exit 2 with the message `error: state DB <path> does not exist — has 'overmind master' run yet?`, and any other open/read failure to exit 1. The daemon's `run_master` keeps using `open(url)` (which mkdir-p's, opens RW+CREATE, and migrates). Without this split, a `status` call against a typo'd `database_url` or a fresh machine would silently materialise an empty schema and print `(no workers have reported yet)` — masking both operator errors. |
+| D50 | Disk-mount selection rule for the heartbeat host metric? | **Longest-matching mountpoint wins**, root only as last-resort fallback. The Slice 7 worker computes `disk_free_gb` by iterating `sysinfo::Disks`, filtering to mounts where `target.starts_with(mount.mount_point())`, then picking `max_by_key(|d| d.mount_point().as_os_str().len())`. `PathBuf::starts_with` is path-component-based — both `/` and `/mnt/overmind` "contain" the target `/mnt/overmind`, and only the longest match is operator-meaningful. If no mount matches, fall back to the `/` entry's `available_space`; if no `/` entry either, emit `disk_free_gb: 0.0` and log at WARN once. Without longest-match, hosts where sysinfo enumerates `/` before `/mnt/overmind` would report host-root free space, masking low NFS capacity. |
 
 ## 4. Repository layout (post-Slice-7)
 
@@ -140,7 +142,7 @@ overmind/
 │       ├── slice6_e2e.sh          # unchanged
 │       └── slice7_e2e.sh          # NEW: opt-in OVERMIND_E2E=1, 4 cases
 ├── systemd/
-│   ├── overmind.service           # unchanged
+│   ├── overmind.service           # CHANGED: + UMask=0027 (D35, D38)
 │   └── overmind-worker.service    # unchanged (ExecStart already templated)
 ├── docs/superpowers/specs/
 │   └── 2026-05-15-phase-1-slice-7-heartbeat-state-db.md   # this spec
@@ -342,11 +344,21 @@ impl HeartbeatTask {
         disks.refresh();
         let cpu_pct = sys.global_cpu_info().cpu_usage() as f64;
         let mem_used_gb = (sys.used_memory() as f64) / 1_073_741_824.0;
-        let disk_free_gb = disks
+        // D50: longest-match wins. PathBuf::starts_with is component-
+        // based, so /mnt/overmind also "starts with" /; without picking
+        // the deepest match we'd report root free space on every host.
+        let best = disks
             .iter()
-            .find(|d| self.disk_target.starts_with(d.mount_point()))
-            .map(|d| (d.available_space() as f64) / 1_073_741_824.0)
-            .unwrap_or(0.0);
+            .filter(|d| self.disk_target.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len());
+        let disk_free_gb = match best {
+            Some(d) => (d.available_space() as f64) / 1_073_741_824.0,
+            None => disks
+                .iter()
+                .find(|d| d.mount_point() == std::path::Path::new("/"))
+                .map(|d| (d.available_space() as f64) / 1_073_741_824.0)
+                .unwrap_or(0.0),
+        };
         Heartbeat {
             lanes: lanes.to_vec(),
             host: HostMetrics { cpu_pct, mem_used_gb, disk_free_gb },
@@ -396,6 +408,40 @@ pub struct WorkerRow {
     pub stale: bool,
 }
 
+// Hand-rolled (no `thiserror` dep — matches the project's existing
+// `ConfigError` style in crates/master/src/config.rs).
+#[derive(Debug)]
+pub enum StoreError {
+    Missing { path: PathBuf },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Missing { path } => write!(
+                f,
+                "state DB {} does not exist — has 'overmind master' run yet?",
+                path.display()
+            ),
+            StoreError::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StoreError::Missing { .. } => None,
+            StoreError::Other(e) => Some(e.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for StoreError {
+    fn from(e: anyhow::Error) -> Self { StoreError::Other(e) }
+}
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, "
         CREATE TABLE workers (
@@ -408,6 +454,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
 ];
 
 impl StateStore {
+    /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
+    /// runs migrations, and chmods the file to 0640 (D38 defence-in-
+    /// depth alongside systemd UMask=0027).
     pub async fn open(database_url: &str) -> Result<Self> {
         let path = resolve_sqlite_path(database_url)?;
         if let Some(dir) = path.parent() {
@@ -427,8 +476,50 @@ impl StateStore {
             conn.pragma_update(None, "busy_timeout", 5000)?;
             conn.pragma_update(None, "foreign_keys", "ON")?;
             run_migrations(&conn)?;
+            // Defence-in-depth (D38): even if systemd UMask isn't in
+            // effect (cargo run, container without proper unit), force
+            // 0640 on the main DB file. WAL/SHM peers rely on UMask.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o640);
+                if let Err(e) = std::fs::set_permissions(&path_clone, perms) {
+                    tracing::warn!("setting 0640 on {}: {e}", path_clone.display());
+                }
+            }
             Ok(conn)
         }).await??;
+        Ok(Self { pool: Arc::new(Mutex::new(conn)), path })
+    }
+
+    /// Read-only entry point for `overmind status` (D23, D49). Does
+    /// NOT create directories, does NOT create the DB file, does NOT
+    /// run migrations. Returns `StoreError::Missing` when the file
+    /// does not exist so callers can produce a "has the daemon run
+    /// yet?" diagnostic instead of silently presenting an empty table
+    /// from a freshly-fabricated schema.
+    pub async fn open_read_only(database_url: &str) -> Result<Self, StoreError> {
+        let path = resolve_sqlite_path(database_url).map_err(StoreError::Other)?;
+        if !path.exists() {
+            return Err(StoreError::Missing { path });
+        }
+        let path_clone = path.clone();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let conn = Connection::open_with_flags(
+                &path_clone,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("opening {} read-only", path_clone.display()))?;
+            // No PRAGMA writes; no migrations. `busy_timeout` is fine to
+            // set on a read-only connection (it only affects local
+            // waits) and avoids spurious SQLITE_BUSY if the daemon is
+            // mid-WAL-checkpoint when status runs.
+            conn.pragma_update(None, "busy_timeout", 5000)?;
+            Ok(conn)
+        })
+        .await
+        .map_err(|e| StoreError::Other(anyhow::anyhow!(e)))??;
         Ok(Self { pool: Arc::new(Mutex::new(conn)), path })
     }
 
@@ -704,27 +795,37 @@ Note: the pre-Slice-7 `run_master` did NOT load the config (Slice 6 had no need)
 
 ```rust
 fn run_status(config_path: &std::path::Path, as_json: bool) -> ExitCode {
-    let cfg = match overmind::config::load_from_path(config_path) { /* ... */ };
+    let cfg = match overmind::config::load_from_path(config_path) { /* exit 2 */ };
     init_tracing();
     let rt = /* ... */;
     rt.block_on(async {
-        let store = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+        // D49: read-only path. Distinguishes "file missing" (exit 2)
+        // from "file present but unreadable / corrupt" (exit 1) so a
+        // typo'd database_url or a fresh box surfaces an error
+        // instead of silently materialising an empty schema.
+        let store = match overmind::state::StateStore::open_read_only(
+            &cfg.master.database_url,
+        ).await {
             Ok(s) => s,
-            Err(e) => {
+            Err(overmind::state::StoreError::Missing { path }) => {
                 let _ = writeln!(io::stderr(),
-                    "error: state DB unavailable ({e}); has `overmind master` run yet?");
+                    "error: state DB {} does not exist — has `overmind master` run yet?",
+                    path.display());
+                return ExitCode::from(2);
+            }
+            Err(overmind::state::StoreError::Other(e)) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
                 return ExitCode::from(1);
             }
         };
         let rows = match store.list_workers().await {
             Ok(r) => r,
-            Err(e) => { /* exit 1 */ }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: reading state DB: {e:#}");
+                return ExitCode::from(1);
+            }
         };
-        if as_json {
-            print_json(&rows)
-        } else {
-            print_table(&rows)
-        }
+        if as_json { print_json(&rows) } else { print_table(&rows) }
         ExitCode::SUCCESS
     })
 }
@@ -836,10 +937,13 @@ Mapped to the issue's acceptance criteria:
 In addition:
 - `tests/config.rs::heartbeat_subsection_accepts_defaults` — config without `heartbeat:` parses, validate accepts.
 - `tests/config.rs::heartbeat_invalid_when_interval_exceeds_threshold` — validation rejects `interval_seconds > stale_threshold_seconds`.
-- `tests/status_cli.rs::status_renders_empty_table_friendly` — `(no workers have reported yet)` literal.
+- `tests/status_cli.rs::status_renders_empty_table_friendly` — `(no workers have reported yet)` literal *when the DB exists*.
+- `tests/status_cli.rs::status_exits_2_when_db_missing` — D49: point `database_url` at a tempdir path that does not exist, run `overmind status`, assert exit code 2 and the "has 'overmind master' run yet?" stderr message, **and** assert no file was created at that path (read-only contract).
 - `tests/status_cli.rs::status_json_round_trips` — JSON output is well-formed and matches the storage row shape.
 - `tests/heartbeat_db.rs::mark_stale_flips_in_both_directions` — directly invoke `mark_stale` against fixture rows older/newer than threshold; assert resulting `stale` column matches.
+- `tests/heartbeat_db.rs::open_sets_mode_0640` — D38: after `StateStore::open` against a tempfile, assert `metadata().permissions().mode() & 0o777 == 0o640`. Test is `#[cfg(unix)]` and runs under whatever umask cargo inherits — the explicit `set_permissions` call is what makes the assertion stable.
 - `crates/worker/tests/heartbeat_publisher.rs` — D45 (cadence + transitions + shutdown).
+- `crates/worker/tests/heartbeat_publisher.rs::disk_selects_deepest_mount` — D50: feed the host-metrics path a synthetic `Disks` iterator containing both `/` and `/mnt/overmind`, assert `disk_free_gb` matches the `/mnt/overmind` entry regardless of iteration order.
 
 ## 7. Risks / open questions
 

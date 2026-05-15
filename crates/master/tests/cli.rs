@@ -417,6 +417,43 @@ workers:
 }
 
 #[test]
+fn bootstrap_worker_missing_nfs_host_fails_fast() {
+    // Slice 5: an existing pre-Slice-5 config (no nfs_host) should load
+    // cleanly for status/submit-test-job, but bootstrap-worker must
+    // fast-fail with a clear "set master.nfs_host" message before any
+    // SSH attempt.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ubuntu-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ubuntu-01"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 2.0, "fast-fail took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("master.nfs_host must be set"),
+        "expected master.nfs_host hint, got: {stderr}"
+    );
+}
+
+#[test]
 fn bootstrap_worker_missing_config_exits_2() {
     let path = "/tmp/overmind-slice4-does-not-exist.yaml";
     let _ = std::fs::remove_file(path);

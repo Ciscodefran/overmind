@@ -10,9 +10,12 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
-  # The master's NFS host as workers should mount it. "localhost" works
-  # for a single-box smoke; remote workers MUST set this to the master's
-  # private-network-reachable name or address.
+  # The master's NFS host as workers should mount it.
+  # Optional at the schema level — `status` and plain `submit-test-job`
+  # do not need it. REQUIRED when running `bootstrap-worker` (it is
+  # rendered into the worker's /etc/fstab as <nfs_host>:/srv/overmind).
+  # "localhost" works for a single-box smoke; remote workers MUST set
+  # this to the master's private-network-reachable name or address.
   nfs_host: "localhost"
 
 workers:

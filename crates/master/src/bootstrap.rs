@@ -23,6 +23,12 @@ pub enum BootstrapError {
     RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
     UnitTemplate(String),
     AmqpUrlInvalid { reason: String },
+    /// Slice 5: `master.nfs_host` is required for `bootstrap-worker`
+    /// because the bash payload renders `<nfs_host>:/srv/overmind` into
+    /// the worker's `/etc/fstab`. We surface this as a runtime error
+    /// (not a schema error) so commands that don't need NFS — `status`,
+    /// plain `submit-test-job` — still load existing configs cleanly.
+    MissingNfsHost { config_path: PathBuf },
     WorkerNotReady {
         worker_id: String,
         deadline_secs: u64,
@@ -80,6 +86,11 @@ impl fmt::Display for BootstrapError {
                 write!(f, "master.rabbitmq_url contains characters unsafe for systemd EnvironmentFile: {reason}")
             }
             BootstrapError::UnitTemplate(msg) => write!(f, "unit template error: {msg}"),
+            BootstrapError::MissingNfsHost { config_path } => write!(
+                f,
+                "master.nfs_host must be set in {} for bootstrap-worker (Slice 5: rendered into the worker's /etc/fstab as <nfs_host>:/srv/overmind)",
+                config_path.display()
+            ),
             BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
                 match last_error {
                     Some(reason) => write!(
@@ -407,6 +418,17 @@ async fn run_bootstrap_inner(
             config_path: config_path.to_path_buf(),
         });
     }
+    // Slice 5: nfs_host is required at `bootstrap-worker` time (it
+    // renders into the worker's /etc/fstab). Resolve here so the fast-
+    // fail happens before any SSH/scp.
+    let nfs_host = match cfg.master.nfs_host.as_deref() {
+        Some(h) if !h.trim().is_empty() => h.to_string(),
+        _ => {
+            return Err(BootstrapError::MissingNfsHost {
+                config_path: config_path.to_path_buf(),
+            });
+        }
+    };
     let identity = resolve_ssh_identity(ssh_identity)?;
     let bin_path = PathBuf::from(MASTER_WORKER_BIN);
     if !bin_path.exists() {
@@ -465,7 +487,7 @@ async fn run_bootstrap_inner(
             &unit_sha,
             &env_sha,
             &remote_tmpdir,
-            &cfg.master.nfs_host,
+            &nfs_host,
         ],
     )
     .await?;

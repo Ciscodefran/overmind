@@ -26,7 +26,15 @@ pub struct MasterSection {
     pub database_url: String,
     pub docker_registry: String,
     pub nfs_export: String,
-    pub nfs_host: String,
+
+    /// Slice 5: master's NFS host as workers should mount it. Optional
+    /// at the schema level so existing pre-Slice-5 configs continue to
+    /// load for commands that don't need it (`status`, plain
+    /// `submit-test-job`). Commands that DO need it (`bootstrap-worker`,
+    /// any future NFS-aware path) are responsible for failing with a
+    /// clear error when this is `None` or whitespace-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -108,11 +116,18 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         ("database_url", &cfg.master.database_url),
         ("docker_registry", &cfg.master.docker_registry),
         ("nfs_export", &cfg.master.nfs_export),
-        ("nfs_host", &cfg.master.nfs_host),
     ];
     for (name, value) in master_fields {
         if value.trim().is_empty() {
             return Err(to_err(format!("master.{name} is empty")));
+        }
+    }
+    // `nfs_host` is schema-optional, but when the operator DID specify
+    // it, we still reject the obvious "empty/whitespace" footgun at
+    // load time so bootstrap-worker doesn't later read a useless value.
+    if let Some(ref h) = cfg.master.nfs_host {
+        if h.trim().is_empty() {
+            return Err(to_err("master.nfs_host is empty".to_string()));
         }
     }
 
@@ -623,7 +638,12 @@ workers:
     }
 
     #[test]
-    fn nfs_host_missing_field_returns_parse_error() {
+    fn nfs_host_missing_field_parses_to_none() {
+        // Pre-Slice-5 configs do not have `nfs_host`. They MUST continue
+        // to load for commands that don't need it (`status`, plain
+        // `submit-test-job`). `bootstrap-worker` owns the
+        // "must-be-set" check at runtime (see crates/master/src/bootstrap.rs
+        // `BootstrapError::MissingNfsHost`).
         let body = r#"
 master:
   bind_addr: "0.0.0.0:8080"
@@ -634,16 +654,8 @@ master:
 workers: []
 "#;
         let f = write_tmp_yaml(body);
-        let err = load_from_path(f.path()).unwrap_err();
-        match err {
-            ConfigError::Parse(inner, _) => {
-                assert!(
-                    inner.to_string().contains("nfs_host"),
-                    "expected missing-field error mentioning 'nfs_host', got: {inner}"
-                );
-            }
-            other => panic!("expected Parse, got {other:?}"),
-        }
+        let cfg = load_from_path(f.path()).expect("pre-Slice-5 config must load");
+        assert!(cfg.master.nfs_host.is_none(), "expected nfs_host: None, got {:?}", cfg.master.nfs_host);
     }
 
     #[test]

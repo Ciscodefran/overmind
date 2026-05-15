@@ -61,7 +61,7 @@ mod tests {
                 database_url: "sqlite:///var/overmind/state.db".to_string(),
                 docker_registry: "localhost:5000".to_string(),
                 nfs_export: export.to_string(),
-                nfs_host: "localhost".to_string(),
+                nfs_host: Some("localhost".to_string()),
             },
             workers: vec![],
         }

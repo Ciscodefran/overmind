@@ -184,98 +184,129 @@ impl DockerSpawner {
         let container_id = created.id;
         let _ = id_tx.send(Some(container_id.clone()));
 
-        // Subscribe to wait_container BEFORE start — same fast-exit
-        // safety as `run`.
-        let mut wait_stream = self
-            .client
-            .wait_container::<String>(&container_id, None::<WaitContainerOptions<String>>);
+        // From this point on, ANY error return MUST also force-remove
+        // the container. attach/start/wait can fail on routine engine
+        // hiccups (e.g. another process killed the container before
+        // start), and `auto_remove=false` means an early Err here would
+        // otherwise leak the created container plus its bind mount.
+        // Wrap the post-create work in an async block so we have a
+        // single Err arm responsible for cleanup.
+        let id_for_inner = container_id.clone();
+        let inner: Result<(i64, String, bool)> = async {
+            let mut wait_stream = self
+                .client
+                .wait_container::<String>(&id_for_inner, None::<WaitContainerOptions<String>>);
 
-        // Subscribe to attach BEFORE start so the first byte of stdout
-        // can't be missed.
-        let attach = self
-            .client
-            .attach_container::<String>(
-                &container_id,
-                Some(AttachContainerOptions::<String> {
-                    stdout: Some(true),
-                    stream: Some(true),
-                    logs: Some(true),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .context("attaching to assertion container")?;
+            let attach = self
+                .client
+                .attach_container::<String>(
+                    &id_for_inner,
+                    Some(AttachContainerOptions::<String> {
+                        stdout: Some(true),
+                        stream: Some(true),
+                        logs: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .context("attaching to assertion container")?;
 
-        // Spawn the drain task before start so it's already consuming.
-        let drain_handle: tokio::task::JoinHandle<(String, bool)> = tokio::spawn(async move {
-            let mut buf: Vec<u8> = Vec::new();
-            let mut truncated = false;
-            let mut output = attach.output;
-            while let Some(chunk) = output.next().await {
-                let Ok(out) = chunk else { break; };
-                if let LogOutput::StdOut { message } = out {
-                    if buf.len() < MAX_STDOUT_BYTES {
-                        let room = MAX_STDOUT_BYTES.saturating_sub(buf.len());
-                        let take = message.len().min(room);
-                        buf.extend_from_slice(&message[..take]);
-                        if take < message.len() {
+            let drain_handle: tokio::task::JoinHandle<(String, bool)> = tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut truncated = false;
+                let mut output = attach.output;
+                while let Some(chunk) = output.next().await {
+                    let Ok(out) = chunk else { break; };
+                    if let LogOutput::StdOut { message } = out {
+                        if buf.len() < MAX_STDOUT_BYTES {
+                            let room = MAX_STDOUT_BYTES.saturating_sub(buf.len());
+                            let take = message.len().min(room);
+                            buf.extend_from_slice(&message[..take]);
+                            if take < message.len() {
+                                truncated = true;
+                            }
+                        } else {
                             truncated = true;
                         }
-                    } else {
-                        truncated = true;
-                        // Keep draining so the engine doesn't backpressure.
                     }
                 }
-                // StdErr / Console / StdIn discarded by design.
-            }
-            (String::from_utf8_lossy(&buf).into_owned(), truncated)
-        });
-
-        self.client
-            .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
-            .await
-            .context("starting assertion container")?;
-
-        on_started(&container_id);
-
-        let wait_msg = wait_stream
-            .next()
-            .await
-            .context("wait_container stream closed before producing a result")?
-            .context("waiting for assertion container exit")?;
-
-        let (mut stdout, truncated) = drain_handle
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!("attach drain task join error: {e}");
-                (String::new(), false)
+                (String::from_utf8_lossy(&buf).into_owned(), truncated)
             });
-        if truncated && !stdout.ends_with(TRUNC_SUFFIX) {
-            stdout.push_str(TRUNC_SUFFIX);
-        }
 
-        // Force-remove now that we have the exit code + stdout. Spec
-        // §11 step 9: log on error (auto_remove is off on this path, so
-        // a silent failure here would leak containers on the worker).
-        if let Err(e) = self
-            .client
-            .remove_container(
-                &container_id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-        {
-            tracing::warn!("failed to remove assertion container {container_id}: {e:#}");
+            self.client
+                .start_container::<String>(&id_for_inner, None::<StartContainerOptions<String>>)
+                .await
+                .context("starting assertion container")?;
+
+            on_started(&id_for_inner);
+
+            let wait_msg = wait_stream
+                .next()
+                .await
+                .context("wait_container stream closed before producing a result")?
+                .context("waiting for assertion container exit")?;
+
+            let (mut stdout, truncated) = drain_handle
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("attach drain task join error: {e}");
+                    (String::new(), false)
+                });
+            if truncated && !stdout.ends_with(TRUNC_SUFFIX) {
+                stdout.push_str(TRUNC_SUFFIX);
+            }
+
+            // Success-path remove. Failure here only logs (the caller
+            // still gets the captured stdout + exit code).
+            if let Err(e) = self
+                .client
+                .remove_container(
+                    &id_for_inner,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                tracing::warn!("failed to remove assertion container {id_for_inner}: {e:#}");
+            }
+
+            Ok((wait_msg.status_code, stdout, truncated))
         }
+        .await;
+
+        let (exit_code, stdout, stdout_truncated) = match inner {
+            Ok(v) => v,
+            Err(e) => {
+                // Bounded best-effort cleanup. The container exists (we
+                // created it above) but we failed somewhere in
+                // attach/start/wait/drain. Without this, every routine
+                // engine error during the assertion path would orphan
+                // a container that still holds the /mnt/overmind bind.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.remove_force(&container_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(rm)) => tracing::warn!(
+                        "post-error cleanup: remove failed for {container_id}: {rm:#}"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "post-error cleanup: remove timed out for {container_id}"
+                    ),
+                }
+                return Err(e);
+            }
+        };
 
         Ok(ContainerWithStdout {
             container_id,
-            exit_code: wait_msg.status_code,
+            exit_code,
             stdout,
-            stdout_truncated: truncated,
+            stdout_truncated,
         })
     }
 

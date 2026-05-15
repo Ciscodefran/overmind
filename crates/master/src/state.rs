@@ -13,6 +13,8 @@
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// Typed error for `StateStore::open_read_only`. The daemon-side
 /// `StateStore::open` returns `anyhow::Result<...>` (errors are not
@@ -73,6 +75,103 @@ pub fn resolve_sqlite_path(url: &str) -> Result<PathBuf> {
         anyhow::bail!("database_url {url:?} has empty path");
     }
     Ok(PathBuf::from(stripped))
+}
+
+use rusqlite::OpenFlags;
+
+#[derive(Clone)]
+pub struct StateStore {
+    pool: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerRow {
+    pub id: String,
+    pub last_seen_at: String,
+    pub last_payload: String,
+    pub stale: bool,
+}
+
+impl StateStore {
+    /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
+    /// runs migrations, and chmods the file to 0640.
+    pub async fn open(database_url: &str) -> Result<Self> {
+        let path = resolve_sqlite_path(database_url)?;
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)
+                    .with_context(|| format!("creating {}", dir.display()))?;
+            }
+        }
+        let path_clone = path.clone();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let conn = Connection::open_with_flags(
+                &path_clone,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| format!("opening {}", path_clone.display()))?;
+            // PRAGMAs — see spec D29.
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .context("setting journal_mode=WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")
+                .context("setting synchronous=NORMAL")?;
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .context("setting busy_timeout=5000")?;
+            conn.pragma_update(None, "foreign_keys", "ON")
+                .context("setting foreign_keys=ON")?;
+            run_migrations(&conn)?;
+            // Defence-in-depth (D38): force 0640 even outside systemd.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o640);
+                if let Err(e) = std::fs::set_permissions(&path_clone, perms) {
+                    tracing::warn!(
+                        "setting 0640 on {}: {e}",
+                        path_clone.display()
+                    );
+                }
+            }
+            Ok(conn)
+        })
+        .await
+        .context("spawn_blocking open")??;
+        Ok(Self {
+            pool: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Test-only PRAGMA read so the unit suite can confirm WAL is on
+    /// without having to know rusqlite's pragma API. Returns the
+    /// current `journal_mode` value (e.g. "wal").
+    #[doc(hidden)]
+    pub async fn journal_mode_for_test(&self) -> Result<String> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let conn = pool.blocking_lock();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+                .context("PRAGMA journal_mode")?;
+            Ok(mode)
+        })
+        .await
+        .context("spawn_blocking pragma")?
+    }
+
+    /// Stub — implemented in Task 8. Returns an empty Vec for now so
+    /// Task 6 tests can compile.
+    pub async fn list_workers(&self) -> Result<Vec<WorkerRow>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The

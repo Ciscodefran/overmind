@@ -78,3 +78,68 @@ fn run_migrations_is_idempotent() {
         .unwrap();
     assert_eq!(version, 1, "second run did NOT bump version");
 }
+
+use overmind::state::StateStore;
+use tempfile::TempDir;
+
+fn tmp_db_url() -> (TempDir, String) {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("state.db");
+    let url = format!("sqlite://{}", path.display());
+    (tmp, url)
+}
+
+#[tokio::test]
+async fn open_creates_file_and_v1_schema() {
+    let (_tmp, url) = tmp_db_url();
+    let store = StateStore::open(&url).await.expect("open");
+    let path = store.path().to_path_buf();
+    assert!(path.exists(), "DB file created");
+    // workers table exists (will be empty)
+    let workers = store.list_workers().await.expect("list");
+    assert!(workers.is_empty(), "fresh DB is empty");
+}
+
+#[tokio::test]
+async fn open_creates_parent_directory_if_missing() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nested = tmp.path().join("a/b/c/state.db");
+    let url = format!("sqlite://{}", nested.display());
+    let store = StateStore::open(&url).await.expect("open with mkdir");
+    assert!(nested.exists());
+    drop(store);
+}
+
+#[tokio::test]
+async fn open_enables_wal_mode() {
+    let (_tmp, url) = tmp_db_url();
+    let store = StateStore::open(&url).await.expect("open");
+    let mode = store.journal_mode_for_test().await.expect("pragma read");
+    assert_eq!(mode.to_lowercase(), "wal");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_sets_mode_0640() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, url) = tmp_db_url();
+    let store = StateStore::open(&url).await.expect("open");
+    let meta = std::fs::metadata(store.path()).unwrap();
+    let mode = meta.permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o640,
+        "Slice 7 D38 requires state.db at 0640 (got 0{:o})",
+        mode
+    );
+}
+
+#[tokio::test]
+async fn open_is_idempotent_across_reopens() {
+    let (_tmp, url) = tmp_db_url();
+    {
+        let _s = StateStore::open(&url).await.expect("first open");
+    } // drop closes the connection
+    let s2 = StateStore::open(&url).await.expect("second open");
+    let rows = s2.list_workers().await.unwrap();
+    assert!(rows.is_empty());
+}

@@ -29,8 +29,18 @@ fn assertion_opts_all_off_is_all_off() {
 
 #[test]
 fn assertion_opts_job_assert_nfs_mirrors_nfs() {
-    assert!(AssertionOpts { heartbeat: false, nfs: true, registry: false }.job_assert_nfs());
-    assert!(!AssertionOpts { heartbeat: true, nfs: false, registry: true }.job_assert_nfs());
+    assert!(AssertionOpts {
+        heartbeat: false,
+        nfs: true,
+        registry: false
+    }
+    .job_assert_nfs());
+    assert!(!AssertionOpts {
+        heartbeat: true,
+        nfs: false,
+        registry: true
+    }
+    .job_assert_nfs());
 }
 
 #[test]
@@ -41,12 +51,18 @@ fn passed_when_all_skipped() {
 #[test]
 fn passed_when_all_pass() {
     let r = AssertionReport {
-        heartbeat: Some(Ok(HeartbeatEvidence { age_secs: 3, stale: false })),
+        heartbeat: Some(Ok(HeartbeatEvidence {
+            age_secs: 3,
+            stale: false,
+        })),
         nfs: Some(Ok(NfsEvidence {
-            marker_pre: "x".into(), marker_post: "x".into(), worker_stdout: "x".into(),
+            marker_pre: "x".into(),
+            marker_post: "x".into(),
+            worker_stdout: "x".into(),
         })),
         registry: Some(Ok(RegistryEvidence {
-            image_pulled: "r/i:t".into(), expected_prefix: "r/".into(),
+            image_pulled: "r/i:t".into(),
+            expected_prefix: "r/".into(),
         })),
         ..empty_report()
     };
@@ -69,7 +85,10 @@ fn passed_false_on_submit_error_even_with_all_assertions_ok() {
     // queue has no consumer" case).
     let r = AssertionReport {
         submit_error: Some("timeout".into()),
-        heartbeat: Some(Ok(HeartbeatEvidence { age_secs: 1, stale: false })),
+        heartbeat: Some(Ok(HeartbeatEvidence {
+            age_secs: 1,
+            stale: false,
+        })),
         nfs: Some(Err("submit failed; cannot evaluate".into())),
         registry: Some(Err("submit failed; cannot evaluate".into())),
         ..empty_report()
@@ -312,7 +331,10 @@ fn result_with_image(image: Option<&str>) -> JobResult {
 fn check_registry_match_passes() {
     let r = result_with_image(Some("master.tailnet:5000/overmind/tracer:latest"));
     let ev = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap();
-    assert_eq!(ev.image_pulled, "master.tailnet:5000/overmind/tracer:latest");
+    assert_eq!(
+        ev.image_pulled,
+        "master.tailnet:5000/overmind/tracer:latest"
+    );
     assert_eq!(ev.expected_prefix, "master.tailnet:5000/");
 }
 
@@ -322,22 +344,34 @@ fn check_registry_prefix_without_slash_does_not_count() {
     // matches another host (or a typo'd suffix) must FAIL.
     let r = result_with_image(Some("master.tailnet:5000abc/foo/bar:latest"));
     let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
-    assert!(err.contains("expected prefix master.tailnet:5000/"), "got: {err}");
+    assert!(
+        err.contains("expected prefix master.tailnet:5000/"),
+        "got: {err}"
+    );
 }
 
 #[test]
 fn check_registry_docker_hub_image_fails() {
     let r = result_with_image(Some("docker.io/library/busybox:latest"));
     let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
-    assert!(err.contains("image_pulled = docker.io/library/busybox:latest"), "got: {err}");
-    assert!(err.contains("expected prefix master.tailnet:5000/"), "got: {err}");
+    assert!(
+        err.contains("image_pulled = docker.io/library/busybox:latest"),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("expected prefix master.tailnet:5000/"),
+        "got: {err}"
+    );
 }
 
 #[test]
 fn check_registry_missing_field_fails_with_diagnostic() {
     let r = result_with_image(None);
     let err = overmind::verify::check_registry("master.tailnet:5000", &r).unwrap_err();
-    assert!(err.contains("worker did not return image_pulled"), "got: {err}");
+    assert!(
+        err.contains("worker did not return image_pulled"),
+        "got: {err}"
+    );
     assert!(err.contains("predates slice 8"), "got: {err}");
 }
 
@@ -418,18 +452,34 @@ async fn submit_with_assertions_when_submit_fails_still_runs_heartbeat() {
     let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
 
     let report = overmind::verify::submit_with_assertions(
-        &cfg, "w1", overmind::verify::AssertionOpts::default()).await;
-    assert!(report.submit_error.is_some(),
-            "expected submit_error, got submit_error={:?}", report.submit_error);
+        &cfg,
+        "w1",
+        overmind::verify::AssertionOpts::default(),
+    )
+    .await;
+    assert!(
+        report.submit_error.is_some(),
+        "expected submit_error, got submit_error={:?}",
+        report.submit_error
+    );
     let hb = report
         .heartbeat
         .clone()
         .expect("heartbeat must be evaluated independently of submit (D47)");
-    assert!(hb.is_err(), "expected heartbeat Err for stale row, got {hb:?}");
+    assert!(
+        hb.is_err(),
+        "expected heartbeat Err for stale row, got {hb:?}"
+    );
     let nfs = report.nfs.clone().unwrap();
-    assert!(nfs.is_err(), "submit failed; nfs must surface 'cannot evaluate'");
+    assert!(
+        nfs.is_err(),
+        "submit failed; nfs must surface 'cannot evaluate'"
+    );
     let reg = report.registry.clone().unwrap();
-    assert!(reg.is_err(), "submit failed; registry must surface 'cannot evaluate'");
+    assert!(
+        reg.is_err(),
+        "submit failed; registry must surface 'cannot evaluate'"
+    );
     assert!(!report.passed());
 }
 
@@ -513,13 +563,24 @@ async fn submit_with_assertions_nfs_pre_dispatch_failure_short_circuits_submit()
     let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
 
     let report = overmind::verify::submit_with_assertions(
-        &cfg, "w1", overmind::verify::AssertionOpts::default()).await;
+        &cfg,
+        "w1",
+        overmind::verify::AssertionOpts::default(),
+    )
+    .await;
     assert!(report.submit_error.is_some());
-    assert!(report.submit_error.as_ref().unwrap().contains("aborted before submit"));
+    assert!(report
+        .submit_error
+        .as_ref()
+        .unwrap()
+        .contains("aborted before submit"));
     let nfs = report.nfs.unwrap();
     assert!(nfs.is_err());
     let hb = report.heartbeat.unwrap();
-    assert!(hb.is_ok(), "heartbeat must run independently of NFS pre-dispatch (D47)");
+    assert!(
+        hb.is_ok(),
+        "heartbeat must run independently of NFS pre-dispatch (D47)"
+    );
 }
 
 // -- T10: verify_phase_1 aggregator + renderers ------------------------------
@@ -528,12 +589,18 @@ fn ok_evidence() -> AssertionReport {
     AssertionReport {
         worker_id: "w1".into(),
         round_trip_ms: 42,
-        heartbeat: Some(Ok(HeartbeatEvidence { age_secs: 3, stale: false })),
+        heartbeat: Some(Ok(HeartbeatEvidence {
+            age_secs: 3,
+            stale: false,
+        })),
         nfs: Some(Ok(NfsEvidence {
-            marker_pre: "x".into(), marker_post: "x".into(), worker_stdout: "x".into(),
+            marker_pre: "x".into(),
+            marker_post: "x".into(),
+            worker_stdout: "x".into(),
         })),
         registry: Some(Ok(RegistryEvidence {
-            image_pulled: "r/i:t".into(), expected_prefix: "r/".into(),
+            image_pulled: "r/i:t".into(),
+            expected_prefix: "r/".into(),
         })),
         submit_error: None,
     }
@@ -577,7 +644,10 @@ fn render_one_failure_includes_submit_and_heartbeat_lines_in_order() {
     assert!(s.contains("FAIL worker=w1"), "got: {s}");
     let submit_idx = s.find("submit:").expect("submit line");
     let hb_idx = s.find("--assert-heartbeat:").expect("heartbeat line");
-    assert!(submit_idx < hb_idx, "submit must appear before heartbeat in output");
+    assert!(
+        submit_idx < hb_idx,
+        "submit must appear before heartbeat in output"
+    );
     assert!(s.contains("> 30s threshold"), "got: {s}");
     assert!(s.contains("--assert-nfs: submit failed; cannot evaluate"));
     assert!(s.contains("--assert-registry: submit failed; cannot evaluate"));
@@ -597,8 +667,11 @@ fn render_aggregate_partial_fail_names_failed_workers() {
     bad.registry = Some(Err("prefix".into()));
     let s = overmind::verify::render_aggregate_to_string(&[ok_evidence(), bad]);
     assert!(s.contains("1/2 workers OK"), "got: {s}");
-    assert!(s.contains("failed: w2(heartbeat,registry)") ||
-            s.contains("failed: w2(heartbeat, registry)"), "got: {s}");
+    assert!(
+        s.contains("failed: w2(heartbeat,registry)")
+            || s.contains("failed: w2(heartbeat, registry)"),
+        "got: {s}"
+    );
 }
 
 #[tokio::test]
@@ -608,7 +681,11 @@ async fn verify_phase_1_unknown_worker_in_args_exits_2() {
     let nfs_tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
     let code = overmind::verify::verify_phase_1(
-        &cfg, &["ghost".to_string()], std::path::Path::new("/etc/overmind/config.yaml")).await;
+        &cfg,
+        &["ghost".to_string()],
+        std::path::Path::new("/etc/overmind/config.yaml"),
+    )
+    .await;
     // ExitCode doesn't expose its inner value cleanly; use Debug repr.
     let repr = format!("{code:?}");
     assert!(repr.contains("2"), "expected exit code 2, got {repr}");
@@ -622,7 +699,11 @@ async fn verify_phase_1_empty_cluster_exits_2() {
     let mut cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
     cfg.workers.clear();
     let code = overmind::verify::verify_phase_1(
-        &cfg, &[], std::path::Path::new("/etc/overmind/config.yaml")).await;
+        &cfg,
+        &[],
+        std::path::Path::new("/etc/overmind/config.yaml"),
+    )
+    .await;
     let repr = format!("{code:?}");
     assert!(repr.contains("2"), "expected exit code 2, got {repr}");
 }

@@ -141,9 +141,7 @@ fn main() -> ExitCode {
                 registry: assert_registry,
             },
         ),
-        Some(Commands::VerifyPhase1 { worker_ids }) => {
-            run_verify_phase_1(&cli.config, &worker_ids)
-        }
+        Some(Commands::VerifyPhase1 { worker_ids }) => run_verify_phase_1(&cli.config, &worker_ids),
         Some(Commands::BootstrapWorker {
             worker_id,
             ssh_identity,
@@ -402,7 +400,11 @@ fn run_verify_phase_1(config_path: &std::path::Path, worker_ids: &[String]) -> E
             return ExitCode::from(1);
         }
     };
-    rt.block_on(overmind::verify::verify_phase_1(&cfg, worker_ids, config_path))
+    rt.block_on(overmind::verify::verify_phase_1(
+        &cfg,
+        worker_ids,
+        config_path,
+    ))
 }
 
 fn init_tracing() {

@@ -288,9 +288,15 @@ fn job_result_image_pulled_round_trip() {
         image_pulled: Some("registry.example:5000/foo/bar:latest".into()),
     };
     let s = serde_json::to_string(&r).unwrap();
-    assert!(s.contains("\"image_pulled\":\"registry.example:5000/foo/bar:latest\""), "got: {s}");
+    assert!(
+        s.contains("\"image_pulled\":\"registry.example:5000/foo/bar:latest\""),
+        "got: {s}"
+    );
     let back: overmind::protocol::JobResult = serde_json::from_str(&s).unwrap();
-    assert_eq!(back.image_pulled.as_deref(), Some("registry.example:5000/foo/bar:latest"));
+    assert_eq!(
+        back.image_pulled.as_deref(),
+        Some("registry.example:5000/foo/bar:latest")
+    );
 }
 
 #[test]
@@ -304,7 +310,11 @@ fn job_result_legacy_payload_parses_without_image_pulled() {
         "ended_at":"2026-05-15T00:00:01.000Z","error":null
     }"#;
     let r: overmind::protocol::JobResult = serde_json::from_str(legacy).unwrap();
-    assert!(r.image_pulled.is_none(), "expected None, got {:?}", r.image_pulled);
+    assert!(
+        r.image_pulled.is_none(),
+        "expected None, got {:?}",
+        r.image_pulled
+    );
 }
 
 #[test]

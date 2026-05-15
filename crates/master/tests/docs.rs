@@ -13,7 +13,10 @@ fn brainstorming_phase_1_references_verify() {
         .find("### Phase 1 — Cluster Foundation")
         .expect("Phase 1 heading must exist in Brainstorming.md");
     let rest = &s[start..];
-    let end_offset = rest[3..].find("\n### ").map(|i| i + 3).unwrap_or(rest.len());
+    let end_offset = rest[3..]
+        .find("\n### ")
+        .map(|i| i + 3)
+        .unwrap_or(rest.len());
     let section = &rest[..end_offset];
     assert!(
         regex::Regex::new(r"overmind\s+verify-phase-1")

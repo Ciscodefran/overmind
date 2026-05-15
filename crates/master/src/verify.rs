@@ -23,7 +23,11 @@ pub struct AssertionOpts {
 
 impl Default for AssertionOpts {
     fn default() -> Self {
-        Self { heartbeat: true, nfs: true, registry: true }
+        Self {
+            heartbeat: true,
+            nfs: true,
+            registry: true,
+        }
     }
 }
 
@@ -31,12 +35,18 @@ impl AssertionOpts {
     /// Slice-2 wire-parity preset: every assertion off. Used by tests
     /// that exercise the original tracer flow under the new CLI flags.
     pub fn all_off() -> Self {
-        Self { heartbeat: false, nfs: false, registry: false }
+        Self {
+            heartbeat: false,
+            nfs: false,
+            registry: false,
+        }
     }
 
     /// True iff `Job.assert_nfs` should be set on the dispatched job.
     /// Drives the cmd selection in `submit::select_cmd` (slice 5).
-    pub fn job_assert_nfs(&self) -> bool { self.nfs }
+    pub fn job_assert_nfs(&self) -> bool {
+        self.nfs
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,7 +67,9 @@ pub struct AssertionReport {
 
 impl AssertionReport {
     pub fn passed(&self) -> bool {
-        if self.submit_error.is_some() { return false; }
+        if self.submit_error.is_some() {
+            return false;
+        }
         fn ok<T>(r: &Option<Result<T, String>>) -> bool {
             matches!(r, None | Some(Ok(_)))
         }
@@ -128,7 +140,10 @@ pub async fn check_heartbeat(
             "last_seen_at = {age}s ago, > {threshold_secs}s threshold"
         ));
     }
-    Ok(HeartbeatEvidence { age_secs: age, stale: false })
+    Ok(HeartbeatEvidence {
+        age_secs: age,
+        stale: false,
+    })
 }
 
 use crate::protocol::JobResult;
@@ -137,7 +152,9 @@ use crate::protocol::JobResult;
 /// plenty for the typical marker shape "overmind-master-<unix-ts>".
 fn short(s: &str) -> String {
     const N: usize = 60;
-    if s.chars().count() <= N { return s.to_string(); }
+    if s.chars().count() <= N {
+        return s.to_string();
+    }
     let cut: String = s.chars().take(N).collect();
     format!("{cut}…")
 }
@@ -192,19 +209,19 @@ pub fn check_registry(
     docker_registry: &str,
     result: &JobResult,
 ) -> Result<RegistryEvidence, String> {
-    let image_pulled = result
-        .image_pulled
-        .clone()
-        .ok_or_else(|| {
-            "worker did not return image_pulled (worker binary predates slice 8)".to_string()
-        })?;
+    let image_pulled = result.image_pulled.clone().ok_or_else(|| {
+        "worker did not return image_pulled (worker binary predates slice 8)".to_string()
+    })?;
     let expected_prefix = format!("{docker_registry}/");
     if !image_pulled.starts_with(&expected_prefix) {
         return Err(format!(
             "image_pulled = {image_pulled}, expected prefix {expected_prefix}"
         ));
     }
-    Ok(RegistryEvidence { image_pulled, expected_prefix })
+    Ok(RegistryEvidence {
+        image_pulled,
+        expected_prefix,
+    })
 }
 
 /// Test-only image override (D46). When set + non-empty, overrides
@@ -227,7 +244,9 @@ pub async fn submit_with_assertions(
     opts: AssertionOpts,
 ) -> AssertionReport {
     debug_assert!(
-        cfg.find_worker(worker_id).map(|w| w.enabled).unwrap_or(false),
+        cfg.find_worker(worker_id)
+            .map(|w| w.enabled)
+            .unwrap_or(false),
         "submit_with_assertions called with unvalidated worker_id '{worker_id}' — \
          CLI wrappers must call cfg.find_worker first (D14)"
     );
@@ -256,9 +275,7 @@ pub async fn submit_with_assertions(
                     round_trip_ms: 0,
                     heartbeat,
                     nfs: Some(Err(format!("pre-dispatch marker read failed: {e}"))),
-                    registry: Some(Err(
-                        "submit not attempted (NFS pre-dispatch failed)".into()
-                    )),
+                    registry: Some(Err("submit not attempted (NFS pre-dispatch failed)".into())),
                     submit_error: Some(format!("aborted before submit: {e}")),
                 };
             }
@@ -340,7 +357,11 @@ use std::fmt::Write as _;
 pub fn render_one_to_string(r: &AssertionReport) -> String {
     let mut out = String::new();
     if r.passed() {
-        let _ = write!(out, "OK worker={} round_trip={}ms", r.worker_id, r.round_trip_ms);
+        let _ = write!(
+            out,
+            "OK worker={} round_trip={}ms",
+            r.worker_id, r.round_trip_ms
+        );
         let hb = match &r.heartbeat {
             Some(Ok(e)) => format!(" heartbeat_age={}s", e.age_secs),
             Some(Err(_)) => unreachable!("passed() implies no Err"),
@@ -352,10 +373,7 @@ pub fn render_one_to_string(r: &AssertionReport) -> String {
             None => " nfs_marker=skip".to_string(),
         };
         let reg = match &r.registry {
-            Some(Ok(e)) => format!(
-                " registry={}",
-                e.expected_prefix.trim_end_matches('/')
-            ),
+            Some(Ok(e)) => format!(" registry={}", e.expected_prefix.trim_end_matches('/')),
             Some(Err(_)) => unreachable!("passed() implies no Err"),
             None => " registry=skip".to_string(),
         };
@@ -400,11 +418,21 @@ pub fn render_aggregate_to_string(reports: &[AssertionReport]) -> String {
     let mut failed_summary = String::new();
     for r in reports.iter().filter(|r| !r.passed()) {
         let mut reasons: Vec<&str> = Vec::new();
-        if r.submit_error.is_some() { reasons.push("submit"); }
-        if matches!(r.heartbeat, Some(Err(_))) { reasons.push("heartbeat"); }
-        if matches!(r.nfs, Some(Err(_))) { reasons.push("nfs"); }
-        if matches!(r.registry, Some(Err(_))) { reasons.push("registry"); }
-        if !failed_summary.is_empty() { failed_summary.push(','); }
+        if r.submit_error.is_some() {
+            reasons.push("submit");
+        }
+        if matches!(r.heartbeat, Some(Err(_))) {
+            reasons.push("heartbeat");
+        }
+        if matches!(r.nfs, Some(Err(_))) {
+            reasons.push("nfs");
+        }
+        if matches!(r.registry, Some(Err(_))) {
+            reasons.push("registry");
+        }
+        if !failed_summary.is_empty() {
+            failed_summary.push(',');
+        }
         let _ = write!(failed_summary, "{}({})", r.worker_id, reasons.join(","));
     }
     format!("Phase 1 readiness: {passed}/{total} workers OK; failed: {failed_summary}")
@@ -436,7 +464,12 @@ pub async fn verify_phase_1(
     config_path: &std::path::Path,
 ) -> std::process::ExitCode {
     let ids: Vec<String> = if requested.is_empty() {
-        let xs: Vec<String> = cfg.workers.iter().filter(|w| w.enabled).map(|w| w.id.clone()).collect();
+        let xs: Vec<String> = cfg
+            .workers
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.id.clone())
+            .collect();
         if xs.is_empty() {
             eprintln!("error: no enabled workers in {}", config_path.display());
             return std::process::ExitCode::from(2);
@@ -446,11 +479,17 @@ pub async fn verify_phase_1(
         for r in requested {
             match cfg.find_worker(r) {
                 None => {
-                    eprintln!("error: unknown worker-id '{r}' in {}", config_path.display());
+                    eprintln!(
+                        "error: unknown worker-id '{r}' in {}",
+                        config_path.display()
+                    );
                     return std::process::ExitCode::from(2);
                 }
                 Some(w) if !w.enabled => {
-                    eprintln!("error: worker '{r}' is disabled in {}", config_path.display());
+                    eprintln!(
+                        "error: worker '{r}' is disabled in {}",
+                        config_path.display()
+                    );
                     return std::process::ExitCode::from(2);
                 }
                 Some(_) => {}

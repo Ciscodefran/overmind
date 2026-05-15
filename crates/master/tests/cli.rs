@@ -120,6 +120,34 @@ fn master_responds_to_sigterm_within_thirty_seconds() {
 }
 
 #[test]
+fn master_exits_2_on_missing_config() {
+    // Slice 7: run_master() now loads the config up-front (it needs
+    // rabbitmq_url + database_url + heartbeat.*). A bad/missing config
+    // must short-circuit with exit 2 BEFORE any tokio runtime or
+    // Docker/AMQP/SQLite work happens.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let bogus = tmp.path().join("does-not-exist.yaml");
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&bogus)
+        .arg("master")
+        .output()
+        .expect("spawn overmind master");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for missing config, got {:?}; stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(bogus.to_str().unwrap()),
+        "stderr should name the missing config path, got: {stderr}"
+    );
+}
+
+#[test]
 fn unknown_subcommand_exits_two_with_error_on_stderr() {
     let out = Command::new(bin()).arg("bogus").output().unwrap();
     assert_eq!(

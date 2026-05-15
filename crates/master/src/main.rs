@@ -97,7 +97,7 @@ fn main() -> ExitCode {
             println!();
             ExitCode::SUCCESS
         }
-        Some(Commands::Master) => run_master(),
+        Some(Commands::Master) => run_master(&cli.config),
         Some(Commands::Status) => run_status(&cli.config),
         Some(Commands::SubmitTestJob { worker_id, assert_nfs }) => {
             run_submit_test_job(&cli.config, &worker_id, assert_nfs)
@@ -170,8 +170,23 @@ fn init_tracing() {
         .try_init();
 }
 
-fn run_master() -> ExitCode {
+fn run_master(config_path: &std::path::Path) -> ExitCode {
     eprintln!("[overmind master] starting (version {VERSION})");
+
+    // Slice 6 didn't load the config here. Slice 7 needs database_url
+    // + rabbitmq_url + heartbeat.*, so we now load + validate up-front
+    // and fail with exit 2 on a bad config (matches every other CLI verb).
+    // This happens BEFORE init_tracing / signal handlers / tokio runtime
+    // so a config error short-circuits cheaply.
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[overmind master] {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let hb_cfg = cfg.master.heartbeat.clone().unwrap_or_default();
+
     init_tracing();
     install_signal_handlers();
 
@@ -186,7 +201,7 @@ fn run_master() -> ExitCode {
         }
     };
 
-    rt.block_on(async {
+    rt.block_on(async move {
         let docker = match bollard::Docker::connect_with_unix_defaults() {
             Ok(d) => d,
             Err(e) => {
@@ -198,14 +213,70 @@ fn run_master() -> ExitCode {
             tracing::error!("ensuring overmind-registry: {e:#}");
             return ExitCode::from(1);
         }
-        eprintln!("[overmind master] overmind-registry ensured; idling until SIGTERM");
+
+        let client = match overmind::amqp::AmqpClient::connect(&cfg.master.rabbitmq_url).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("connecting to broker: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let ingestor_channel = match client.open_channel().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("opening ingestor channel: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+
+        let store = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!("opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        // Bridge the C-signal-driven STOP atomic onto the watch channel
+        // so async tasks can observe shutdown via `changed().await`.
+        let shutdown_tx_for_bridge = shutdown_tx.clone();
+        tokio::spawn(async move {
+            while !STOP.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = shutdown_tx_for_bridge.send(true);
+        });
+
+        let ingestor_handle = tokio::spawn(overmind::heartbeat::run_ingestor(
+            ingestor_channel,
+            store.clone(),
+            shutdown_rx.clone(),
+        ));
+        let reaper_handle = tokio::spawn(overmind::heartbeat::run_reaper(
+            store.clone(),
+            Duration::from_secs(hb_cfg.reaper_interval_seconds),
+            hb_cfg.stale_threshold_seconds,
+            shutdown_rx.clone(),
+        ));
+
+        eprintln!(
+            "[overmind master] heartbeat ingestor + reaper started (interval={}s, threshold={}s); idling until SIGTERM",
+            hb_cfg.reaper_interval_seconds, hb_cfg.stale_threshold_seconds
+        );
         let _ = io::stderr().flush();
 
         while !STOP.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
+        let _ = shutdown_tx.send(true);
 
-        eprintln!("[overmind master] received shutdown signal, stopping overmind-registry");
+        eprintln!("[overmind master] received shutdown signal, awaiting tasks");
+        let _ = tokio::time::timeout(Duration::from_secs(5), ingestor_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), reaper_handle).await;
+
+        eprintln!("[overmind master] stopping overmind-registry");
         overmind::registry::stop_and_remove(&docker).await;
         eprintln!("[overmind master] clean exit");
         let _ = io::stderr().flush();

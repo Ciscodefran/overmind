@@ -685,3 +685,56 @@ fn install_sh_service_dirs_includes_registry_path() {
         "/var/lib/overmind/registry must be inside SERVICE_DIRS"
     );
 }
+
+#[test]
+fn install_sh_step_10_5_default_config_exists() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    assert!(
+        body.contains("step_10_5_default_config()"),
+        "missing step_10_5_default_config"
+    );
+    assert!(
+        body.contains("DEFAULT_CONFIG_DST=/etc/overmind/config.yaml"),
+        "missing DEFAULT_CONFIG_DST constant"
+    );
+    // is-done = file exists, so operator edits aren't clobbered.
+    assert!(
+        body.contains(r#"is_done_10_5() { [[ -f "$DEFAULT_CONFIG_DST" ]]; }"#),
+        "is_done_10_5 must short-circuit when config exists"
+    );
+    // root:overmind 0640 — daemon-readable, world-not-readable (rabbitmq url
+    // may carry credentials).
+    assert!(
+        body.contains(r#"install -m 0640 -o root -g overmind"#),
+        "default config must be installed with mode 0640 root:overmind"
+    );
+    // Required fields the master daemon will read at runtime:
+    for needle in [
+        r#"bind_addr: "0.0.0.0:8080""#,
+        r#"nfs_export: "/srv/overmind""#,
+        r#"rabbitmq_url: "amqp://localhost:5672""#,
+        r#"database_url: "sqlite:///var/lib/overmind/state.db""#,
+        r#"docker_registry: "localhost:5000""#,
+        r#"nfs_host: "localhost""#,
+        "workers: []",
+    ] {
+        assert!(
+            body.contains(needle),
+            "default config heredoc must contain `{needle}`"
+        );
+    }
+}
+
+#[test]
+fn install_sh_step_10_5_runs_between_install_unit_and_start_service() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    let main_pos = body.find("\nmain() {").expect("main() exists");
+    let main_body = &body[main_pos..];
+    let unit = main_body.find("install-unit").expect("step 10 in main");
+    let cfg = main_body.find("default-config").expect("step 10.5 in main");
+    let start = main_body.find("start-service").expect("step 11 in main");
+    assert!(
+        unit < cfg && cfg < start,
+        "ordering must be: install-unit < default-config < start-service (unit={unit}, cfg={cfg}, start={start})"
+    );
+}

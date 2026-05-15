@@ -396,6 +396,36 @@ step_10_install_unit() {
   OVERMIND_UNIT_CHANGED=1
 }
 
+# ===== Step 10.5: render default /etc/overmind/config.yaml (Slice 6) =====
+DEFAULT_CONFIG_DST=/etc/overmind/config.yaml
+
+is_done_10_5() { [[ -f "$DEFAULT_CONFIG_DST" ]]; }
+
+step_10_5_default_config() {
+  install -d -m 0755 -o root -g root /etc/overmind
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'YAML'
+# /etc/overmind/config.yaml — written by install.sh on first run.
+# Edit to add workers and switch master-facing host:port
+# (docker_registry, nfs_host). Re-running install.sh will NOT
+# overwrite this file once it exists; delete the file and re-run to
+# regenerate defaults.
+master:
+  bind_addr: "0.0.0.0:8080"
+  nfs_export: "/srv/overmind"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_host: "localhost"
+
+workers: []
+YAML
+  install -m 0640 -o root -g overmind "$tmp" "$DEFAULT_CONFIG_DST"
+  rm -f "$tmp"
+  log_info "wrote default config to $DEFAULT_CONFIG_DST"
+}
+
 # ===== Step 11: enable + start overmind.service =====
 is_done_11() {
   [[ "$OVERMIND_BIN_CHANGED"  -eq 0 ]] || return 1
@@ -472,8 +502,9 @@ main() {
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09
-  step 10 "install-unit" step_10_install_unit is_done_10
-  step 11 "start-service" step_11_start is_done_11
+  step 10   "install-unit"    step_10_install_unit      is_done_10
+  step 10.5 "default-config"  step_10_5_default_config  is_done_10_5
+  step 11   "start-service"   step_11_start              is_done_11
   step 12 "finalize" step_12_finalize is_done_12
   log_info "all steps complete"
 }

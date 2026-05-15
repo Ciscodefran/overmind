@@ -456,6 +456,7 @@ mod tests {
                 docker_registry: registry.to_string(),
                 nfs_export: "/srv/overmind".to_string(),
                 nfs_host: Some("localhost".to_string()),
+                heartbeat: None,
             },
             workers: vec![],
         }

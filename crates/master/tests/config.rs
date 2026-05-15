@@ -142,3 +142,125 @@ workers: []
         "expected docker_registry empty error, got: {msg}"
     );
 }
+
+#[test]
+fn config_without_heartbeat_section_parses_with_defaults() {
+    // Pre-Slice-7 configs continue to load. The HeartbeatConfig
+    // defaults (10/30/5) are applied at use-site, not deserialization.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let cfg = overmind::config::load_from_path(tmp.path()).expect("parse OK");
+    assert!(cfg.master.heartbeat.is_none(), "absent subsection stays None");
+}
+
+#[test]
+fn config_with_heartbeat_section_parses() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat:
+    interval_seconds: 7
+    stale_threshold_seconds: 21
+    reaper_interval_seconds: 3
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let cfg = overmind::config::load_from_path(tmp.path()).expect("parse OK");
+    let hb = cfg.master.heartbeat.expect("subsection present");
+    assert_eq!(hb.interval_seconds, 7);
+    assert_eq!(hb.stale_threshold_seconds, 21);
+    assert_eq!(hb.reaper_interval_seconds, 3);
+}
+
+#[test]
+fn heartbeat_invalid_when_interval_exceeds_threshold() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat:
+    interval_seconds: 60
+    stale_threshold_seconds: 30
+    reaper_interval_seconds: 5
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("interval_seconds")
+            && msg.contains("stale_threshold_seconds"),
+        "expected interval > threshold rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn heartbeat_invalid_when_reaper_zero() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat:
+    interval_seconds: 10
+    stale_threshold_seconds: 30
+    reaper_interval_seconds: 0
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("reaper_interval_seconds"),
+        "expected reaper=0 rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn heartbeat_defaults_via_partial_subsection() {
+    // Just `heartbeat: {}` should produce a HeartbeatConfig with all
+    // three serde(default)-d fields populated, and validation accepts.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat: {}
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let cfg = overmind::config::load_from_path(tmp.path()).expect("parse OK");
+    let hb = cfg.master.heartbeat.expect("subsection present");
+    assert_eq!(hb.interval_seconds, 10);
+    assert_eq!(hb.stale_threshold_seconds, 30);
+    assert_eq!(hb.reaper_interval_seconds, 5);
+}

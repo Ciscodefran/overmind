@@ -40,6 +40,19 @@ pub struct MasterSection {
     /// clear error when this is `None` or whitespace-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_host: Option<String>,
+
+    /// Slice 7: heartbeat cadence + stale-detection knobs.
+    ///
+    /// All three fields are individually `serde(default)`, so a partial
+    /// subsection (e.g. `heartbeat: { interval_seconds: 7 }`) merges
+    /// against the defaults `(10, 30, 5)`. The whole subsection is
+    /// `Option`, so pre-Slice-7 configs continue to load.
+    ///
+    /// `validate()` enforces:
+    ///   - 0 < interval_seconds <= stale_threshold_seconds
+    ///   - 0 < reaper_interval_seconds <= stale_threshold_seconds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<HeartbeatConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -59,6 +72,31 @@ pub enum WorkerOs {
     Ubuntu,
     Macos,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatConfig {
+    #[serde(default = "default_interval_seconds")]
+    pub interval_seconds: u64,
+    #[serde(default = "default_stale_threshold_seconds")]
+    pub stale_threshold_seconds: u64,
+    #[serde(default = "default_reaper_interval_seconds")]
+    pub reaper_interval_seconds: u64,
+}
+
+impl Default for HeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: default_interval_seconds(),
+            stale_threshold_seconds: default_stale_threshold_seconds(),
+            reaper_interval_seconds: default_reaper_interval_seconds(),
+        }
+    }
+}
+
+fn default_interval_seconds() -> u64 { 10 }
+fn default_stale_threshold_seconds() -> u64 { 30 }
+fn default_reaper_interval_seconds() -> u64 { 5 }
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -133,6 +171,34 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
     if let Some(ref h) = cfg.master.nfs_host {
         if h.trim().is_empty() {
             return Err(to_err("master.nfs_host is empty".to_string()));
+        }
+    }
+
+    if let Some(ref hb) = cfg.master.heartbeat {
+        if hb.interval_seconds == 0 {
+            return Err(to_err("master.heartbeat.interval_seconds is 0".to_string()));
+        }
+        if hb.stale_threshold_seconds == 0 {
+            return Err(to_err(
+                "master.heartbeat.stale_threshold_seconds is 0".to_string(),
+            ));
+        }
+        if hb.reaper_interval_seconds == 0 {
+            return Err(to_err(
+                "master.heartbeat.reaper_interval_seconds is 0".to_string(),
+            ));
+        }
+        if hb.interval_seconds > hb.stale_threshold_seconds {
+            return Err(to_err(format!(
+                "master.heartbeat.interval_seconds ({}) > stale_threshold_seconds ({})",
+                hb.interval_seconds, hb.stale_threshold_seconds,
+            )));
+        }
+        if hb.reaper_interval_seconds > hb.stale_threshold_seconds {
+            return Err(to_err(format!(
+                "master.heartbeat.reaper_interval_seconds ({}) > stale_threshold_seconds ({})",
+                hb.reaper_interval_seconds, hb.stale_threshold_seconds,
+            )));
         }
     }
 

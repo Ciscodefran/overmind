@@ -180,6 +180,7 @@ SERVICE_DIRS=(
   /var/lib/overmind
   /var/lib/overmind/source
   /var/lib/overmind/build
+  /var/lib/overmind/registry
 )
 
 is_done_03() {
@@ -395,6 +396,36 @@ step_10_install_unit() {
   OVERMIND_UNIT_CHANGED=1
 }
 
+# ===== Step 10.5: render default /etc/overmind/config.yaml (Slice 6) =====
+DEFAULT_CONFIG_DST=/etc/overmind/config.yaml
+
+is_done_10_5() { [[ -f "$DEFAULT_CONFIG_DST" ]]; }
+
+step_10_5_default_config() {
+  install -d -m 0755 -o root -g root /etc/overmind
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'YAML'
+# /etc/overmind/config.yaml — written by install.sh on first run.
+# Edit to add workers and switch master-facing host:port
+# (docker_registry, nfs_host). Re-running install.sh will NOT
+# overwrite this file once it exists; delete the file and re-run to
+# regenerate defaults.
+master:
+  bind_addr: "0.0.0.0:8080"
+  nfs_export: "/srv/overmind"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_host: "localhost"
+
+workers: []
+YAML
+  install -m 0640 -o root -g overmind "$tmp" "$DEFAULT_CONFIG_DST"
+  rm -f "$tmp"
+  log_info "wrote default config to $DEFAULT_CONFIG_DST"
+}
+
 # ===== Step 11: enable + start overmind.service =====
 is_done_11() {
   [[ "$OVERMIND_BIN_CHANGED"  -eq 0 ]] || return 1
@@ -409,6 +440,40 @@ step_11_start() {
   if [[ "$OVERMIND_BIN_CHANGED" -eq 1 ]] || [[ "$OVERMIND_UNIT_CHANGED" -eq 1 ]]; then
     systemctl restart overmind
   fi
+}
+
+# ===== Step 11.5: build + push tracer image to local registry (Slice 6) =====
+is_done_11_5() { return 1; }  # always re-run; build is cheap if image cache is warm
+
+step_11_5_build_tracer() {
+  # Wait for the master daemon's registry sidecar to be ready.
+  local deadline=$((SECONDS + 30))
+  until curl -fsS -o /dev/null http://localhost:5000/v2/_catalog 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      log_err "registry did not become ready within 30s (overmind master daemon may have failed to start)"
+      log_err "  recent journal:"
+      journalctl -u overmind --no-pager -n 30 >&2 || true
+      exit 1
+    fi
+    sleep 1
+  done
+  log_info "registry ready; building + pushing tracer image"
+
+  # --config uses overmind::config::DEFAULT_CONFIG_PATH (/etc/overmind/config.yaml).
+  # Step 10.5 guaranteed the file exists.
+  sudo -u overmind env \
+    HOME="$OVERMIND_HOME" \
+    /usr/local/bin/overmind \
+      build-tracer --context "${MIRROR_DIR}/docker/tracer"
+
+  # Sanity check: the catalog now lists overmind/tracer.
+  local catalog
+  catalog=$(curl -fsS http://localhost:5000/v2/_catalog)
+  if [[ "$catalog" != *'"overmind/tracer"'* ]]; then
+    log_err "tracer push reported success but registry catalog does not list it: $catalog"
+    exit 1
+  fi
+  log_info "tracer image is live in registry"
 }
 
 # ===== Step 12: finalize — print public key + worker setup instructions =====
@@ -443,6 +508,17 @@ NFS mount (run on each worker host):
     | sudo tee -a /etc/fstab
   sudo mount /mnt/overmind
 
+Private registry:
+  - The master is now running a Docker registry on http://\$(hostname):5000
+  - Workers bootstrapped with \`overmind bootstrap-worker <id>\` will pull the
+    tracer image from this registry over your private network.
+  - This registry is unauthenticated and serves plain HTTP. Restrict access
+    via your private overlay network's ACL (Tailscale ACL, WireGuard peer
+    list, firewall — whichever you use). To verify externally, from a host
+    OUTSIDE the private network run:
+        curl --connect-timeout 3 http://\$(hostname):5000/v2/_catalog
+    This MUST fail with a connection timeout or refused.
+
 ================================================================================
 EOF
 }
@@ -471,9 +547,11 @@ main() {
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09
-  step 10 "install-unit" step_10_install_unit is_done_10
-  step 11 "start-service" step_11_start is_done_11
-  step 12 "finalize" step_12_finalize is_done_12
+  step 10   "install-unit"    step_10_install_unit      is_done_10
+  step 10.5 "default-config"  step_10_5_default_config  is_done_10_5
+  step 11   "start-service"   step_11_start              is_done_11
+  step 11.5 "build-tracer"    step_11_5_build_tracer     is_done_11_5
+  step 12   "finalize"        step_12_finalize           is_done_12
   log_info "all steps complete"
 }
 

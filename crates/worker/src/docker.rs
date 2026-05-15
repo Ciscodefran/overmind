@@ -19,6 +19,22 @@ use futures_util::StreamExt;
 pub const MAX_STDOUT_BYTES: usize = 4096;
 const TRUNC_SUFFIX: &str = "[truncated]";
 
+/// Returns `true` when the image reference uses a mutable tag — either
+/// an explicit `:latest` or no tag at all (Docker's implicit default is
+/// `latest`). All other tags (semver, digest pins) are treated as
+/// immutable for local-cache purposes.
+///
+/// The parse is intentionally simple: we slice off any leading
+/// `<registry-host>:<port>/` prefix by looking at the substring after
+/// the last `/`, then check for a trailing `:latest` or absence of `:`.
+fn is_mutable_tag(image: &str) -> bool {
+    let last_segment = image.rsplit('/').next().unwrap_or(image);
+    match last_segment.rsplit_once(':') {
+        Some((_, tag)) => tag == "latest",
+        None => true,
+    }
+}
+
 pub struct DockerSpawner {
     pub(crate) client: Docker,
 }
@@ -43,9 +59,23 @@ impl DockerSpawner {
         Ok(Self { client })
     }
 
-    /// Ensure the image is present locally — pull only if missing.
+    /// Ensure the image is present locally and up to date.
+    ///
+    /// Mutable tags (`:latest` or no tag, which defaults to `latest`)
+    /// always trigger a registry pull — Docker's pull semantics make
+    /// this a single manifest HEAD when the local digest is current,
+    /// so the wire cost is negligible on a LAN registry. The skip-if-
+    /// inspect-succeeds shortcut survives only for immutable tags
+    /// (semver, digest references), where the local cache is
+    /// authoritative.
+    ///
+    /// Slice 6 (Codex PR review high finding #1): without this
+    /// behaviour, `overmind build-tracer` would push a fresh image
+    /// that workers with a pre-existing `<registry>/overmind/tracer:latest`
+    /// cached locally would silently ignore, running the old image
+    /// indefinitely.
     async fn ensure_image(&self, image: &str) -> Result<()> {
-        if self.client.inspect_image(image).await.is_ok() {
+        if !is_mutable_tag(image) && self.client.inspect_image(image).await.is_ok() {
             return Ok(());
         }
         tracing::info!("pulling image {image}");
@@ -376,6 +406,50 @@ mod docker_tests {
             return None;
         }
         DockerSpawner::connect().ok()
+    }
+
+    #[test]
+    fn is_mutable_tag_recognises_explicit_latest() {
+        assert!(is_mutable_tag("busybox:latest"));
+        assert!(is_mutable_tag("alpine:latest"));
+        assert!(is_mutable_tag("localhost:5000/overmind/tracer:latest"));
+        assert!(is_mutable_tag("master.tailnet:5000/overmind/tracer:latest"));
+    }
+
+    #[test]
+    fn is_mutable_tag_recognises_implicit_latest() {
+        assert!(is_mutable_tag("busybox"));
+        assert!(is_mutable_tag("alpine"));
+        assert!(is_mutable_tag("localhost:5000/overmind/tracer"));
+    }
+
+    #[test]
+    fn is_mutable_tag_rejects_specific_tags() {
+        assert!(!is_mutable_tag("busybox:1.36"));
+        assert!(!is_mutable_tag("alpine:3.19"));
+        assert!(!is_mutable_tag("localhost:5000/overmind/tracer:v1"));
+        assert!(!is_mutable_tag("master.tailnet:5000/overmind/tracer:2026-05-15"));
+    }
+
+    #[test]
+    fn is_mutable_tag_rejects_digest_pins() {
+        // Digest references contain `@sha256:…` after the repo. The
+        // last `/` segment splits to `tracer@sha256` (no `:` before
+        // the digest if no tag), which `rsplit_once(':')` either
+        // misses (treats as no tag → mutable) or matches the digest
+        // prefix. Either way, the right semantic is "immutable". For
+        // simplicity, we accept the false-positive of "no `:` after
+        // last `/` reads as mutable"; digest-pinned images are not
+        // a slice-6 use case. Phase 2 can revisit if digest refs
+        // become common.
+        //
+        // What we DO need to handle: `image@sha256:abc` (with a `:`
+        // inside the digest). `rsplit_once(':')` gives tag="abc"
+        // which is not "latest" → returns false. Correct.
+        assert!(!is_mutable_tag("alpine@sha256:abcdef1234567890"));
+        assert!(!is_mutable_tag(
+            "localhost:5000/overmind/tracer@sha256:abcdef1234567890"
+        ));
     }
 
     #[tokio::test]

@@ -188,7 +188,8 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
   - Overmind 가 lane/job/stage/account lease/recovery 의 authoritative scheduler 이며, Claude Code Agent View 나 agent teams 는 이 책임을 대체하지 않음
   - Agent container 는 기본 환경에서 `CLAUDE_CODE_DISABLE_AGENT_VIEW=1` 을 설정하고, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` 를 활성화하지 않음
   - `/bg`, `claude --bg`, `claude agents`, agent teams 생성은 기본 금지. 이유: Claude 내부 supervisor, `.claude/jobs/`, `.claude/worktrees/`, 팀/tmux 세션 lifecycle 이 Overmind 의 NFS worktree, state machine, account lease, cooldown, cleanup 모델 밖에서 움직이기 때문
-  - 향후 실험적으로 허용할 경우에도 `CLAUDE_CONFIG_DIR` 는 lane-local 경로(`/var/lane/claude-config`)로 격리하고, Overmind 가 생성한 `/work` 밖의 `.claude/worktrees/` 자동 생성은 금지하거나 cleanup 대상에 포함해야 함
+  - 기본 실행 경로에서는 `CLAUDE_CONFIG_DIR` 를 설정하지 않음. Claude Code 의 인증 토큰, 사용자 설정, 세션 기록은 컨테이너의 `~/.claude` 아래에 저장되므로, account auth volume (`auth/{acct}/claude` → `/home/agent/.claude`) 자체가 Claude config root 여야 함
+  - 향후 Agent View/background sessions 를 실험적으로 허용할 경우에만 `CLAUDE_CONFIG_DIR` 를 lane-local 경로(`/var/lane/claude-config`)로 격리하고, Overmind 가 생성한 `/work` 밖의 `.claude/worktrees/` 자동 생성은 금지하거나 cleanup 대상에 포함해야 함
 - 슈퍼바이저는 **컨테이너 외부의 워커 데몬** (호스트 Rust 프로세스)
 - 마운트 (stage 별 selective; `~` = `/home/agent`; **모두 Docker bind mount, overlayfs 사용 안 함**):
   - **인증 (stage 의존)**:
@@ -204,7 +205,6 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
   ```bash
   docker run --rm --init --user 1000:1000 \
     -e CLAUDE_CODE_DISABLE_AGENT_VIEW=1 \
-    -e CLAUDE_CONFIG_DIR=/var/lane/claude-config \
     --cpus=2 --memory=8g --pids-limit=2048 --tmpfs /tmp:size=2g \
     -v /srv/overmind/auth/account-b/claude:/home/agent/.claude:rw \
     -v /srv/overmind/auth/account-b/codex:/home/agent/.codex:rw \
@@ -250,11 +250,13 @@ PR 머지 webhook → worktree 정리 + 프로젝트 볼륨 refresh
 - NFS 위에 위치, **자격별 하위 디렉토리 분리**:
   ```
   /srv/overmind/auth/account-{a,b,c,...}/
-  ├── claude/    # → 컨테이너 ~/.claude/
+  ├── claude/    # → 컨테이너 ~/.claude/ (Claude OAuth token + settings + session history)
   ├── codex/     # → 컨테이너 ~/.codex/
   └── gh/        # → 컨테이너 ~/.config/gh/
   ```
 - 한 사용자가 여러 LLM 인증을 갖고, 라운드 로빈은 사용자(=auth volume) 단위
+- `claude/` 는 토큰 파일만이 아니라 Claude Code 설정과 세션 기록까지 포함하는 계정 자산이다. 따라서 worker-local cache 나 lane-local state 로 복제하지 않고, lease 가 잡힌 단일 컨테이너에만 RW 마운트한다.
+- 호스트의 `~/.ssh`, cloud credential 파일, 운영자 개인 홈 디렉토리는 agent container 에 마운트하지 않는다. 필요 권한은 계정별 auth volume, repo-scoped token, 단기 env secret 으로만 전달한다.
 - **Stage 별 mount profile 분리** (워커 데몬이 컨테이너 spawn 시 적용):
 
   | Stage | claude/ | codex/ | gh/ | 설명 |
@@ -818,12 +820,21 @@ Workpad 용도:
 - 디버깅 시 사용자 명시적 활성화 (config flag)
 - **Stage 별 outbound egress 화이트리스트** (Docker network 정책 또는 호스트 iptables NAT 룰):
 
-  | Stage | 허용 outbound | 차단 |
-  |-------|--------------|------|
-  | `triage` | `api.openai.com`, tailnet (마스터 NFS/AMQP) | `*.github.com`, `*.anthropic.com`, 기타 |
-  | `plan` / `execute` / `verify` | `api.anthropic.com`, `api.openai.com`, `*.github.com`, tailnet, 패키지 레지스트리 (`registry.npmjs.org`, `crates.io`, `pypi.org` 등) | 기타 (DNS rebind 방지) |
+| Stage | 허용 outbound | 차단 |
+|-------|--------------|------|
+| `triage` | `api.openai.com`, tailnet (마스터 NFS/AMQP) | `*.github.com`, `*.anthropic.com`, 기타 |
+| `plan` / `execute` / `verify` | `api.anthropic.com`, `api.openai.com`, `*.github.com`, tailnet, 패키지 레지스트리 (`registry.npmjs.org`, `crates.io`, `pypi.org` 등) | 기타 (DNS rebind 방지) |
 
-  목적: prompt injection 또는 의도 일탈 시 데이터 유출/외부 호출 표면 축소.
+목적: prompt injection 또는 의도 일탈 시 데이터 유출/외부 호출 표면 축소.
+`--dangerously-skip-permissions` 같은 무인 실행 모드는 이 네트워크 제한, 비루트 `agent` 사용자, stage 별 auth mount profile, private repo 강제가 모두 적용된 컨테이너에서만 허용한다.
+
+### 14.1.1 Claude Code managed settings
+
+- Agent image 는 `/etc/claude-code/managed-settings.json` 을 포함할 수 있다. 이 파일은 컨테이너 내 모든 Claude Code 세션에 적용되는 조직/클러스터 정책 계층이며, 사용자 auth volume 의 `~/.claude` 설정보다 우선한다.
+- 기본 정책 후보:
+  - Agent View/background sessions/agent teams 비활성화 정책과 일치하도록 bypass/agent 관련 실험 기능을 명시적으로 잠근다.
+  - 원격 측정/오류 보고/자동 업데이트 정책은 이미지 빌드 재현성과 운영 보안 요구에 맞춰 고정한다.
+- repo-owned `OVERMIND_WORKFLOW.md` 는 프로젝트별 prompt/runtime/hook/validation 계약을 담당하고, managed settings 는 Claude Code 실행 환경의 전역 안전장치만 담당한다.
 
 ### 14.2 CPU/메모리/PID
 - `--cpus=2 --memory=8g --memory-swap=8g --pids-limit=2048` (lane 별 default)

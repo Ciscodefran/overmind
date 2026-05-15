@@ -107,6 +107,122 @@ fn script_does_not_embed_nfs_host() {
 }
 
 #[test]
+fn worker_bootstrap_script_advertises_seven_positional_args() {
+    // Slice 6: positional count goes 6 → 7 with DOCKER_REGISTRY at slot 7.
+    // Locks the script's preflight + positional assignments against silent drift.
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    assert!(
+        body.contains("if [[ $# -ne 7 ]]; then"),
+        "script must require exactly 7 positional args"
+    );
+    assert!(
+        body.contains("DOCKER_REGISTRY=\"$7\""),
+        "script must assign DOCKER_REGISTRY=\"$7\""
+    );
+    assert!(
+        body.contains("DOCKER_REGISTRY")
+            && body.contains("for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA EXPECTED_ENV_SHA REMOTE_TMPDIR NFS_HOST DOCKER_REGISTRY;"),
+        "DOCKER_REGISTRY must be in the non-empty preflight loop"
+    );
+}
+
+#[test]
+fn worker_bootstrap_has_daemon_json_step() {
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    assert!(
+        body.contains("step_03_7_docker_daemon_json()"),
+        "missing step_03_7_docker_daemon_json"
+    );
+    assert!(
+        body.contains("DOCKER_DAEMON_JSON=/etc/docker/daemon.json"),
+        "missing DOCKER_DAEMON_JSON constant"
+    );
+    // jq must be the merge mechanism — preserves operator config.
+    assert!(
+        body.contains("jq --arg r \"$DOCKER_REGISTRY\""),
+        "step must invoke jq with DOCKER_REGISTRY"
+    );
+    // SHA comparison must drive the restart decision.
+    assert!(
+        body.contains("sha256sum"),
+        "step must use sha256sum for idempotency"
+    );
+    // Restart only on diff.
+    assert!(
+        body.contains("systemctl restart docker.service"),
+        "step must restart docker.service on change"
+    );
+    // Codex PR review high finding #2: the jq expression must MERGE
+    // with the existing array, not replace it. Workers that already
+    // trust another internal registry must keep that trust after
+    // bootstrap; re-runs must be idempotent (unique de-dupes).
+    assert!(
+        body.contains("(.\"insecure-registries\" // []) + [$r] | unique"),
+        "step must merge into existing insecure-registries and de-dup, not replace"
+    );
+    // And the replace-style assignment must be GONE.
+    assert!(
+        !body.contains("\"insecure-registries\" = [$r]"),
+        "the replace-style `[$r]` assignment was a clobber bug; it must not return"
+    );
+}
+
+/// Slice 6: the call to `run_remote_script` must pass
+/// `cfg.master.docker_registry` as the 7th positional, immediately after
+/// `nfs_host`. Drift here would silently leave workers without an
+/// insecure-registries entry in `/etc/docker/daemon.json` and break the
+/// happy-path e2e.
+#[test]
+fn run_bootstrap_passes_docker_registry_after_nfs_host() {
+    let src = include_str!("../src/bootstrap.rs");
+    // Locate the `run_remote_script` invocation by its known prefix.
+    let call_idx = src
+        .find("run_remote_script(")
+        .expect("run_remote_script call present");
+    // Slice off enough following text to capture the positional array.
+    let tail = &src[call_idx..call_idx + 2000];
+    // The new positional must appear inside this region and after
+    // `&nfs_host,`.
+    let nfs_pos = tail
+        .find("&nfs_host,")
+        .expect("&nfs_host, present in positional slice");
+    let reg_pos = tail
+        .find("&docker_registry")
+        .expect("&docker_registry present in positional slice");
+    assert!(
+        nfs_pos < reg_pos,
+        "&docker_registry must appear AFTER &nfs_host in the positional slice (nfs={nfs_pos}, reg={reg_pos})"
+    );
+}
+
+#[test]
+fn worker_bootstrap_runs_daemon_json_step_in_main() {
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    // The main() body has each step on its own line in invocation order.
+    // step_03_7 must appear after step_03_docker_group and before
+    // step_03_5_fstab_mount so the new docker.service restart precedes
+    // any NFS mount work.
+    let main_pos = body.find("\nmain() {").expect("main() exists");
+    let main_body = &body[main_pos..];
+    let group = main_body
+        .find("step_03_docker_group")
+        .expect("step_03_docker_group called in main");
+    let daemon = main_body
+        .find("step_03_7_docker_daemon_json")
+        .expect("step_03_7_docker_daemon_json called in main");
+    let fstab = main_body
+        .find("step_03_5_fstab_mount")
+        .expect("step_03_5_fstab_mount called in main");
+    assert!(
+        group < daemon && daemon < fstab,
+        "ordering must be: docker_group < daemon_json < fstab_mount (group={group}, daemon={daemon}, fstab={fstab})"
+    );
+}
+
+#[test]
 fn rendered_unit_contains_no_amqp_url() {
     let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();
     assert!(!rendered.contains("amqp://"),

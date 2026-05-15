@@ -65,6 +65,15 @@ enum Commands {
     /// Use this to recover after `rm`ing the marker for an --assert-nfs
     /// test, or any time you want a fresh ts.
     ResetNfsMarker,
+    /// Build docker/tracer/Dockerfile and push to
+    /// <docker_registry>/overmind/tracer:latest. Run once after install
+    /// (install.sh step 11.5 does this automatically) or any time you
+    /// want to refresh the tracer image.
+    BuildTracer {
+        /// Path to the build context (must contain Dockerfile).
+        #[arg(long, value_name = "PATH", default_value = "./docker/tracer")]
+        context: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -97,6 +106,7 @@ fn main() -> ExitCode {
             run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
         }
         Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
+        Some(Commands::BuildTracer { context }) => run_build_tracer(&cli.config, &context),
     }
 }
 
@@ -161,14 +171,46 @@ fn init_tracing() {
 }
 
 fn run_master() -> ExitCode {
-    eprintln!("[overmind master] starting (Slice 1 stub, version {VERSION})");
+    eprintln!("[overmind master] starting (version {VERSION})");
+    init_tracing();
     install_signal_handlers();
-    while !STOP.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(1000));
-    }
-    eprintln!("[overmind master] received shutdown signal, exiting cleanly");
-    let _ = io::stderr().flush();
-    ExitCode::SUCCESS
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[overmind master] tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    rt.block_on(async {
+        let docker = match bollard::Docker::connect_with_unix_defaults() {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("docker engine unreachable on startup: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = overmind::registry::ensure_running(&docker).await {
+            tracing::error!("ensuring overmind-registry: {e:#}");
+            return ExitCode::from(1);
+        }
+        eprintln!("[overmind master] overmind-registry ensured; idling until SIGTERM");
+        let _ = io::stderr().flush();
+
+        while !STOP.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+
+        eprintln!("[overmind master] received shutdown signal, stopping overmind-registry");
+        overmind::registry::stop_and_remove(&docker).await;
+        eprintln!("[overmind master] clean exit");
+        let _ = io::stderr().flush();
+        ExitCode::SUCCESS
+    })
 }
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
@@ -211,6 +253,24 @@ fn run_bootstrap_worker(
         config_path,
         ssh_identity,
     ))
+}
+
+fn run_build_tracer(config_path: &std::path::Path, context: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    match overmind::tracer::build_and_push(&cfg, context) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: build-tracer failed: {e:#}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_reset_nfs_marker(config_path: &std::path::Path) -> ExitCode {

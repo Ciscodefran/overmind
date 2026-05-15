@@ -11,8 +11,8 @@ shopt -s inherit_errexit
 IFS=$'\n\t'
 
 # ===== Positional args =====
-if [[ $# -ne 6 ]]; then
-  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <unit-sha> <env-sha> <remote-tmpdir> <nfs-host> (got %d args)\n' "$#" >&2
+if [[ $# -ne 7 ]]; then
+  printf '[ERR] usage: worker-bootstrap.sh <worker-id> <bin-sha> <unit-sha> <env-sha> <remote-tmpdir> <nfs-host> <docker-registry> (got %d args)\n' "$#" >&2
   exit 2
 fi
 WORKER_ID="$1"
@@ -21,6 +21,7 @@ EXPECTED_UNIT_SHA="$3"
 EXPECTED_ENV_SHA="$4"
 REMOTE_TMPDIR="$5"
 NFS_HOST="$6"
+DOCKER_REGISTRY="$7"
 # The master `mktemp -d`'s this directory (mode 0700, owned by ssh_user)
 # before scp'ing the binary, rendered unit, and env file into it. Files
 # derived from REMOTE_TMPDIR are kept on names the master also knows so
@@ -93,7 +94,7 @@ step_00_preflight() {
     log_err 0 preflight "Ubuntu 22.04+ required; detected: ${os_ver:-unknown}"
     exit 1
   fi
-  for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA EXPECTED_ENV_SHA REMOTE_TMPDIR NFS_HOST; do
+  for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA EXPECTED_ENV_SHA REMOTE_TMPDIR NFS_HOST DOCKER_REGISTRY; do
     local v="${!arg_name}"
     if [[ -z "$v" ]]; then
       log_err 0 preflight "positional arg $arg_name is empty"
@@ -159,6 +160,52 @@ step_03_docker_group() {
     return 0
   fi
   $SUDO usermod -aG docker overmind
+}
+
+# ===== Step 03.7: /etc/docker/daemon.json insecure-registries (Slice 6) =====
+DOCKER_DAEMON_JSON=/etc/docker/daemon.json
+
+step_03_7_docker_daemon_json() {
+  CURRENT_STEP="03.7 docker-daemon-json"
+  log_step 3 docker-daemon-json
+
+  # jq is in APT_PACKAGES (already present from slice 4 step 02).
+  if ! command -v jq >/dev/null 2>&1; then
+    log_err 3 docker-daemon-json "jq not on PATH (apt-install step should have provided it)"
+    exit 1
+  fi
+
+  local current desired current_sha desired_sha
+  if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
+    current=$(cat "$DOCKER_DAEMON_JSON")
+  else
+    current='{}'
+  fi
+  # Merge: preserve any other operator dockerd keys (storage-driver,
+  # etc.) AND preserve any pre-existing entries in `insecure-registries`
+  # (per Codex PR review high finding #2). The previous implementation
+  # replaced the whole array, silently breaking workers that already
+  # trusted another internal registry. `unique` keeps the array
+  # de-duplicated when this step runs more than once with the same
+  # value.
+  desired=$(printf '%s' "$current" | jq --arg r "$DOCKER_REGISTRY" \
+    '."insecure-registries" = ((."insecure-registries" // []) + [$r] | unique)')
+  current_sha=$(printf '%s' "$current" | sha256sum | awk '{print $1}')
+  desired_sha=$(printf '%s' "$desired" | sha256sum | awk '{print $1}')
+
+  if [[ "$current_sha" == "$desired_sha" ]]; then
+    log_skip 3 docker-daemon-json "daemon.json already correct"
+    return 0
+  fi
+
+  $SUDO install -d -m 0755 -o root -g root /etc/docker
+  local tmp
+  tmp=$(mktemp)
+  printf '%s\n' "$desired" > "$tmp"
+  $SUDO install -m 0644 -o root -g root "$tmp" "$DOCKER_DAEMON_JSON"
+  rm -f "$tmp"
+  $SUDO systemctl restart docker.service
+  log_info 3 docker-daemon-json "daemon.json updated; docker restarted"
 }
 
 # ===== Step 03.5: NFS fstab + mount (Slice 5) =====
@@ -376,6 +423,7 @@ main() {
   step_01_uid_check
   step_02_apt_install
   step_03_docker_group
+  step_03_7_docker_daemon_json
   step_03_5_fstab_mount
   step_04_var_overmind_layout
   step_05_install_worker_binary

@@ -161,14 +161,46 @@ fn init_tracing() {
 }
 
 fn run_master() -> ExitCode {
-    eprintln!("[overmind master] starting (Slice 1 stub, version {VERSION})");
+    eprintln!("[overmind master] starting (version {VERSION})");
+    init_tracing();
     install_signal_handlers();
-    while !STOP.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(1000));
-    }
-    eprintln!("[overmind master] received shutdown signal, exiting cleanly");
-    let _ = io::stderr().flush();
-    ExitCode::SUCCESS
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[overmind master] tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    rt.block_on(async {
+        let docker = match bollard::Docker::connect_with_unix_defaults() {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("docker engine unreachable on startup: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = overmind::registry::ensure_running(&docker).await {
+            tracing::error!("ensuring overmind-registry: {e:#}");
+            return ExitCode::from(1);
+        }
+        eprintln!("[overmind master] overmind-registry ensured; idling until SIGTERM");
+        let _ = io::stderr().flush();
+
+        while !STOP.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+
+        eprintln!("[overmind master] received shutdown signal, stopping overmind-registry");
+        overmind::registry::stop_and_remove(&docker).await;
+        eprintln!("[overmind master] clean exit");
+        let _ = io::stderr().flush();
+        ExitCode::SUCCESS
+    })
 }
 
 extern "C" fn handle_signal(_sig: libc::c_int) {

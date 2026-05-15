@@ -77,6 +77,15 @@ fn master_responds_to_sigterm_within_thirty_seconds() {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    // Since Slice 6, `overmind master` brings up the registry sidecar on
+    // startup. That requires both the Docker engine *and*
+    // /var/lib/overmind/registry to be present (install.sh step 03).
+    // Gate on OVERMIND_DOCKER_TESTS so vanilla `cargo test` stays green;
+    // the e2e harness (Task 19) exercises the full lifecycle instead.
+    if std::env::var("OVERMIND_DOCKER_TESTS").is_err() {
+        return;
+    }
+
     let mut child = Command::new(bin())
         .arg("master")
         .stdout(Stdio::null())

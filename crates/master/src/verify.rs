@@ -109,22 +109,22 @@ pub fn validate_worker_enabled(
     worker_id: &str,
     config_path: &std::path::Path,
 ) -> Result<(), std::process::ExitCode> {
-    match cfg.find_worker(worker_id) {
-        None => {
+    match cfg.require_enabled_worker(worker_id) {
+        Ok(_) => Ok(()),
+        Err(crate::config::WorkerCapabilityError::Unknown { .. }) => {
             eprintln!(
                 "error: unknown worker-id '{worker_id}' in {}",
                 config_path.display()
             );
             Err(std::process::ExitCode::from(2))
         }
-        Some(w) if !w.enabled => {
+        Err(crate::config::WorkerCapabilityError::Disabled { .. }) => {
             eprintln!(
                 "error: worker '{worker_id}' is disabled in {}",
                 config_path.display()
             );
             Err(std::process::ExitCode::from(2))
         }
-        Some(_) => Ok(()),
     }
 }
 
@@ -302,19 +302,12 @@ pub async fn submit_with_assertions(
     opts: AssertionOpts,
 ) -> AssertionReport {
     debug_assert!(
-        cfg.find_worker(worker_id)
-            .map(|w| w.enabled)
-            .unwrap_or(false),
+        cfg.require_enabled_worker(worker_id).is_ok(),
         "submit_with_assertions called with unvalidated worker_id '{worker_id}' — \
-         CLI wrappers must call cfg.find_worker first (D14)"
+         CLI wrappers must call cfg.require_enabled_worker first (D14)"
     );
 
-    let threshold_secs = cfg
-        .master
-        .heartbeat
-        .as_ref()
-        .map(|h| h.stale_threshold_seconds)
-        .unwrap_or(30);
+    let threshold_secs = cfg.heartbeat_settings().stale_threshold_seconds;
 
     // 1. Pre-dispatch marker read.
     let marker_pre = if opts.nfs {
@@ -529,12 +522,7 @@ pub async fn verify_phase_1(
     config_path: &std::path::Path,
 ) -> std::process::ExitCode {
     let ids: Vec<String> = if requested.is_empty() {
-        let xs: Vec<String> = cfg
-            .workers
-            .iter()
-            .filter(|w| w.enabled)
-            .map(|w| w.id.clone())
-            .collect();
+        let xs: Vec<String> = cfg.enabled_worker_ids();
         if xs.is_empty() {
             eprintln!("error: no enabled workers in {}", config_path.display());
             return std::process::ExitCode::from(2);

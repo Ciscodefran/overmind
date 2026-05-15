@@ -206,3 +206,121 @@ pub fn check_registry(
     }
     Ok(RegistryEvidence { image_pulled, expected_prefix })
 }
+
+/// Test-only image override (D46). When set + non-empty, overrides
+/// `Job.image` for the assertion-aware submit path. cfg.master.docker_registry
+/// is NOT touched, so the registry assertion still computes its expected
+/// prefix from cfg — making mismatch tests deterministic.
+const TEST_IMAGE_ENV: &str = "OVERMIND_TEST_IMAGE";
+
+/// Run the AMQP round trip plus the three Phase 1 assertions for a single
+/// worker. Caller is responsible for validating that `worker_id` exists in
+/// `cfg.workers[]` and is enabled — see D14 + the wrappers in `main.rs`
+/// / `verify_phase_1`.
+///
+/// Per D47 the heartbeat assertion runs regardless of the submit outcome
+/// (it's an independent DB read). NFS and registry assertions require a
+/// JobResult and surface "cannot evaluate" Err when submit failed.
+pub async fn submit_with_assertions(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    opts: AssertionOpts,
+) -> AssertionReport {
+    debug_assert!(
+        cfg.find_worker(worker_id).map(|w| w.enabled).unwrap_or(false),
+        "submit_with_assertions called with unvalidated worker_id '{worker_id}' — \
+         CLI wrappers must call cfg.find_worker first (D14)"
+    );
+
+    let threshold_secs = cfg
+        .master
+        .heartbeat
+        .as_ref()
+        .map(|h| h.stale_threshold_seconds)
+        .unwrap_or(30);
+
+    // 1. Pre-dispatch marker read.
+    let marker_pre = if opts.nfs {
+        match crate::nfs::read_local_marker(cfg) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                // NFS-side problem on the master — abort submit, but
+                // still report heartbeat (independent invariant).
+                let heartbeat = if opts.heartbeat {
+                    Some(check_heartbeat(cfg, worker_id, threshold_secs).await)
+                } else {
+                    None
+                };
+                return AssertionReport {
+                    worker_id: worker_id.to_string(),
+                    round_trip_ms: 0,
+                    heartbeat,
+                    nfs: Some(Err(format!("pre-dispatch marker read failed: {e}"))),
+                    registry: Some(Err(
+                        "submit not attempted (NFS pre-dispatch failed)".into()
+                    )),
+                    submit_error: Some(format!("aborted before submit: {e}")),
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    // 2. Image resolution (D46).
+    let image = std::env::var(TEST_IMAGE_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::submit::default_image(cfg));
+
+    // 3. AMQP round trip.
+    let start = std::time::Instant::now();
+    let raw = crate::submit::submit_test_job_inner_raw(
+        worker_id,
+        &cfg.master.rabbitmq_url,
+        &image,
+        opts.job_assert_nfs(),
+    )
+    .await;
+    let round_trip_ms = start.elapsed().as_millis();
+
+    // 4. Heartbeat — runs unconditionally regardless of submit (D47).
+    let heartbeat = if opts.heartbeat {
+        Some(check_heartbeat(cfg, worker_id, threshold_secs).await)
+    } else {
+        None
+    };
+
+    // 5. Branch on submit outcome.
+    let (result, submit_error) = match raw {
+        Ok(r) => (Some(r), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+
+    // 6. NFS assertion.
+    let nfs = match (opts.nfs, &result) {
+        (true, Some(r)) => Some(check_nfs(
+            cfg,
+            marker_pre.expect("opts.nfs ⇒ marker_pre is Some"),
+            r,
+        )),
+        (true, None) => Some(Err("submit failed; cannot evaluate".into())),
+        (false, _) => None,
+    };
+
+    // 7. Registry assertion.
+    let registry = match (opts.registry, &result) {
+        (true, Some(r)) => Some(check_registry(&cfg.master.docker_registry, r)),
+        (true, None) => Some(Err("submit failed; cannot evaluate".into())),
+        (false, _) => None,
+    };
+
+    AssertionReport {
+        worker_id: worker_id.to_string(),
+        round_trip_ms,
+        heartbeat,
+        nfs,
+        registry,
+        submit_error,
+    }
+}

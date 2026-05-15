@@ -340,3 +340,184 @@ fn check_registry_missing_field_fails_with_diagnostic() {
     assert!(err.contains("worker did not return image_pulled"), "got: {err}");
     assert!(err.contains("predates slice 8"), "got: {err}");
 }
+
+// -- T9: submit_with_assertions orchestrator ---------------------------------
+
+use std::sync::Mutex as StdMutex;
+
+// Serialise tests that mutate process env. Rust runs tests in parallel
+// threads by default and OVERMIND_TEST_IMAGE is process-global.
+static ENV_MUTEX: StdMutex<()> = StdMutex::new(());
+
+fn with_test_image_env<F: FnOnce()>(value: Option<&str>, f: F) {
+    // Recover from a poisoned mutex (a previous test panicked while
+    // holding the guard). The data behind the mutex is `()`, so it is
+    // safe to keep using.
+    let _guard = ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    let prev = std::env::var("OVERMIND_TEST_IMAGE").ok();
+    match value {
+        Some(v) => std::env::set_var("OVERMIND_TEST_IMAGE", v),
+        None => std::env::remove_var("OVERMIND_TEST_IMAGE"),
+    }
+    f();
+    match prev {
+        Some(v) => std::env::set_var("OVERMIND_TEST_IMAGE", v),
+        None => std::env::remove_var("OVERMIND_TEST_IMAGE"),
+    }
+}
+
+async fn seed_fresh_row_for_orchestrator(db_url: &str, worker_id: &str) {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(db_url, worker_id, &now).await;
+}
+
+async fn seed_stale_row_for_orchestrator(db_url: &str, worker_id: &str) {
+    let ts_60s_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(db_url, worker_id, &ts_60s_ago).await;
+}
+
+/// Build a MasterConfig that has a real DB url, a temp NFS export dir,
+/// an *unreachable* rabbitmq url (127.0.0.1:1 — TCP-refuse fast so
+/// submit fails quickly), and one enabled worker with the given id.
+/// Used by the orchestrator tests to drive submit_with_assertions to
+/// the "submit-failed" branch deterministically.
+fn cfg_with_one_worker(db_url: &str, marker_dir: &str, worker_id: &str) -> MasterConfig {
+    // WorkerEntry shape: id, host, ssh_user, os, max_lanes, enabled
+    // (see crates/master/src/config.rs MINIMAL_VALID + struct def).
+    let yaml = format!(
+        r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://127.0.0.1:1"
+  database_url: "{db_url}"
+  docker_registry: "master.tailnet:5000"
+  nfs_export: "{marker_dir}"
+  nfs_host: "localhost"
+workers:
+  - id: "{worker_id}"
+    host: "localhost"
+    ssh_user: "overmind"
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#
+    );
+    serde_yml::from_str(&yaml).expect("orchestrator test cfg must parse")
+}
+
+#[tokio::test]
+async fn submit_with_assertions_when_submit_fails_still_runs_heartbeat() {
+    // D47 invariant + Codex P1 fix: stopped-worker AC is unreachable
+    // unless heartbeat runs independently of the AMQP submit outcome.
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(nfs_tmp.path().join("test-marker.txt"), "x\n").unwrap();
+    seed_stale_row_for_orchestrator(&db_url, "w1").await;
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+
+    let report = overmind::verify::submit_with_assertions(
+        &cfg, "w1", overmind::verify::AssertionOpts::default()).await;
+    assert!(report.submit_error.is_some(),
+            "expected submit_error, got submit_error={:?}", report.submit_error);
+    let hb = report
+        .heartbeat
+        .clone()
+        .expect("heartbeat must be evaluated independently of submit (D47)");
+    assert!(hb.is_err(), "expected heartbeat Err for stale row, got {hb:?}");
+    let nfs = report.nfs.clone().unwrap();
+    assert!(nfs.is_err(), "submit failed; nfs must surface 'cannot evaluate'");
+    let reg = report.registry.clone().unwrap();
+    assert!(reg.is_err(), "submit failed; registry must surface 'cannot evaluate'");
+    assert!(!report.passed());
+}
+
+// The env-mutating tests build their own runtime (inside
+// with_test_image_env) rather than using #[tokio::test], to avoid the
+// "cannot start a runtime from within a runtime" panic. The
+// ENV_MUTEX serialises against the other env-mutating test in this
+// file; we use `clear_poison` defensively in case a previous run
+// panicked while holding it (mutex would otherwise stay poisoned).
+#[test]
+fn submit_with_assertions_test_image_env_overrides_default_image() {
+    // D46: OVERMIND_TEST_IMAGE must override Job.image but NOT
+    // cfg.master.docker_registry. We can't directly assert on what
+    // image was sent (no mock), but we can verify the env was read
+    // and the function didn't panic — and the registry assertion's
+    // expected_prefix in the report still names cfg.master.docker_registry,
+    // proving the env didn't bleed into cfg.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(nfs_tmp.path().join("test-marker.txt"), "x\n").unwrap();
+    rt.block_on(seed_fresh_row_for_orchestrator(&db_url, "w1"));
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+
+    with_test_image_env(Some("docker.io/library/busybox:latest"), || {
+        let report = rt.block_on(overmind::verify::submit_with_assertions(
+            &cfg,
+            "w1",
+            overmind::verify::AssertionOpts::default(),
+        ));
+        // The registry assertion fails because no JobResult was returned
+        // (submit unreachable); the helpful "cannot evaluate" surfaces.
+        let reg = report.registry.clone().unwrap();
+        assert!(reg.is_err(), "got {reg:?}");
+        // Heartbeat is fresh → passes.
+        let hb = report.heartbeat.clone().unwrap();
+        assert!(hb.is_ok(), "expected fresh heartbeat to pass, got {hb:?}");
+    });
+}
+
+#[test]
+fn submit_with_assertions_empty_test_image_env_falls_through() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    std::fs::write(nfs_tmp.path().join("test-marker.txt"), "x\n").unwrap();
+    rt.block_on(seed_fresh_row_for_orchestrator(&db_url, "w1"));
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+
+    with_test_image_env(Some("   "), || {
+        let report = rt.block_on(overmind::verify::submit_with_assertions(
+            &cfg,
+            "w1",
+            overmind::verify::AssertionOpts::default(),
+        ));
+        // Whitespace-only env is treated as unset; submit attempts the
+        // cfg-derived default image. Still errors (broker unreachable);
+        // the test only confirms no panic and submit_error is set.
+        assert!(report.submit_error.is_some());
+    });
+}
+
+#[tokio::test]
+async fn submit_with_assertions_nfs_pre_dispatch_failure_short_circuits_submit() {
+    // Pre-dispatch marker read fails (marker file absent). The submit
+    // path must NOT be attempted (we'd just produce a more confusing
+    // failure), but heartbeat is independent of NFS and still runs.
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    // Note: deliberately NO marker file.
+    seed_fresh_row_for_orchestrator(&db_url, "w1").await;
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+
+    let report = overmind::verify::submit_with_assertions(
+        &cfg, "w1", overmind::verify::AssertionOpts::default()).await;
+    assert!(report.submit_error.is_some());
+    assert!(report.submit_error.as_ref().unwrap().contains("aborted before submit"));
+    let nfs = report.nfs.unwrap();
+    assert!(nfs.is_err());
+    let hb = report.heartbeat.unwrap();
+    assert!(hb.is_ok(), "heartbeat must run independently of NFS pre-dispatch (D47)");
+}

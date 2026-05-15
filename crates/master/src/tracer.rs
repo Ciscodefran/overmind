@@ -9,6 +9,13 @@ use std::process::Command;
 
 use crate::config::MasterConfig;
 
+/// Slice 6 tracer image URL. Composed as
+/// `<cfg.master.docker_registry>/overmind/tracer:latest`.
+///
+/// Used by `build_and_push` for the docker build/push tag and by
+/// `submit::default_image` as the `Job.image` for the tracer flow.
+/// Both consumers agree on this string so the worker pulls exactly
+/// what the master pushed.
 pub fn image_tag(cfg: &MasterConfig) -> String {
     format!("{}/overmind/tracer:latest", cfg.master.docker_registry)
 }

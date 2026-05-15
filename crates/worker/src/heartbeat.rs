@@ -104,22 +104,33 @@ impl HeartbeatTask {
             tokio::select! {
                 biased;
                 changed = self.shutdown_rx.changed() => {
-                    if changed.is_ok() && *self.shutdown_rx.borrow() {
-                        // Terminal heartbeat: force all lanes idle. Best-effort.
-                        let idle_lanes: Vec<LaneState> = self
-                            .lanes_rx
-                            .borrow()
-                            .iter()
-                            .map(|l| LaneState { id: l.id, state: LaneStatus::Idle, job_id: None })
-                            .collect();
-                        sys.refresh_cpu_usage();
-                        sys.refresh_memory();
-                        disks.refresh();
-                        let hb = build_heartbeat_payload(&idle_lanes, &sys, &disks, &self.disk_target);
-                        if let Ok(bytes) = serde_json::to_vec(&hb) {
-                            let _ = publish_heartbeat(&self.channel, &self.worker_id, &bytes).await;
+                    match changed {
+                        Ok(()) if *self.shutdown_rx.borrow() => {
+                            // Terminal heartbeat: force all lanes idle. Best-effort.
+                            let idle_lanes: Vec<LaneState> = self
+                                .lanes_rx
+                                .borrow()
+                                .iter()
+                                .map(|l| LaneState { id: l.id, state: LaneStatus::Idle, job_id: None })
+                                .collect();
+                            sys.refresh_cpu_usage();
+                            sys.refresh_memory();
+                            disks.refresh();
+                            let hb = build_heartbeat_payload(&idle_lanes, &sys, &disks, &self.disk_target);
+                            if let Ok(bytes) = serde_json::to_vec(&hb) {
+                                let _ = publish_heartbeat(&self.channel, &self.worker_id, &bytes).await;
+                            }
+                            return;
                         }
-                        return;
+                        Ok(()) => {
+                            // Spurious false flip; keep looping.
+                        }
+                        Err(_) => {
+                            // Sender dropped — no more shutdown signals can arrive.
+                            // Exit cleanly so we don't hot-spin on the changed() arm.
+                            tracing::info!("heartbeat task: shutdown_tx dropped, exiting");
+                            return;
+                        }
                     }
                 }
                 _ = ticker.tick() => {

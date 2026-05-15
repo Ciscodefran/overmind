@@ -546,7 +546,7 @@ async fn run_bootstrap_inner(
             &env_sha,
             &remote_tmpdir,
             &nfs_host,
-            &docker_registry,
+            docker_registry,
         ],
     )
     .await?;

@@ -36,6 +36,7 @@ fn job_result_success_round_trips_with_exit_code() {
         ended_at: Some("2026-05-13T10:00:00.456Z".to_string()),
         error: None,
         tracer_stdout: None,
+        image_pulled: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(
@@ -60,6 +61,7 @@ fn job_result_expired_carries_null_exit_code_and_container() {
         ended_at: Some("2026-05-13T10:00:00Z".to_string()),
         error: Some("deadline exceeded before execution".to_string()),
         tracer_stdout: None,
+        image_pulled: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(json.contains(r#""status":"Expired""#));
@@ -82,6 +84,7 @@ fn job_result_failure_round_trips_with_error_string() {
         ended_at: Some("2026-05-13T10:00:00.999Z".to_string()),
         error: Some("image pull failed: pull access denied".to_string()),
         tracer_stdout: None,
+        image_pulled: None,
     };
     let json = serde_json::to_string(&result).expect("serialize");
     assert!(json.contains(r#""status":"Failure""#));
@@ -151,6 +154,7 @@ fn sample_result(tracer_stdout: Option<String>) -> JobResult {
         ended_at: Some("2026-05-15T00:00:02.000Z".to_string()),
         error: None,
         tracer_stdout,
+        image_pulled: None,
     }
 }
 
@@ -267,4 +271,58 @@ fn lane_status_serializes_lowercase() {
         serde_json::to_string(&LaneStatus::Working).unwrap(),
         "\"working\""
     );
+}
+
+#[test]
+fn job_result_image_pulled_round_trip() {
+    let r = overmind::protocol::JobResult {
+        job_id: "j1".into(),
+        worker_id: "w1".into(),
+        status: overmind::protocol::JobStatus::Success,
+        exit_code: Some(0),
+        container_id: Some("c1".into()),
+        started_at: Some("2026-05-15T00:00:00.000Z".into()),
+        ended_at: Some("2026-05-15T00:00:01.000Z".into()),
+        error: None,
+        tracer_stdout: None,
+        image_pulled: Some("registry.example:5000/foo/bar:latest".into()),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert!(s.contains("\"image_pulled\":\"registry.example:5000/foo/bar:latest\""), "got: {s}");
+    let back: overmind::protocol::JobResult = serde_json::from_str(&s).unwrap();
+    assert_eq!(back.image_pulled.as_deref(), Some("registry.example:5000/foo/bar:latest"));
+}
+
+#[test]
+fn job_result_legacy_payload_parses_without_image_pulled() {
+    // A payload from a pre-slice-8 worker (no image_pulled key) must
+    // decode cleanly with image_pulled = None.
+    let legacy = r#"{
+        "job_id":"j1","worker_id":"w1","status":"Success",
+        "exit_code":0,"container_id":"c1",
+        "started_at":"2026-05-15T00:00:00.000Z",
+        "ended_at":"2026-05-15T00:00:01.000Z","error":null
+    }"#;
+    let r: overmind::protocol::JobResult = serde_json::from_str(legacy).unwrap();
+    assert!(r.image_pulled.is_none(), "expected None, got {:?}", r.image_pulled);
+}
+
+#[test]
+fn job_result_none_image_pulled_omits_field() {
+    // skip_serializing_if must drop the field when None — pre-slice-8
+    // readers depend on it not being present.
+    let r = overmind::protocol::JobResult {
+        job_id: "j1".into(),
+        worker_id: "w1".into(),
+        status: overmind::protocol::JobStatus::Failure,
+        exit_code: None,
+        container_id: None,
+        started_at: None,
+        ended_at: None,
+        error: Some("boom".into()),
+        tracer_stdout: None,
+        image_pulled: None,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert!(!s.contains("image_pulled"), "got: {s}");
 }

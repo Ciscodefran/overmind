@@ -58,6 +58,14 @@ pub struct JobResult {
     /// with the literal "[truncated]" suffix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracer_stdout: Option<String>,
+
+    /// Slice 8: image reference the worker passed to `docker create`,
+    /// echoed back on the success path. Master compares this against
+    /// `cfg.master.docker_registry` for the `--assert-registry` check.
+    /// None on Failure/Expired (no container was created) and on
+    /// pre-slice-8 worker binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pulled: Option<String>,
 }
 
 /// Slice 7: per-lane state in a worker heartbeat payload. Phase 1 has

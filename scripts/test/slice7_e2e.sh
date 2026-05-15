@@ -22,7 +22,6 @@ fi
 CONFIG=${OVERMIND_CONFIG:-/etc/overmind/config.yaml}
 WORKER_ID="${WORKER_ID:-slice7-w01}"
 HB_INT="${OVERMIND_HEARTBEAT_INTERVAL_SECS:-3}"
-STATE_DB=$(awk -F\" '/database_url:/ {gsub(/sqlite:\/\//,"",$2); print $2}' "$CONFIG")
 
 log()  { printf '[slice7-e2e] %s\n' "$*" >&2; }
 
@@ -44,7 +43,7 @@ start_worker() {
   sudo -u overmind \
     OVERMIND_MASTER_AMQP="amqp://localhost:5672" \
     OVERMIND_HEARTBEAT_INTERVAL_SECS="$HB_INT" \
-    overmind-worker --id "$WORKER_ID" >/tmp/slice7-worker.log 2>&1 &
+    bash -c 'overmind-worker --id "$1" >/tmp/slice7-worker.log 2>&1' _ "$WORKER_ID" &
   WORKER_PID=$!
   log "worker PID=$WORKER_PID"
 }

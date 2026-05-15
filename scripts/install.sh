@@ -180,6 +180,7 @@ SERVICE_DIRS=(
   /var/lib/overmind
   /var/lib/overmind/source
   /var/lib/overmind/build
+  /var/lib/overmind/registry
 )
 
 is_done_03() {

@@ -668,3 +668,20 @@ fn build_tracer_without_config_returns_exit_2() {
         .expect("invoke");
     assert_eq!(out.status.code(), Some(2), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn install_sh_service_dirs_includes_registry_path() {
+    let body = std::fs::read_to_string("../../scripts/install.sh").expect("read install.sh");
+    assert!(
+        body.contains("/var/lib/overmind/registry"),
+        "install.sh must create /var/lib/overmind/registry"
+    );
+    // Lock that it's inside the SERVICE_DIRS array (not just a comment).
+    let svc_idx = body.find("SERVICE_DIRS=(").expect("SERVICE_DIRS array");
+    let close_idx = body[svc_idx..].find(')').expect("closing paren");
+    let block = &body[svc_idx..svc_idx + close_idx];
+    assert!(
+        block.contains("/var/lib/overmind/registry"),
+        "/var/lib/overmind/registry must be inside SERVICE_DIRS"
+    );
+}

@@ -583,6 +583,51 @@ async fn submit_with_assertions_nfs_pre_dispatch_failure_short_circuits_submit()
     );
 }
 
+#[tokio::test]
+async fn submit_with_assertions_all_off_produces_no_assertion_evidence() {
+    // D8: --no-assert-* preset must reproduce slice-2 wire behaviour.
+    // We can't directly observe the AMQP call (unreachable broker forces
+    // submit_error), but we CAN confirm the three assertion fields are
+    // None (no side effects fired) and that the report's slice-2-style
+    // wire path was taken — i.e. assertions were genuinely skipped, not
+    // silently set to Err("cannot evaluate").
+    let db_tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_url = format!("sqlite://{}", db_tmp.path().display());
+    let nfs_tmp = tempfile::tempdir().unwrap();
+    seed_fresh_row_for_orchestrator(&db_url, "w1").await;
+    let cfg = cfg_with_one_worker(&db_url, nfs_tmp.path().to_str().unwrap(), "w1");
+
+    let report = overmind::verify::submit_with_assertions(
+        &cfg,
+        "w1",
+        overmind::verify::AssertionOpts::all_off(),
+    )
+    .await;
+
+    // Submit still fails (broker unreachable on 127.0.0.1:1), but no
+    // assertion was evaluated — that's the slice-2 wire-parity proof.
+    assert!(
+        report.submit_error.is_some(),
+        "submit_error expected from unreachable broker; got {:?}",
+        report.submit_error
+    );
+    assert!(
+        report.heartbeat.is_none(),
+        "heartbeat must be skipped (None) for all-off opts; got {:?}",
+        report.heartbeat
+    );
+    assert!(
+        report.nfs.is_none(),
+        "nfs must be skipped (None) for all-off opts; got {:?}",
+        report.nfs
+    );
+    assert!(
+        report.registry.is_none(),
+        "registry must be skipped (None) for all-off opts; got {:?}",
+        report.registry
+    );
+}
+
 // -- T10: verify_phase_1 aggregator + renderers ------------------------------
 
 fn ok_evidence() -> AssertionReport {

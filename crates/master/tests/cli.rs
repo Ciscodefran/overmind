@@ -1060,6 +1060,46 @@ fn verify_phase_1_unknown_worker_exits_2() {
 }
 
 #[test]
+fn verify_phase_1_disabled_worker_exits_2() {
+    let cfg = write_tmp_config(
+        r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///tmp/state.db"
+  docker_registry: "master.tailnet:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#,
+    );
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "verify-phase-1",
+            "worker-01",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for disabled worker; got status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is disabled"), "stderr: {stderr}");
+}
+
+#[test]
 fn verify_phase_1_empty_cluster_exits_2() {
     let empty_cfg = write_tmp_config(
         r#"

@@ -111,12 +111,15 @@ ok "Case 1"
 log "Case 2: marker missing"
 sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
   rm /srv/overmind/test-marker.txt
-out_path="$WORK_DIR/case2.stderr"
-if sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job worker-01 --no-assert-heartbeat --no-assert-registry 2> "$out_path"; then
-  fail "Case 2: expected non-zero exit, got 0; stderr: $(cat "$out_path")"
+out_path="$WORK_DIR/case2.out"
+# SC2024: redirect runs in the outer shell (test runner owns $WORK_DIR);
+# we deliberately want the file owned by the test user, not overmind.
+# shellcheck disable=SC2024
+if sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job worker-01 --no-assert-heartbeat --no-assert-registry > "$out_path" 2>&1; then
+  fail "Case 2: expected non-zero exit, got 0; output: $(cat "$out_path")"
 fi
-grep -q 'marker missing' "$out_path" \
-  || fail "Case 2: expected 'marker missing' in stderr, got: $(cat "$out_path")"
+grep -q 'pre-dispatch marker read failed' "$out_path" \
+  || fail "Case 2: expected 'pre-dispatch marker read failed' in output, got: $(cat "$out_path")"
 ok "Case 2"
 
 # Restore the marker for subsequent cases.

@@ -165,8 +165,11 @@ case_5() {
   set -e
   log "submit-test-job stdout/stderr: $out"
   assert "exit 0" "[[ $code -eq 0 ]]"
-  assert "no heartbeat trace" '! echo "$out" | grep -qi "heartbeat"'
-  assert "no post-marker trace" '! echo "$out" | grep -qi "post-completion marker"'
+  assert "OK worker= line" 'echo "$out" | grep -q "OK worker=$WORKER_ID"'
+  # All three skipped → render_one emits =skip markers, not assertion evidence.
+  assert "heartbeat=skip token" 'echo "$out" | grep -q "heartbeat=skip"'
+  assert "nfs_marker=skip token" 'echo "$out" | grep -q "nfs_marker=skip"'
+  assert "registry=skip token" 'echo "$out" | grep -q "registry=skip"'
 }
 
 case_1

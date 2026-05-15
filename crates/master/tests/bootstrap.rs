@@ -128,6 +128,60 @@ fn worker_bootstrap_script_advertises_seven_positional_args() {
 }
 
 #[test]
+fn worker_bootstrap_has_daemon_json_step() {
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    assert!(
+        body.contains("step_03_7_docker_daemon_json()"),
+        "missing step_03_7_docker_daemon_json"
+    );
+    assert!(
+        body.contains("DOCKER_DAEMON_JSON=/etc/docker/daemon.json"),
+        "missing DOCKER_DAEMON_JSON constant"
+    );
+    // jq must be the merge mechanism — preserves operator config.
+    assert!(
+        body.contains("jq --arg r \"$DOCKER_REGISTRY\""),
+        "step must invoke jq with DOCKER_REGISTRY"
+    );
+    // SHA comparison must drive the restart decision.
+    assert!(
+        body.contains("sha256sum"),
+        "step must use sha256sum for idempotency"
+    );
+    // Restart only on diff.
+    assert!(
+        body.contains("systemctl restart docker.service"),
+        "step must restart docker.service on change"
+    );
+}
+
+#[test]
+fn worker_bootstrap_runs_daemon_json_step_in_main() {
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    // The main() body has each step on its own line in invocation order.
+    // step_03_7 must appear after step_03_docker_group and before
+    // step_03_5_fstab_mount so the new docker.service restart precedes
+    // any NFS mount work.
+    let main_pos = body.find("\nmain() {").expect("main() exists");
+    let main_body = &body[main_pos..];
+    let group = main_body
+        .find("step_03_docker_group")
+        .expect("step_03_docker_group called in main");
+    let daemon = main_body
+        .find("step_03_7_docker_daemon_json")
+        .expect("step_03_7_docker_daemon_json called in main");
+    let fstab = main_body
+        .find("step_03_5_fstab_mount")
+        .expect("step_03_5_fstab_mount called in main");
+    assert!(
+        group < daemon && daemon < fstab,
+        "ordering must be: docker_group < daemon_json < fstab_mount (group={group}, daemon={daemon}, fstab={fstab})"
+    );
+}
+
+#[test]
 fn rendered_unit_contains_no_amqp_url() {
     let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();
     assert!(!rendered.contains("amqp://"),

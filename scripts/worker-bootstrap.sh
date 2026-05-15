@@ -5,7 +5,7 @@
 # rendered + scp'd by the master; this script must never re-render it.
 # Drift guarded by script_does_not_embed_systemd_unit in
 # crates/master/tests/bootstrap.rs. Full step inventory: spec §8.
-# shellcheck disable=SC2317,SC2034
+# shellcheck disable=SC2317
 set -Eeuo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'
@@ -160,6 +160,45 @@ step_03_docker_group() {
     return 0
   fi
   $SUDO usermod -aG docker overmind
+}
+
+# ===== Step 03.7: /etc/docker/daemon.json insecure-registries (Slice 6) =====
+DOCKER_DAEMON_JSON=/etc/docker/daemon.json
+
+step_03_7_docker_daemon_json() {
+  CURRENT_STEP="03.7 docker-daemon-json"
+  log_step 3 docker-daemon-json
+
+  # jq is in APT_PACKAGES (already present from slice 4 step 02).
+  if ! command -v jq >/dev/null 2>&1; then
+    log_err 3 docker-daemon-json "jq not on PATH (apt-install step should have provided it)"
+    exit 1
+  fi
+
+  local current desired current_sha desired_sha
+  if [[ -s "$DOCKER_DAEMON_JSON" ]]; then
+    current=$(cat "$DOCKER_DAEMON_JSON")
+  else
+    current='{}'
+  fi
+  # Merge: preserve any other operator dockerd keys (storage-driver, etc.).
+  desired=$(printf '%s' "$current" | jq --arg r "$DOCKER_REGISTRY" '."insecure-registries" = [$r]')
+  current_sha=$(printf '%s' "$current" | sha256sum | awk '{print $1}')
+  desired_sha=$(printf '%s' "$desired" | sha256sum | awk '{print $1}')
+
+  if [[ "$current_sha" == "$desired_sha" ]]; then
+    log_skip 3 docker-daemon-json "daemon.json already correct"
+    return 0
+  fi
+
+  $SUDO install -d -m 0755 -o root -g root /etc/docker
+  local tmp
+  tmp=$(mktemp)
+  printf '%s\n' "$desired" > "$tmp"
+  $SUDO install -m 0644 -o root -g root "$tmp" "$DOCKER_DAEMON_JSON"
+  rm -f "$tmp"
+  $SUDO systemctl restart docker.service
+  log_info 3 docker-daemon-json "daemon.json updated; docker restarted"
 }
 
 # ===== Step 03.5: NFS fstab + mount (Slice 5) =====
@@ -377,6 +416,7 @@ main() {
   step_01_uid_check
   step_02_apt_install
   step_03_docker_group
+  step_03_7_docker_daemon_json
   step_03_5_fstab_mount
   step_04_var_overmind_layout
   step_05_install_worker_binary

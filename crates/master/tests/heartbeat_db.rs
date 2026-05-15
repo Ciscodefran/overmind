@@ -143,3 +143,52 @@ async fn open_is_idempotent_across_reopens() {
     let rows = s2.list_workers().await.unwrap();
     assert!(rows.is_empty());
 }
+
+#[tokio::test]
+async fn open_read_only_returns_missing_when_file_absent() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("does-not-exist.db");
+    let url = format!("sqlite://{}", path.display());
+    let err = overmind::state::StateStore::open_read_only(&url)
+        .await
+        .unwrap_err();
+    match err {
+        overmind::state::StoreError::Missing { path: p } => {
+            assert_eq!(p, path, "Missing carries the resolved path");
+        }
+        other => panic!("expected Missing, got {other:?}"),
+    }
+    assert!(!path.exists(), "open_read_only MUST NOT create the file");
+}
+
+#[tokio::test]
+async fn open_read_only_against_existing_db_lists_rows() {
+    // First create a real DB via the daemon entry point so there's
+    // something to read.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("state.db");
+    let url = format!("sqlite://{}", path.display());
+    {
+        let _s = overmind::state::StateStore::open(&url).await.unwrap();
+    }
+    let ro = overmind::state::StateStore::open_read_only(&url)
+        .await
+        .expect("RO open of existing DB");
+    let rows = ro.list_workers().await.expect("list rows");
+    assert!(rows.is_empty(), "freshly-created DB has no rows");
+}
+
+#[tokio::test]
+async fn open_read_only_does_not_create_parent_dir() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let nested = tmp.path().join("nowhere/state.db");
+    let url = format!("sqlite://{}", nested.display());
+    let err = overmind::state::StateStore::open_read_only(&url)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, overmind::state::StoreError::Missing { .. }));
+    assert!(
+        !nested.parent().unwrap().exists(),
+        "open_read_only MUST NOT create directories"
+    );
+}

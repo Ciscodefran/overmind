@@ -85,6 +85,14 @@ pub struct StateStore {
     path: PathBuf,
 }
 
+impl std::fmt::Debug for StateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StateStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerRow {
     pub id: String,
@@ -140,6 +148,40 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking open")??;
+        Ok(Self {
+            pool: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    /// Read-only entry point for `overmind status`. Returns
+    /// `StoreError::Missing` when the file is absent so callers can
+    /// produce a "has the daemon run yet?" diagnostic instead of
+    /// silently materialising an empty schema.
+    pub async fn open_read_only(database_url: &str) -> Result<Self, StoreError> {
+        let path = resolve_sqlite_path(database_url).map_err(StoreError::Other)?;
+        if !path.exists() {
+            return Err(StoreError::Missing { path });
+        }
+        let path_clone = path.clone();
+        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
+            let conn = Connection::open_with_flags(
+                &path_clone,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_context(|| {
+                format!("opening {} read-only", path_clone.display())
+            })?;
+            // Safe to set on a RO connection — `busy_timeout` only
+            // affects local waits, never disk writes.
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .context("setting busy_timeout on RO connection")?;
+            Ok(conn)
+        })
+        .await
+        .map_err(|e| StoreError::Other(anyhow::anyhow!(e)))??;
         Ok(Self {
             pool: Arc::new(Mutex::new(conn)),
             path,

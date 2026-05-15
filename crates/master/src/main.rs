@@ -35,8 +35,12 @@ struct Cli {
 enum Commands {
     /// Run the master daemon (Slice 1 stub: idle until SIGTERM)
     Master,
-    /// Load and validate the config, then print it as YAML
-    Status,
+    /// Print the workers table from the master state DB.
+    Status {
+        /// Emit JSON instead of the default text table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Publish a test job to the named worker and wait for the reply
     SubmitTestJob {
         /// Worker id, must be present in the config's workers[]
@@ -98,7 +102,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Master) => run_master(&cli.config),
-        Some(Commands::Status) => run_status(&cli.config),
+        Some(Commands::Status { json }) => run_status(&cli.config, json),
         Some(Commands::SubmitTestJob { worker_id, assert_nfs }) => {
             run_submit_test_job(&cli.config, &worker_id, assert_nfs)
         }
@@ -110,23 +114,150 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_status(path: &std::path::Path) -> ExitCode {
-    let cfg = match overmind::config::load_from_path(path) {
+fn run_status(config_path: &std::path::Path, as_json: bool) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(io::stderr(), "{e}");
             return ExitCode::from(2);
         }
     };
-    match serde_yml::to_string(&cfg) {
+    init_tracing();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let store = match overmind::state::StateStore::open_read_only(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(overmind::state::StoreError::Missing { path }) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: state DB {} does not exist — has 'overmind master' run yet?",
+                    path.display()
+                );
+                return ExitCode::from(2);
+            }
+            Err(overmind::state::StoreError::Other(e)) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let rows = match store.list_workers().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: reading state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        if as_json {
+            print_status_json(&rows)
+        } else {
+            print_status_table(&rows)
+        }
+    })
+}
+
+fn print_status_json(rows: &[overmind::state::WorkerRow]) -> ExitCode {
+    use serde_json::{json, Value};
+    let out: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let payload: Value = serde_json::from_str(&r.last_payload)
+                .unwrap_or(Value::Null);
+            json!({
+                "id": r.id,
+                "last_seen_at": r.last_seen_at,
+                "stale": r.stale,
+                "lanes": payload.get("lanes").cloned().unwrap_or(Value::Null),
+                "host": payload.get("host").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    match serde_json::to_string(&Value::Array(out)) {
         Ok(s) => {
-            print!("{s}");
+            println!("{s}");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            let _ = writeln!(io::stderr(), "error: failed to serialize config: {e}");
-            ExitCode::from(2)
+            let _ = writeln!(io::stderr(), "error: encoding JSON: {e}");
+            ExitCode::from(1)
         }
+    }
+}
+
+fn print_status_table(rows: &[overmind::state::WorkerRow]) -> ExitCode {
+    if rows.is_empty() {
+        println!("(no workers have reported yet)");
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:<10}  {:<18}  {:<5}  {:<22}  {:<6}  {:<7}  {:<8}",
+        "ID", "LAST_SEEN", "STALE", "LANES", "CPU%", "MEM_GB", "DISK_GB"
+    );
+    for r in rows {
+        let payload: serde_json::Value =
+            serde_json::from_str(&r.last_payload).unwrap_or(serde_json::Value::Null);
+        let lanes_summary = lanes_short(&payload);
+        let (cpu, mem, disk) = host_metrics_for_display(&payload);
+        let last_seen = humanize_last_seen(&r.last_seen_at);
+        let stale_str = if r.stale { "true" } else { "false" };
+        println!(
+            "{:<10}  {:<18}  {:<5}  {:<22}  {:<6.1}  {:<7.2}  {:<8.1}",
+            r.id, last_seen, stale_str, lanes_summary, cpu, mem, disk
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn lanes_short(payload: &serde_json::Value) -> String {
+    let lanes = match payload.get("lanes").and_then(|v| v.as_array()) {
+        Some(l) => l,
+        None => return "?".to_string(),
+    };
+    lanes
+        .iter()
+        .map(|l| {
+            let id = l.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let state = l.get("state").and_then(|v| v.as_str()).unwrap_or("?");
+            let job = l.get("job_id").and_then(|v| v.as_str());
+            match job {
+                Some(j) => format!("{id}:{state}({j})"),
+                None => format!("{id}:{state}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn host_metrics_for_display(payload: &serde_json::Value) -> (f64, f64, f64) {
+    let host = payload.get("host");
+    let cpu = host.and_then(|h| h.get("cpu_pct")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mem = host.and_then(|h| h.get("mem_used_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let disk = host.and_then(|h| h.get("disk_free_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    (cpu, mem, disk)
+}
+
+fn humanize_last_seen(rfc3339: &str) -> String {
+    let parsed = match chrono::DateTime::parse_from_rfc3339(rfc3339) {
+        Ok(dt) => dt.with_timezone(&chrono::Utc),
+        Err(_) => return rfc3339.to_string(),
+    };
+    let now = chrono::Utc::now();
+    let elapsed = now.signed_duration_since(parsed);
+    let secs = elapsed.num_seconds();
+    if (0..60).contains(&secs) {
+        format!("{secs}s ago")
+    } else if secs >= 60 && secs < 3600 {
+        format!("{}m {}s ago", secs / 60, secs % 60)
+    } else {
+        rfc3339.to_string()
     }
 }
 

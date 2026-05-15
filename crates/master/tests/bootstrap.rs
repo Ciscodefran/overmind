@@ -107,6 +107,27 @@ fn script_does_not_embed_nfs_host() {
 }
 
 #[test]
+fn worker_bootstrap_script_advertises_seven_positional_args() {
+    // Slice 6: positional count goes 6 → 7 with DOCKER_REGISTRY at slot 7.
+    // Locks the script's preflight + positional assignments against silent drift.
+    let body = std::fs::read_to_string("../../scripts/worker-bootstrap.sh")
+        .expect("read worker-bootstrap.sh");
+    assert!(
+        body.contains("if [[ $# -ne 7 ]]; then"),
+        "script must require exactly 7 positional args"
+    );
+    assert!(
+        body.contains("DOCKER_REGISTRY=\"$7\""),
+        "script must assign DOCKER_REGISTRY=\"$7\""
+    );
+    assert!(
+        body.contains("DOCKER_REGISTRY")
+            && body.contains("for arg_name in WORKER_ID EXPECTED_BIN_SHA EXPECTED_UNIT_SHA EXPECTED_ENV_SHA REMOTE_TMPDIR NFS_HOST DOCKER_REGISTRY;"),
+        "DOCKER_REGISTRY must be in the non-empty preflight loop"
+    );
+}
+
+#[test]
 fn rendered_unit_contains_no_amqp_url() {
     let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();
     assert!(!rendered.contains("amqp://"),

@@ -1,22 +1,39 @@
-//! Thin bollard wrapper. Single responsibility: run a command in a
-//! transient container and return the container id + exit code.
+//! Thin bollard wrapper. Two entry points:
+//!   - `run` (Slice 2/3/4): transient container, no bind mounts, exit
+//!     code only. auto_remove=true.
+//!   - `run_with_assertions` (Slice 5): bind-mounted /mnt/overmind:ro,
+//!     stdout capture up to MAX_STDOUT_BYTES, explicit remove after
+//!     wait (auto_remove racing the attach drain is the reason we drop
+//!     auto_remove on this path).
 
 use anyhow::{Context, Result};
 use bollard::container::{
-    Config, CreateContainerOptions, StartContainerOptions, WaitContainerOptions,
+    AttachContainerOptions, Config, CreateContainerOptions, KillContainerOptions, LogOutput,
+    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::HostConfig;
+use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use bollard::Docker;
 use futures_util::StreamExt;
 
+pub const MAX_STDOUT_BYTES: usize = 4096;
+const TRUNC_SUFFIX: &str = "[truncated]";
+
 pub struct DockerSpawner {
-    client: Docker,
+    pub(crate) client: Docker,
 }
 
 pub struct ContainerOutcome {
     pub container_id: String,
     pub exit_code: i64,
+}
+
+pub struct ContainerWithStdout {
+    pub container_id: String,
+    pub exit_code: i64,
+    pub stdout: String,
+    #[allow(dead_code)]
+    pub stdout_truncated: bool,
 }
 
 impl DockerSpawner {
@@ -108,5 +125,301 @@ impl DockerSpawner {
             container_id,
             exit_code: wait_msg.status_code,
         })
+    }
+
+    /// Slice 5: cheap clone of the underlying bollard client so the
+    /// watchdog task can independently call `kill`. `bollard::Docker`
+    /// implements `Clone`.
+    pub fn clone_handle(&self) -> DockerSpawner {
+        Self { client: self.client.clone() }
+    }
+
+    /// Slice 5 variant of `run`. Bind-mounts `/mnt/overmind:ro` inside the
+    /// container, captures stdout up to `MAX_STDOUT_BYTES` and drops
+    /// `auto_remove` so attach can drain without racing the engine's
+    /// remove. The container is removed (force=true) after wait returns.
+    ///
+    /// `id_tx` is a `watch::Sender<Option<String>>` that the caller can
+    /// also peek from. We update it to `Some(id)` as soon as the
+    /// container exists, so a caller watching from an outer timeout can
+    /// still recover the id to issue best-effort kill + remove cleanup
+    /// after this future is dropped.
+    pub async fn run_with_assertions<F>(
+        &self,
+        image: &str,
+        cmd: &[String],
+        id_tx: tokio::sync::watch::Sender<Option<String>>,
+        on_started: F,
+    ) -> Result<ContainerWithStdout>
+    where
+        F: FnOnce(&str),
+    {
+        self.ensure_image(image).await?;
+
+        let mounts = vec![Mount {
+            target: Some("/mnt/overmind".to_string()),
+            source: Some("/mnt/overmind".to_string()),
+            typ: Some(MountTypeEnum::BIND),
+            read_only: Some(true),
+            ..Default::default()
+        }];
+
+        let cmd_vec: Vec<String> = cmd.to_vec();
+        let config = Config::<String> {
+            image: Some(image.to_string()),
+            cmd: Some(cmd_vec),
+            host_config: Some(HostConfig {
+                auto_remove: Some(false),
+                mounts: Some(mounts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let created = self
+            .client
+            .create_container::<String, String>(None::<CreateContainerOptions<String>>, config)
+            .await
+            .context("creating assertion container")?;
+        let container_id = created.id;
+        let _ = id_tx.send(Some(container_id.clone()));
+
+        // From this point on, ANY error return MUST also force-remove
+        // the container. attach/start/wait can fail on routine engine
+        // hiccups (e.g. another process killed the container before
+        // start), and `auto_remove=false` means an early Err here would
+        // otherwise leak the created container plus its bind mount.
+        // Wrap the post-create work in an async block so we have a
+        // single Err arm responsible for cleanup.
+        let id_for_inner = container_id.clone();
+        let inner: Result<(i64, String, bool)> = async {
+            let mut wait_stream = self
+                .client
+                .wait_container::<String>(&id_for_inner, None::<WaitContainerOptions<String>>);
+
+            let attach = self
+                .client
+                .attach_container::<String>(
+                    &id_for_inner,
+                    Some(AttachContainerOptions::<String> {
+                        stdout: Some(true),
+                        stream: Some(true),
+                        logs: Some(true),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .context("attaching to assertion container")?;
+
+            let drain_handle: tokio::task::JoinHandle<(String, bool)> = tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut truncated = false;
+                let mut output = attach.output;
+                while let Some(chunk) = output.next().await {
+                    let Ok(out) = chunk else { break; };
+                    if let LogOutput::StdOut { message } = out {
+                        if buf.len() < MAX_STDOUT_BYTES {
+                            let room = MAX_STDOUT_BYTES.saturating_sub(buf.len());
+                            let take = message.len().min(room);
+                            buf.extend_from_slice(&message[..take]);
+                            if take < message.len() {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+                (String::from_utf8_lossy(&buf).into_owned(), truncated)
+            });
+
+            self.client
+                .start_container::<String>(&id_for_inner, None::<StartContainerOptions<String>>)
+                .await
+                .context("starting assertion container")?;
+
+            on_started(&id_for_inner);
+
+            let wait_msg = wait_stream
+                .next()
+                .await
+                .context("wait_container stream closed before producing a result")?
+                .context("waiting for assertion container exit")?;
+
+            let (mut stdout, truncated) = drain_handle
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("attach drain task join error: {e}");
+                    (String::new(), false)
+                });
+            if truncated && !stdout.ends_with(TRUNC_SUFFIX) {
+                stdout.push_str(TRUNC_SUFFIX);
+            }
+
+            // Success-path remove. Failure here only logs (the caller
+            // still gets the captured stdout + exit code).
+            if let Err(e) = self
+                .client
+                .remove_container(
+                    &id_for_inner,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                tracing::warn!("failed to remove assertion container {id_for_inner}: {e:#}");
+            }
+
+            Ok((wait_msg.status_code, stdout, truncated))
+        }
+        .await;
+
+        let (exit_code, stdout, stdout_truncated) = match inner {
+            Ok(v) => v,
+            Err(e) => {
+                // Bounded best-effort cleanup. The container exists (we
+                // created it above) but we failed somewhere in
+                // attach/start/wait/drain. Without this, every routine
+                // engine error during the assertion path would orphan
+                // a container that still holds the /mnt/overmind bind.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    self.remove_force(&container_id),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(rm)) => tracing::warn!(
+                        "post-error cleanup: remove failed for {container_id}: {rm:#}"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "post-error cleanup: remove timed out for {container_id}"
+                    ),
+                }
+                return Err(e);
+            }
+        };
+
+        Ok(ContainerWithStdout {
+            container_id,
+            exit_code,
+            stdout,
+            stdout_truncated,
+        })
+    }
+
+    /// Slice 5: kill a running container by id. Used by the watchdog
+    /// path in `runtime.rs`. Returns Ok even if the container has
+    /// already exited (bollard returns 404; we treat that as success).
+    pub async fn kill(&self, container_id: &str) -> Result<()> {
+        match self
+            .client
+            .kill_container(
+                container_id,
+                Some(KillContainerOptions { signal: "SIGKILL" }),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(e) => Err(e).context("kill_container"),
+        }
+    }
+
+    /// Slice 5: force-remove a container by id. Used by the timeout
+    /// cleanup path in `runtime.rs` to reap a container whose
+    /// `run_with_assertions` future was dropped before its own
+    /// `remove_container` ran. 404 means "already gone" — treat as Ok.
+    pub async fn remove_force(&self, container_id: &str) -> Result<()> {
+        match self
+            .client
+            .remove_container(
+                container_id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(e) => Err(e).context("remove_container"),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::DockerKill for DockerSpawner {
+    async fn kill(&self, container_id: &str) -> anyhow::Result<()> {
+        DockerSpawner::kill(self, container_id).await
+    }
+    async fn remove_force(&self, container_id: &str) -> anyhow::Result<()> {
+        DockerSpawner::remove_force(self, container_id).await
+    }
+}
+
+#[cfg(test)]
+mod docker_tests {
+    use super::*;
+
+    /// Gate on the env var so workstations without Docker aren't broken.
+    /// CI/local with Docker exports OVERMIND_DOCKER_TESTS=1 to opt in.
+    fn docker_or_skip() -> Option<DockerSpawner> {
+        if std::env::var("OVERMIND_DOCKER_TESTS").is_err() {
+            return None;
+        }
+        DockerSpawner::connect().ok()
+    }
+
+    #[tokio::test]
+    async fn run_with_assertions_captures_stdout_under_cap() {
+        let Some(spawner) = docker_or_skip() else { return };
+        let _ = std::fs::create_dir_all("/mnt/overmind");
+        let (id_tx, _id_rx) = tokio::sync::watch::channel(None);
+        let result = spawner
+            .run_with_assertions(
+                "busybox:latest",
+                &["sh".into(), "-c".into(), "printf 'overmind-master-1700000000\\n'".into()],
+                id_tx,
+                |_| {},
+            )
+            .await
+            .expect("run_with_assertions");
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout.trim(), "overmind-master-1700000000");
+        assert!(!result.stdout_truncated);
+    }
+
+    #[tokio::test]
+    async fn run_with_assertions_truncates_at_max_bytes() {
+        let Some(spawner) = docker_or_skip() else { return };
+        let _ = std::fs::create_dir_all("/mnt/overmind");
+        // Print 8 KiB of 'a' — exceeds MAX_STDOUT_BYTES = 4096.
+        let (id_tx, _id_rx) = tokio::sync::watch::channel(None);
+        let result = spawner
+            .run_with_assertions(
+                "busybox:latest",
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    "head -c 8192 /dev/zero | tr '\\0' 'a'".into(),
+                ],
+                id_tx,
+                |_| {},
+            )
+            .await
+            .expect("run_with_assertions");
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout_truncated);
+        assert!(result.stdout.ends_with("[truncated]"));
+        let body = result.stdout.strip_suffix("[truncated]").unwrap();
+        assert_eq!(body.len(), MAX_STDOUT_BYTES);
     }
 }

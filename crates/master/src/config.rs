@@ -26,6 +26,15 @@ pub struct MasterSection {
     pub database_url: String,
     pub docker_registry: String,
     pub nfs_export: String,
+
+    /// Slice 5: master's NFS host as workers should mount it. Optional
+    /// at the schema level so existing pre-Slice-5 configs continue to
+    /// load for commands that don't need it (`status`, plain
+    /// `submit-test-job`). Commands that DO need it (`bootstrap-worker`,
+    /// any future NFS-aware path) are responsible for failing with a
+    /// clear error when this is `None` or whitespace-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -113,6 +122,14 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
             return Err(to_err(format!("master.{name} is empty")));
         }
     }
+    // `nfs_host` is schema-optional, but when the operator DID specify
+    // it, we still reject the obvious "empty/whitespace" footgun at
+    // load time so bootstrap-worker doesn't later read a useless value.
+    if let Some(ref h) = cfg.master.nfs_host {
+        if h.trim().is_empty() {
+            return Err(to_err("master.nfs_host is empty".to_string()));
+        }
+    }
 
     let mut seen = std::collections::HashSet::<&str>::new();
     for (idx, w) in cfg.workers.iter().enumerate() {
@@ -155,6 +172,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 
 workers:
   - id: worker-01
@@ -183,6 +201,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 notifications:
   telegram: {}
@@ -195,6 +214,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
   bogus_field: "x"
 workers: []
 "#;
@@ -206,6 +226,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -257,6 +278,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: a
@@ -285,6 +307,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -339,6 +362,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers: []
 "#;
         let f = write_tmp_yaml(body);
@@ -363,6 +387,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: a
@@ -401,6 +426,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -471,6 +497,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: ""
     host: localhost
@@ -498,6 +525,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: ""
@@ -525,6 +553,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -552,6 +581,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -593,6 +623,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -604,5 +635,54 @@ workers:
         let f = write_tmp_yaml(body);
         let cfg = load_from_path(f.path()).expect("disabled workers are valid");
         assert!(!cfg.workers[0].enabled);
+    }
+
+    #[test]
+    fn nfs_host_missing_field_parses_to_none() {
+        // Pre-Slice-5 configs do not have `nfs_host`. They MUST continue
+        // to load for commands that don't need it (`status`, plain
+        // `submit-test-job`). `bootstrap-worker` owns the
+        // "must-be-set" check at runtime (see crates/master/src/bootstrap.rs
+        // `BootstrapError::MissingNfsHost`).
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+        let f = write_tmp_yaml(body);
+        let cfg = load_from_path(f.path()).expect("pre-Slice-5 config must load");
+        assert!(cfg.master.nfs_host.is_none(), "expected nfs_host: None, got {:?}", cfg.master.nfs_host);
+    }
+
+    #[test]
+    fn empty_master_nfs_host_rejected() {
+        let body = body_with_master_field("nfs_host", "");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.nfs_host is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whitespace_only_master_nfs_host_rejected() {
+        let body = body_with_master_field("nfs_host", "   ");
+        let f = write_tmp_yaml(&body);
+        let err = load_from_path(f.path()).unwrap_err();
+        match err {
+            ConfigError::Validate(msg, _) => assert!(
+                msg.contains("master.nfs_host is empty"),
+                "got: {msg}"
+            ),
+            other => panic!("expected Validate, got {other:?}"),
+        }
     }
 }

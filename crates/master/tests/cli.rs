@@ -17,6 +17,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 
 workers:
   - id: worker-01
@@ -255,6 +256,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: ghost
     host: localhost
@@ -291,6 +293,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: worker-01
     host: localhost
@@ -354,6 +357,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: ghost
     host: localhost
@@ -387,6 +391,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
 workers:
   - id: mac-01
     host: localhost
@@ -408,6 +413,43 @@ workers:
     assert!(
         stderr.contains("Slice 4 supports Ubuntu only"),
         "stderr should mention Slice 4 Ubuntu-only scope, got: {stderr}"
+    );
+}
+
+#[test]
+fn bootstrap_worker_missing_nfs_host_fails_fast() {
+    // Slice 5: an existing pre-Slice-5 config (no nfs_host) should load
+    // cleanly for status/submit-test-job, but bootstrap-worker must
+    // fast-fail with a clear "set master.nfs_host" message before any
+    // SSH attempt.
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers:
+  - id: ubuntu-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#;
+    let f = write_tmp_config(body);
+    let start = Instant::now();
+    let out = Command::new(bin())
+        .args(["--config", f.path().to_str().unwrap(), "bootstrap-worker", "ubuntu-01"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(elapsed.as_secs_f64() < 2.0, "fast-fail took {:?}", elapsed);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("master.nfs_host must be set"),
+        "expected master.nfs_host hint, got: {stderr}"
     );
 }
 
@@ -435,5 +477,145 @@ fn bootstrap_worker_help_mentions_ssh_identity() {
     assert!(
         stdout.contains("--ssh-identity"),
         "bootstrap-worker --help should mention --ssh-identity, got: {stdout}"
+    );
+}
+
+// ===== Slice 5: reset-nfs-marker =====
+
+#[test]
+fn reset_nfs_marker_writes_marker_to_nfs_export() {
+    use std::fs;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let export_dir = tmp.path().join("srv-overmind");
+    fs::create_dir(&export_dir).expect("mkdir");
+
+    let cfg_path = tmp.path().join("overmind.yaml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "{}"
+  nfs_host: "localhost"
+workers: []
+"#,
+            export_dir.display()
+        ),
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("reset-nfs-marker")
+        .env("OVERMIND_SKIP_PERMS", "1")
+        .output()
+        .expect("spawn");
+
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let marker_path = export_dir.join("test-marker.txt");
+    let body = fs::read_to_string(&marker_path).expect("marker exists");
+    assert!(body.starts_with("overmind-master-"), "got: {body:?}");
+}
+
+#[test]
+fn reset_nfs_marker_unknown_config_exits_2() {
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg("/this/path/does/not/exist.yaml")
+        .arg("reset-nfs-marker")
+        .output()
+        .expect("spawn");
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to read"), "stderr: {stderr}");
+}
+
+// ===== Slice 5: submit-test-job --assert-nfs =====
+
+#[test]
+fn submit_test_job_assert_nfs_unknown_worker_exits_1() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("overmind.yaml");
+    std::fs::write(
+        &cfg_path,
+        r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers: []
+"#,
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("submit-test-job")
+        .arg("--assert-nfs")
+        .arg("ghost-worker")
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ghost-worker"), "stderr: {stderr}");
+}
+
+#[test]
+fn submit_test_job_assert_nfs_missing_local_marker_exits_1_before_amqp() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let export_dir = tmp.path().join("srv-overmind-empty");
+    std::fs::create_dir(&export_dir).expect("mkdir");
+    let cfg_path = tmp.path().join("overmind.yaml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "{}"
+  nfs_host: "localhost"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+"#,
+            export_dir.display()
+        ),
+    )
+    .expect("write cfg");
+
+    let bin = env!("CARGO_BIN_EXE_overmind");
+    let out = std::process::Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("submit-test-job")
+        .arg("--assert-nfs")
+        .arg("worker-01")
+        // No RabbitMQ here; if the master attempts AMQP, the test takes
+        // the connect-refused path within seconds. The fast-fail path
+        // must return BEFORE that.
+        .output()
+        .expect("spawn");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("test-marker.txt"),
+        "expected master-side preflight error mentioning marker path, stderr: {stderr}"
     );
 }

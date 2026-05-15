@@ -85,6 +85,27 @@ fn script_does_not_redirect_into_a_local_unit_file() {
     }
 }
 
+/// Slice 5: the bash payload MUST get the nfs_host as a runtime
+/// positional, never bake any specific host into the script. This guard
+/// keeps the bash side host-agnostic and the operator's config single-
+/// source-of-truth.
+#[test]
+fn script_does_not_embed_nfs_host() {
+    let script = include_str!("../../../scripts/worker-bootstrap.sh");
+    // Sentinels that would only appear if a specific host got baked in.
+    for bad in ["master.tailnet", "100.64.0.1", "overmind-master.private"] {
+        assert!(
+            !script.contains(bad),
+            "scripts/worker-bootstrap.sh must not embed host '{bad}'"
+        );
+    }
+    // The script must reference the positional via the bash variable.
+    assert!(
+        script.contains("NFS_HOST"),
+        "scripts/worker-bootstrap.sh must reference $NFS_HOST"
+    );
+}
+
 #[test]
 fn rendered_unit_contains_no_amqp_url() {
     let rendered = overmind::bootstrap::render_unit_template("worker-test").unwrap();

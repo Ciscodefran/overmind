@@ -266,6 +266,29 @@ step_06_5_docker_group() {
   usermod -aG docker overmind
 }
 
+# ===== Step 06.7: NFS test-marker (Slice 5) =====
+# Writes /srv/overmind/test-marker.txt with `overmind-master-<unix-ts>\n`
+# the first time it runs. Re-runs preserve the timestamp but reassert
+# owner 1000:1000 and mode 0644 (so slice 5 e2e and operator clobbers
+# of the file's metadata heal without losing the original timestamp).
+MARKER_PATH=/srv/overmind/test-marker.txt
+
+is_done_06_7() {
+  [[ -f "$MARKER_PATH" ]] || return 1
+  local owner mode
+  owner="$(stat -c '%u:%g' "$MARKER_PATH" 2>/dev/null || echo '')"
+  mode="$(stat -c '%a' "$MARKER_PATH" 2>/dev/null || echo '')"
+  [[ "$owner" == "1000:1000" ]] && [[ "$mode" == "644" ]]
+}
+
+step_06_7_test_marker() {
+  if [[ ! -f "$MARKER_PATH" ]]; then
+    printf 'overmind-master-%s\n' "$(date +%s)" > "$MARKER_PATH"
+  fi
+  chown 1000:1000 "$MARKER_PATH"
+  chmod 0644 "$MARKER_PATH"
+}
+
 # ===== Step 07: Rust toolchain for the overmind user (spec §3 D3) =====
 # CARGO_BIN is set in main() once OVERMIND_HOME is resolved (after step 02).
 
@@ -444,6 +467,7 @@ main() {
   step 05 "nfs-export" step_05_nfs is_done_05
   step 06 "systemd-deps" step_06_systemd_deps is_done_06
   step 06.5 "docker-group" step_06_5_docker_group is_done_06_5
+  step 06.7 "test-marker" step_06_7_test_marker is_done_06_7
   step 07 "rust-toolchain" step_07_rust is_done_07
   step 08 "build" step_08_build is_done_08
   step 09 "install-binary" step_09_install_bin is_done_09

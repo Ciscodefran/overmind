@@ -22,6 +22,12 @@ WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
 # inside get their own `chmod a+r` as they are created.
 chmod 0755 "$WORK_DIR"
 CONFIG_FILE="$WORK_DIR/config.yaml"
+# Slice 5 compose requires a host path to bind-mount into nfs-server's
+# /srv/overmind. The slice 4 cases do not read the marker themselves —
+# the nfs-server entrypoint will populate this directory at startup.
+SRV_OVERMIND="$WORK_DIR/srv-overmind"
+mkdir -p "$SRV_OVERMIND"
+chmod 0755 "$SRV_OVERMIND"
 # Resolve overmind user's actual home dir — install.sh creates a SYSTEM
 # user via `useradd --system --create-home`, and on some Debian/Ubuntu
 # configs that yields /var/lib/overmind rather than /home/overmind.
@@ -46,7 +52,10 @@ cleanup() {
     sudo -u overmind docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
     sudo -u overmind docker rm -f overmind-slice4-uid-mismatch >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR"
+  # The nfs-server entrypoint chowns the bind-mounted dir to 1000:1000;
+  # remove as root so the cleanup doesn't fail under a non-root test
+  # runner. Fall back to a plain rm if sudo is unavailable.
+  sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR"
 }
 
 # ===== Opt-in gate =====
@@ -74,6 +83,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${WORKER_ID}
     host: ${WORKER_HOST}
@@ -85,9 +95,11 @@ EOF
 chmod a+r "$CONFIG_FILE"
 
 # ===== Compose up =====
-log "compose: bringing up disposable worker"
+log "compose: bringing up disposable worker and nfs-server"
 OVERMIND_E2E_PUBKEY="$MASTER_SSH_PUBKEY" \
-  sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d >/dev/null
+OVERMIND_E2E_SRV_OVERMIND="$SRV_OVERMIND" \
+  sudo -u overmind --preserve-env=OVERMIND_E2E_PUBKEY,OVERMIND_E2E_SRV_OVERMIND \
+    docker compose -f "$COMPOSE_FILE" up -d worker nfs-server >/dev/null
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do
@@ -111,6 +123,23 @@ sudo -u overmind ssh \
     "${WORKER_SSH_USER}@${WORKER_HOST}" true \
   || fail "compose: sshd did not come up within 60 s"
 ok "compose: sshd reachable"
+
+# Wait for nfs-server NFS exports to be reachable from worker.
+log "waiting for nfs-server NFS exports to be reachable from worker"
+nfs_attempts=0
+while (( nfs_attempts < 30 )); do
+  if sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker bash -c \
+      "mkdir -p /tmp/nfs-probe && mount.nfs4 -o nfsvers=4.2 nfs-server:/srv/overmind /tmp/nfs-probe 2>/dev/null && umount /tmp/nfs-probe" \
+      >/dev/null 2>&1; then
+    ok "nfs-server reachable"
+    break
+  fi
+  sleep 1
+  (( nfs_attempts++ )) || true
+done
+if (( nfs_attempts >= 30 )); then
+  fail "nfs-server never became reachable on the compose network"
+fi
 
 # ===== Resolve host gateway and rewrite config URL =====
 # The worker runs inside a Docker container, so `localhost:5672` inside
@@ -407,6 +436,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${case5_worker_id}
     host: 127.0.0.1
@@ -505,6 +535,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: mac-fake
     host: 127.0.0.1
@@ -558,6 +589,7 @@ master:
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
   nfs_export: "/srv/overmind"
+  nfs_host: "nfs-server"
 workers:
   - id: ${WORKER_ID}
     host: ${WORKER_HOST}

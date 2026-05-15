@@ -1547,6 +1547,7 @@ name = "overmind-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bollard",
  "chrono",
  "clap",
@@ -1554,6 +1555,7 @@ dependencies = [
  "lapin",
  "overmind",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-executor-trait",
  "tokio-reactor-trait",

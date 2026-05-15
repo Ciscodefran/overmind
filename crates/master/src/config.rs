@@ -284,6 +284,24 @@ impl MasterConfig {
             .map(|w| w.id.clone())
             .collect()
     }
+
+    /// Capability: the configured NFS host the way `bootstrap-worker`
+    /// needs it. `Some` only when set AND not whitespace-only; the raw
+    /// stored string is returned (validate() already rejects whitespace
+    /// for loaded configs, so callers see the operator's literal value).
+    pub fn require_nfs_host(&self) -> Option<&str> {
+        match self.master.nfs_host.as_deref() {
+            Some(h) if !h.trim().is_empty() => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Capability: heartbeat cadence/threshold knobs with Slice-7
+    /// defaults applied. Replaces the `unwrap_or_default()` /
+    /// `map(..).unwrap_or(30)` patterns scattered across callers.
+    pub fn heartbeat_settings(&self) -> HeartbeatConfig {
+        self.master.heartbeat.clone().unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +885,58 @@ workers:
     fn enabled_worker_ids_filters_disabled() {
         let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
         assert_eq!(cfg.enabled_worker_ids(), vec!["worker-on".to_string()]);
+    }
+
+    const NO_NFS_HOST: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+
+    const WITH_PARTIAL_HEARTBEAT: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "nfs.example"
+  heartbeat:
+    interval_seconds: 7
+workers: []
+"#;
+
+    #[test]
+    fn require_nfs_host_missing_is_none() {
+        let cfg = parse_cfg(NO_NFS_HOST);
+        assert_eq!(cfg.require_nfs_host(), None);
+    }
+
+    #[test]
+    fn require_nfs_host_present_is_some_raw() {
+        let cfg = parse_cfg(WITH_PARTIAL_HEARTBEAT);
+        assert_eq!(cfg.require_nfs_host(), Some("nfs.example"));
+    }
+
+    #[test]
+    fn heartbeat_settings_defaults_when_absent() {
+        let cfg = parse_cfg(NO_NFS_HOST);
+        let hb = cfg.heartbeat_settings();
+        assert_eq!(hb.interval_seconds, 10);
+        assert_eq!(hb.stale_threshold_seconds, 30);
+        assert_eq!(hb.reaper_interval_seconds, 5);
+    }
+
+    #[test]
+    fn heartbeat_settings_merges_partial_with_defaults() {
+        let cfg = parse_cfg(WITH_PARTIAL_HEARTBEAT);
+        let hb = cfg.heartbeat_settings();
+        assert_eq!(hb.interval_seconds, 7);
+        assert_eq!(hb.stale_threshold_seconds, 30);
+        assert_eq!(hb.reaper_interval_seconds, 5);
     }
 }

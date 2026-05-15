@@ -1,3 +1,4 @@
+use overmind::config::{HeartbeatConfig, MasterConfig, MasterSection};
 use overmind::verify::{
     AssertionOpts, AssertionReport, HeartbeatEvidence, NfsEvidence, RegistryEvidence,
 };
@@ -73,4 +74,135 @@ fn passed_false_on_submit_error_even_with_all_assertions_ok() {
         ..empty_report()
     };
     assert!(!r.passed());
+}
+
+// -- T6: check_heartbeat -----------------------------------------------------
+
+fn cfg_for_db(db_url: &str) -> MasterConfig {
+    MasterConfig {
+        master: MasterSection {
+            bind_addr: "0.0.0.0:8080".into(),
+            rabbitmq_url: "amqp://localhost:5672".into(),
+            database_url: db_url.into(),
+            docker_registry: "master.tailnet:5000".into(),
+            nfs_export: "/srv/overmind".into(),
+            nfs_host: Some("localhost".into()),
+            heartbeat: Some(HeartbeatConfig {
+                interval_seconds: 10,
+                stale_threshold_seconds: 30,
+                reaper_interval_seconds: 5,
+            }),
+        },
+        workers: vec![],
+    }
+}
+
+/// Build a minimal JSON heartbeat payload at the given timestamp.
+fn hb_payload_json(ts: &str) -> String {
+    format!(
+        r#"{{"lanes":[],"host":{{"cpu_pct":0.0,"mem_used_gb":0.0,"disk_free_gb":0.0}},"ts":"{ts}"}}"#
+    )
+}
+
+async fn seed_row(db_url: &str, worker_id: &str, ts: &str) {
+    let store = overmind::state::StateStore::open(db_url).await.unwrap();
+    store
+        .upsert_worker(worker_id, &hb_payload_json(ts), ts)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn check_heartbeat_fresh_row_passes() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", tmp.path().display());
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(&url, "w1", &now).await;
+
+    let cfg = cfg_for_db(&url);
+    let result = overmind::verify::check_heartbeat(&cfg, "w1", 30).await;
+    assert!(result.is_ok(), "expected Ok, got {result:?}");
+    let ev = result.unwrap();
+    assert!(ev.age_secs >= 0 && ev.age_secs <= 2);
+    assert!(!ev.stale);
+}
+
+#[tokio::test]
+async fn check_heartbeat_aged_row_fails_with_threshold_evidence() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", tmp.path().display());
+    let ts_60s_ago = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(&url, "w1", &ts_60s_ago).await;
+
+    let cfg = cfg_for_db(&url);
+    let err = overmind::verify::check_heartbeat(&cfg, "w1", 30)
+        .await
+        .unwrap_err();
+    assert!(err.contains("> 30s threshold"), "got: {err}");
+    assert!(err.contains("last_seen_at"), "got: {err}");
+}
+
+#[tokio::test]
+async fn check_heartbeat_stale_flag_fails() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", tmp.path().display());
+    // Seed at 2s ago (still well within the 30s freshness threshold)
+    // so `mark_stale(0)` flips stale=1 strictly via second-level
+    // `strftime('%s', last_seen_at) < strftime('%s', 'now')`.
+    let ts_2s_ago = (chrono::Utc::now() - chrono::Duration::seconds(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(&url, "w1", &ts_2s_ago).await;
+    // Force the stale flag on by re-opening + mark_stale(0).
+    let store = overmind::state::StateStore::open(&url).await.unwrap();
+    store.mark_stale(0).await.unwrap();
+
+    let cfg = cfg_for_db(&url);
+    let err = overmind::verify::check_heartbeat(&cfg, "w1", 30)
+        .await
+        .unwrap_err();
+    assert!(err.contains("stale flag set"), "got: {err}");
+}
+
+#[tokio::test]
+async fn check_heartbeat_missing_row_fails() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", tmp.path().display());
+    let _store = overmind::state::StateStore::open(&url).await.unwrap();
+
+    let cfg = cfg_for_db(&url);
+    let err = overmind::verify::check_heartbeat(&cfg, "ghost", 30)
+        .await
+        .unwrap_err();
+    assert!(err.contains("no row for worker 'ghost'"), "got: {err}");
+}
+
+#[tokio::test]
+async fn check_heartbeat_missing_db_fails_with_diagnostic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", tmp.path().join("absent.db").display());
+    let cfg = cfg_for_db(&url);
+    let err = overmind::verify::check_heartbeat(&cfg, "w1", 30)
+        .await
+        .unwrap_err();
+    assert!(err.contains("state DB"), "got: {err}");
+    assert!(err.contains("has 'overmind master' run yet"), "got: {err}");
+}
+
+#[tokio::test]
+async fn check_heartbeat_clamps_negative_skew() {
+    // Worker clock ahead of master clock by 5s. The freshness check
+    // must NOT report a negative age; it clamps to 0 and reports PASS.
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let url = format!("sqlite://{}", tmp.path().display());
+    let ts_future = (chrono::Utc::now() + chrono::Duration::seconds(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    seed_row(&url, "w1", &ts_future).await;
+
+    let cfg = cfg_for_db(&url);
+    let ev = overmind::verify::check_heartbeat(&cfg, "w1", 30)
+        .await
+        .unwrap();
+    assert_eq!(ev.age_secs, 0, "expected clamped to 0, got {}", ev.age_secs);
+    assert!(!ev.stale);
 }

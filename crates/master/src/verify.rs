@@ -9,6 +9,9 @@
 
 use serde::Serialize;
 
+use crate::config::MasterConfig;
+use crate::state::{StateStore, StoreError};
+
 /// Operator-controlled toggles for the three Phase 1 assertions.
 /// Default: all on (Phase 1 exit criterion).
 #[derive(Debug, Clone, Copy)]
@@ -79,4 +82,51 @@ pub struct NfsEvidence {
 pub struct RegistryEvidence {
     pub image_pulled: String,
     pub expected_prefix: String,
+}
+
+/// Open the state DB read-only, look up the row for `worker_id`, and
+/// classify it as fresh / aged / stale-flagged / missing. The
+/// "missing DB" case is reported as a distinct operator-setup error
+/// (separate from the runtime-health classes) so the verifier can
+/// nudge the operator to start the master daemon first.
+///
+/// Clock skew: the master's `chrono::Utc::now()` may be behind the
+/// worker that wrote `last_seen_at`. We clamp negative ages to 0 so
+/// a clock-skewed worker never trips a false-positive failure.
+pub async fn check_heartbeat(
+    cfg: &MasterConfig,
+    worker_id: &str,
+    threshold_secs: u64,
+) -> Result<HeartbeatEvidence, String> {
+    let store = match StateStore::open_read_only(&cfg.master.database_url).await {
+        Ok(s) => s,
+        Err(StoreError::Missing { path }) => {
+            return Err(format!(
+                "state DB {} does not exist — has 'overmind master' run yet?",
+                path.display()
+            ));
+        }
+        Err(StoreError::Other(e)) => return Err(format!("opening state DB: {e:#}")),
+    };
+    let row = match store.find_worker(worker_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(format!("no row for worker '{worker_id}' in state.db")),
+        Err(e) => return Err(format!("reading state DB: {e:#}")),
+    };
+    let parsed = chrono::DateTime::parse_from_rfc3339(&row.last_seen_at)
+        .map_err(|e| format!("parsing last_seen_at: {e}"))?
+        .with_timezone(&chrono::Utc);
+    let age = chrono::Utc::now()
+        .signed_duration_since(parsed)
+        .num_seconds()
+        .max(0);
+    if row.stale {
+        return Err(format!("last_seen_at = {age}s ago, stale flag set"));
+    }
+    if age > threshold_secs as i64 {
+        return Err(format!(
+            "last_seen_at = {age}s ago, > {threshold_secs}s threshold"
+        ));
+    }
+    Ok(HeartbeatEvidence { age_secs: age, stale: false })
 }

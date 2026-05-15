@@ -13,7 +13,7 @@ COMPOSE_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bootstrap_e2e.compos
 WORK_DIR="$(mktemp -d -t overmind-slice5-e2e.XXXXXX)"
 # Host directory bind-mounted into nfs-server's /srv/overmind AND read
 # locally by the master via `read_local_marker`. Both ends see the
-# same bytes, so `submit-test-job --assert-nfs` can diff against the
+# same bytes, so `submit-test-job` (with NFS assertion default-on, slice 8) can diff against the
 # real exported content rather than a host file that doesn't exist.
 SRV_OVERMIND="$WORK_DIR/srv-overmind"
 trap cleanup EXIT
@@ -92,7 +92,7 @@ if [[ ! -x "$OVERMIND_BIN" ]]; then
   cargo build -p overmind
 fi
 
-log "Case 1: bootstrap + submit-test-job --assert-nfs"
+log "Case 1: bootstrap + submit-test-job (NFS assertion default-on)"
 sudo -u overmind "$OVERMIND_BIN" --config "$CFG" bootstrap-worker worker-01 \
   || fail "Case 1: bootstrap-worker failed"
 
@@ -104,19 +104,22 @@ owner=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worker \
   bash -c "stat -c '%u' /mnt/overmind/test-marker.txt")
 [[ "$owner" == "1000" ]] || fail "Case 1: marker owner UID=$owner, expected 1000"
 
-sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 \
-  || fail "Case 1: submit-test-job --assert-nfs returned non-zero"
+sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job worker-01 --no-assert-heartbeat --no-assert-registry \
+  || fail "Case 1: submit-test-job (NFS default-on) returned non-zero"
 ok "Case 1"
 
 log "Case 2: marker missing"
 sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
   rm /srv/overmind/test-marker.txt
-out_path="$WORK_DIR/case2.stderr"
-if sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 2> "$out_path"; then
-  fail "Case 2: expected non-zero exit, got 0; stderr: $(cat "$out_path")"
+out_path="$WORK_DIR/case2.out"
+# SC2024: redirect runs in the outer shell (test runner owns $WORK_DIR);
+# we deliberately want the file owned by the test user, not overmind.
+# shellcheck disable=SC2024
+if sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job worker-01 --no-assert-heartbeat --no-assert-registry > "$out_path" 2>&1; then
+  fail "Case 2: expected non-zero exit, got 0; output: $(cat "$out_path")"
 fi
-grep -q 'marker missing' "$out_path" \
-  || fail "Case 2: expected 'marker missing' in stderr, got: $(cat "$out_path")"
+grep -q 'pre-dispatch marker read failed' "$out_path" \
+  || fail "Case 2: expected 'pre-dispatch marker read failed' in output, got: $(cat "$out_path")"
 ok "Case 2"
 
 # Restore the marker for subsequent cases.
@@ -139,11 +142,11 @@ managed_count=$(sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T worke
 ok "Case 4"
 
 log "Case 3: NFS server stopped mid-job"
-# The default --assert-nfs cmd is `cat /mnt/overmind/test-marker.txt` —
+# The default NFS-assertion cmd is `cat /mnt/overmind/test-marker.txt` —
 # too fast to exercise the watchdog. Force a long-runner via the
 # dedicated OVERMIND_ASSERT_NFS_TEST_CMD env (defined in
 # crates/master/src/submit.rs). The plain OVERMIND_TEST_CMD does NOT
-# apply on the --assert-nfs path — see Codex r3 finding #2.
+# apply on the NFS-assertion path — see Codex r3 finding #2.
 # Case 3 does NOT assert the diff — the long-runner doesn't produce a
 # single marker line.
 export OVERMIND_ASSERT_NFS_TEST_CMD='["sh","-c","while sleep 1; do cat /mnt/overmind/test-marker.txt >/dev/null; done"]'
@@ -152,7 +155,7 @@ out_path="$WORK_DIR/case3.stderr"
 
 # Start the submit in the background so we can stop the NFS server
 # while it's in flight.
-( sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job --assert-nfs worker-01 2> "$out_path" || true ) &
+( sudo -u overmind "$OVERMIND_BIN" --config "$CFG" submit-test-job worker-01 --no-assert-heartbeat --no-assert-registry 2> "$out_path" || true ) &
 submit_pid=$!
 sleep 3
 

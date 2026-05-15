@@ -47,16 +47,33 @@ enum Commands {
     /// rewritten to query the state DB, and this verb preserves the
     /// old behaviour for callers that want a config-validation echo.
     ConfigShow,
-    /// Publish a test job to the named worker and wait for the reply
+    /// Publish a test job to the named worker and wait for the reply.
+    /// Three default-on assertions run after the reply arrives (slice 8);
+    /// pass the corresponding --no-assert-* flag to opt out.
     SubmitTestJob {
         /// Worker id, must be present in the config's workers[]
         #[arg(value_name = "worker-id")]
         worker_id: String,
-        /// When set, the worker reads /mnt/overmind/test-marker.txt and
-        /// the master compares its content against the local
-        /// /srv/overmind copy. Slice 5.
-        #[arg(long)]
+
+        /// Skip the heartbeat freshness check against the state DB.
+        #[arg(long = "no-assert-heartbeat", action = clap::ArgAction::SetFalse, default_value_t = true)]
+        assert_heartbeat: bool,
+
+        /// Skip the NFS marker round-trip check (pre/worker/post triple-compare).
+        #[arg(long = "no-assert-nfs", action = clap::ArgAction::SetFalse, default_value_t = true)]
         assert_nfs: bool,
+
+        /// Skip the docker-registry prefix check on the worker-echoed image.
+        #[arg(long = "no-assert-registry", action = clap::ArgAction::SetFalse, default_value_t = true)]
+        assert_registry: bool,
+    },
+    /// Run submit-test-job with all assertions against each enabled
+    /// worker; exit 0 iff every worker passes. Phase 1 exit criterion.
+    #[command(name = "verify-phase-1")]
+    VerifyPhase1 {
+        /// Workers to verify. Default: all enabled workers in --config.
+        #[arg(value_name = "worker-id")]
+        worker_ids: Vec<String>,
     },
     /// Bootstrap an Ubuntu worker over SSH (idempotent). Resolves the
     /// worker from --config, scps the worker binary and rendered systemd
@@ -112,8 +129,19 @@ fn main() -> ExitCode {
         Some(Commands::ConfigShow) => run_config_show(&cli.config),
         Some(Commands::SubmitTestJob {
             worker_id,
+            assert_heartbeat,
             assert_nfs,
-        }) => run_submit_test_job(&cli.config, &worker_id, assert_nfs),
+            assert_registry,
+        }) => run_submit_test_job(
+            &cli.config,
+            &worker_id,
+            overmind::verify::AssertionOpts {
+                heartbeat: assert_heartbeat,
+                nfs: assert_nfs,
+                registry: assert_registry,
+            },
+        ),
+        Some(Commands::VerifyPhase1 { worker_ids }) => run_verify_phase_1(&cli.config, &worker_ids),
         Some(Commands::BootstrapWorker {
             worker_id,
             ssh_identity,
@@ -302,8 +330,42 @@ fn humanize_last_seen(rfc3339: &str) -> String {
 fn run_submit_test_job(
     config_path: &std::path::Path,
     worker_id: &str,
-    assert_nfs: bool,
+    opts: overmind::verify::AssertionOpts,
 ) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    // D14: CLI-layer exit-2 gate. MUST run before submit_with_assertions.
+    if let Err(code) = overmind::verify::validate_worker_enabled(&cfg, worker_id, config_path) {
+        return code;
+    }
+    init_tracing();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let report = overmind::verify::submit_with_assertions(&cfg, worker_id, opts).await;
+        overmind::verify::render_one(&report);
+        if report.passed() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        }
+    })
+}
+
+fn run_verify_phase_1(config_path: &std::path::Path, worker_ids: &[String]) -> ExitCode {
     let cfg = match overmind::config::load_from_path(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -322,11 +384,10 @@ fn run_submit_test_job(
             return ExitCode::from(1);
         }
     };
-    rt.block_on(overmind::submit::submit_test_job(
+    rt.block_on(overmind::verify::verify_phase_1(
         &cfg,
-        worker_id,
+        worker_ids,
         config_path,
-        assert_nfs,
     ))
 }
 

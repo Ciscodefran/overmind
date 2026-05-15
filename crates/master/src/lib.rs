@@ -10,3 +10,4 @@ pub mod registry;
 pub mod state;
 pub mod submit;
 pub mod tracer;
+pub mod verify;

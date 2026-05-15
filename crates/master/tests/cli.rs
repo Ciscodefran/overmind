@@ -299,7 +299,10 @@ fn help_mentions_config() {
 }
 
 #[test]
-fn submit_test_job_unknown_worker_id_exits_1_fast() {
+fn submit_test_job_unknown_worker_id_exits_2_fast() {
+    // Slice 8 (D14): CLI-layer exit-2 gate runs before the async runtime.
+    // Pre-Slice-8 this test asserted exit 1; the new gate canonicalises
+    // unknown/disabled-worker rejection to exit 2.
     let f = write_tmp_config(MINIMAL_CONFIG);
     let start = Instant::now();
     let out = Command::new(bin())
@@ -314,8 +317,8 @@ fn submit_test_job_unknown_worker_id_exits_1_fast() {
     let elapsed = start.elapsed();
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "expected exit 1, got {:?}; stderr={}",
+        Some(2),
+        "expected exit 2, got {:?}; stderr={}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -336,7 +339,9 @@ fn submit_test_job_unknown_worker_id_exits_1_fast() {
 }
 
 #[test]
-fn submit_test_job_disabled_worker_exits_1_fast() {
+fn submit_test_job_disabled_worker_exits_2_fast() {
+    // Slice 8 (D14): CLI-layer exit-2 gate runs before the async runtime.
+    // Pre-Slice-8 this test asserted exit 1.
     let body = r#"
 master:
   bind_addr: "0.0.0.0:8080"
@@ -365,7 +370,7 @@ workers:
         .output()
         .unwrap();
     let elapsed = start.elapsed();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert!(
         elapsed.as_secs_f64() < 1.0,
         "expected fast-fail under 1s (no AMQP attempt), took {:?}",
@@ -384,6 +389,12 @@ fn submit_test_job_ignores_master_amqp_env_var() {
     // the env-override removal. The config points at a port nothing is
     // listening on; the env var points at a poison URL. The connect
     // attempt MUST target the config URL.
+    //
+    // Slice 8: assertions are default-on and the NFS pre-dispatch read
+    // would fail before AMQP. Opt out of all three so this stays a
+    // pure AMQP-routing regression test. The verify renderer prints to
+    // stdout, so we scan the combined output (the URL leaks via
+    // `submit:` error line in render_one).
     let body = r#"
 master:
   bind_addr: "0.0.0.0:8080"
@@ -411,18 +422,25 @@ workers:
             f.path().to_str().unwrap(),
             "submit-test-job",
             "worker-01",
+            "--no-assert-heartbeat",
+            "--no-assert-nfs",
+            "--no-assert-registry",
         ])
         .output()
         .unwrap();
     assert_ne!(out.status.code(), Some(0));
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("127.0.0.1:1"),
-        "stderr should reveal the config URL was used, got: {stderr}"
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        !stderr.contains("poison-broker-must-not-be-used"),
-        "stderr leaked the env var URL — env override is still active: {stderr}"
+        combined.contains("127.0.0.1:1"),
+        "output should reveal the config URL was used, got: {combined}"
+    );
+    assert!(
+        !combined.contains("poison-broker-must-not-be-used"),
+        "output leaked the env var URL — env override is still active: {combined}"
     );
 }
 
@@ -678,10 +696,14 @@ fn reset_nfs_marker_unknown_config_exits_2() {
     assert!(stderr.contains("failed to read"), "stderr: {stderr}");
 }
 
-// ===== Slice 5: submit-test-job --assert-nfs =====
+// ===== Slice 5 (updated for Slice 8): submit-test-job NFS check =====
+// The old `--assert-nfs` opt-in flag was replaced by default-on with
+// `--no-assert-nfs` opt-out. These tests retain the slice-5 invariants
+// (unknown-worker rejection, marker-missing preflight) under the new
+// CLI surface.
 
 #[test]
-fn submit_test_job_assert_nfs_unknown_worker_exits_1() {
+fn submit_test_job_unknown_worker_with_nfs_default_on_exits_2() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_path = tmp.path().join("overmind.yaml");
     std::fs::write(
@@ -703,17 +725,17 @@ workers: []
         .arg("--config")
         .arg(&cfg_path)
         .arg("submit-test-job")
-        .arg("--assert-nfs")
         .arg("ghost-worker")
         .output()
         .expect("spawn");
-    assert_eq!(out.status.code(), Some(1));
+    // Slice 8 D14: unknown worker now exits 2 at the CLI gate.
+    assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("ghost-worker"), "stderr: {stderr}");
 }
 
 #[test]
-fn submit_test_job_assert_nfs_missing_local_marker_exits_1_before_amqp() {
+fn submit_test_job_missing_local_marker_fails_with_nfs_default_on() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let export_dir = tmp.path().join("srv-overmind-empty");
     std::fs::create_dir(&export_dir).expect("mkdir");
@@ -746,18 +768,23 @@ workers:
         .arg("--config")
         .arg(&cfg_path)
         .arg("submit-test-job")
-        .arg("--assert-nfs")
         .arg("worker-01")
-        // No RabbitMQ here; if the master attempts AMQP, the test takes
-        // the connect-refused path within seconds. The fast-fail path
-        // must return BEFORE that.
+        // No RabbitMQ here. NFS is default-on in Slice 8, so the
+        // pre-dispatch marker read fails BEFORE AMQP and the report
+        // surfaces "pre-dispatch marker read failed" via render_one.
         .output()
         .expect("spawn");
     assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // render_one prints to stdout (the FAIL block) but the marker path
+    // appears in the "pre-dispatch marker read failed" line.
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
-        stderr.contains("test-marker.txt"),
-        "expected master-side preflight error mentioning marker path, stderr: {stderr}"
+        combined.contains("test-marker.txt") || combined.contains("pre-dispatch marker"),
+        "expected master-side preflight error mentioning marker, got: {combined}"
     );
 }
 
@@ -962,4 +989,139 @@ fn overmind_service_pins_umask_0027() {
         unit.lines().any(|l| l.trim() == "UMask=0027"),
         "systemd/overmind.service must set UMask=0027 (D38). Current unit:\n{unit}"
     );
+}
+
+// ===== Slice 8: verify-phase-1 + submit-test-job --no-assert-* flags =====
+
+#[test]
+fn verify_phase_1_help_text_mentions_exit_criterion() {
+    let cfg = write_tmp_config(MINIMAL_CONFIG);
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "verify-phase-1",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "exit: {:?}, stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lower = stdout.to_lowercase();
+    assert!(
+        lower.contains("phase 1") || lower.contains("verify"),
+        "help text should mention Phase 1 / verify; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn submit_test_job_unknown_worker_exits_2() {
+    let cfg = write_tmp_config(MINIMAL_CONFIG);
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "submit-test-job",
+            "nonexistent-worker",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for unknown worker; got status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown worker-id"), "stderr: {stderr}");
+}
+
+#[test]
+fn verify_phase_1_unknown_worker_exits_2() {
+    let cfg = write_tmp_config(MINIMAL_CONFIG);
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "verify-phase-1",
+            "ghost",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unknown worker-id"), "stderr: {stderr}");
+}
+
+#[test]
+fn verify_phase_1_disabled_worker_exits_2() {
+    let cfg = write_tmp_config(
+        r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///tmp/state.db"
+  docker_registry: "master.tailnet:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#,
+    );
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            cfg.path().to_str().unwrap(),
+            "verify-phase-1",
+            "worker-01",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 for disabled worker; got status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is disabled"), "stderr: {stderr}");
+}
+
+#[test]
+fn verify_phase_1_empty_cluster_exits_2() {
+    let empty_cfg = write_tmp_config(
+        r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///tmp/state.db"
+  docker_registry: "master.tailnet:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers: []
+"#,
+    );
+    let out = Command::new(bin())
+        .args([
+            "--config",
+            empty_cfg.path().to_str().unwrap(),
+            "verify-phase-1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no enabled workers"), "stderr: {stderr}");
 }

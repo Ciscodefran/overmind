@@ -1002,6 +1002,7 @@ RABBITMQ_PASSWORD=...
 - 부트스트랩 스크립트 (Ubuntu only)
 - Worker container spawner 는 Phase 1 의 hello-world 만 실행하더라도 env vars, bind mounts, user/group, `--init`, resource limits, deterministic lane-local directory 를 받을 수 있는 구조
 - **검증**:
+  - **Phase 1 종료 기준**: `overmind verify-phase-1` 가 모든 워커에 대해 exit 0 ⇔ Phase 1 done.
   - `overmind submit-test-job --worker local` → 로컬 워커가 hello-world 컨테이너 실행 → exit/status/heartbeat 흐름 확인
   - `overmind submit-test-job --worker ssh://worker-01` → SSH 워커에 동일 작업 실행
   - CI/로컬 smoke 에서는 docker compose 로 disposable SSH worker 2대를 띄워 실제 SSH transport 를 검증

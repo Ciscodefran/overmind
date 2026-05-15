@@ -297,6 +297,7 @@ async fn handle_delivery(
             ended_at: Some(overmind::protocol::now_rfc3339()),
             error: Some("deadline exceeded before execution".to_string()),
             tracer_stdout: None,
+            image_pulled: None,
         };
         publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
         return;
@@ -332,6 +333,7 @@ async fn handle_delivery(
                     ended_at,
                     error: Some(msg),
                     tracer_stdout: None,
+                    image_pulled: None,
                 };
                 // Slice 7 T18 fix: revert lane to Idle before exiting the
                 // preflight-failure path (the trailing publish_and_ack at
@@ -428,6 +430,7 @@ async fn handle_delivery(
                     ended_at,
                     error,
                     tracer_stdout: if failed { None } else { Some(out.stdout) },
+                    image_pulled: Some(job.image.clone()),
                 }
             }
             Ok(Err(e)) => {
@@ -442,6 +445,7 @@ async fn handle_delivery(
                     ended_at,
                     error: Some(format!("{e:#}")),
                     tracer_stdout: None,
+                    image_pulled: None,
                 }
             }
             Err(_elapsed) => {
@@ -483,6 +487,7 @@ async fn handle_delivery(
                     ended_at,
                     error,
                     tracer_stdout: None,
+                    image_pulled: None,
                 }
             }
         }
@@ -506,6 +511,7 @@ async fn handle_delivery(
                 ended_at,
                 error: None,
                 tracer_stdout: None,
+                image_pulled: Some(job.image.clone()),
             },
             Err(e) => {
                 tracing::error!("docker run failed for job {}: {e:#}", job.job_id);
@@ -519,6 +525,7 @@ async fn handle_delivery(
                     ended_at,
                     error: Some(format!("{e:#}")),
                     tracer_stdout: None,
+                    image_pulled: None,
                 }
             }
         }

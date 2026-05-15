@@ -38,3 +38,6 @@ uuid.workspace = true
 # `test-util` enables `tokio::time::advance` + `#[tokio::test(start_paused)]`,
 # needed for the paused-clock reaper test.
 tokio = { version = "1", features = ["full", "test-util"] }
+# Used by tests/docs.rs to grep Brainstorming.md PRD §16 for the
+# Phase 1 exit-criterion reference (Slice 8 T14 regression guard).
+regex = "1"

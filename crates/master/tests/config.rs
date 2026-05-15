@@ -242,6 +242,58 @@ workers: []
 }
 
 #[test]
+fn heartbeat_invalid_when_interval_zero() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat:
+    interval_seconds: 0
+    stale_threshold_seconds: 30
+    reaper_interval_seconds: 5
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("master.heartbeat.interval_seconds"),
+        "expected interval=0 rejection, got: {msg}"
+    );
+}
+
+#[test]
+fn heartbeat_invalid_when_stale_threshold_zero() {
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/lib/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  heartbeat:
+    interval_seconds: 10
+    stale_threshold_seconds: 0
+    reaper_interval_seconds: 5
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("master.heartbeat.stale_threshold_seconds"),
+        "expected stale_threshold=0 rejection, got: {msg}"
+    );
+}
+
+#[test]
 fn heartbeat_defaults_via_partial_subsection() {
     // Just `heartbeat: {}` should produce a HeartbeatConfig with all
     // three serde(default)-d fields populated, and validation accepts.

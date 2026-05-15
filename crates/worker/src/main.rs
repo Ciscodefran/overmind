@@ -60,7 +60,11 @@ async fn async_main(cli: Cli) -> ExitCode {
         overmind::amqp::DEFAULT_AMQP_URL.to_string()
     };
 
-    match runtime::WorkerRuntime::run(&cli.id, &amqp_url).await {
+    // Slice 7 T18: temporary literal default; T19 adds the
+    // `--heartbeat-interval-secs` flag.
+    let heartbeat_interval = std::time::Duration::from_secs(10);
+
+    match runtime::WorkerRuntime::run(&cli.id, &amqp_url, heartbeat_interval).await {
         Ok(()) => ExitCode::from(0),
         Err(e) => {
             tracing::error!("worker exited with error: {e:#}");

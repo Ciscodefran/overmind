@@ -149,7 +149,7 @@ where
 pub struct WorkerRuntime;
 
 impl WorkerRuntime {
-    pub async fn run(worker_id: &str, amqp_url: &str) -> Result<()> {
+    pub async fn run(worker_id: &str, amqp_url: &str, heartbeat_interval: Duration) -> Result<()> {
         tracing::info!(
             "overmind-worker starting (id={worker_id}, amqp={})",
             overmind::amqp::redact_userinfo(amqp_url)
@@ -178,8 +178,27 @@ impl WorkerRuntime {
 
         let spawner = DockerSpawner::connect()?;
 
+        // Slice 7: lane-state watch channel. Phase 1 always has one lane.
+        let initial_lanes = vec![overmind::protocol::LaneState {
+            id: 0,
+            state: overmind::protocol::LaneStatus::Idle,
+            job_id: None,
+        }];
+        let (lanes_tx, lanes_rx) = tokio::sync::watch::channel(initial_lanes);
+
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         spawn_signal_listener(shutdown_tx)?;
+
+        // Slice 7: heartbeat publisher.
+        let hb_task = crate::heartbeat::HeartbeatTask::new(
+            worker_id,
+            &client,
+            heartbeat_interval,
+            lanes_rx.clone(),
+            shutdown_rx.clone(),
+        )
+        .await?;
+        let hb_handle = tokio::spawn(hb_task.run());
 
         loop {
             tokio::select! {
@@ -193,7 +212,7 @@ impl WorkerRuntime {
                 maybe_delivery = consumer.next() => {
                     match maybe_delivery {
                         Some(Ok(delivery)) => {
-                            handle_delivery(&channel, &spawner, worker_id, delivery).await;
+                            handle_delivery(&channel, &spawner, worker_id, delivery, &lanes_tx).await;
                         }
                         Some(Err(e)) => {
                             tracing::error!("consumer error: {e}");
@@ -207,6 +226,10 @@ impl WorkerRuntime {
                 }
             }
         }
+
+        // Slice 7: give the heartbeat task a brief grace to publish
+        // a terminal "all idle" beat before tearing down lapin.
+        let _ = tokio::time::timeout(Duration::from_secs(2), hb_handle).await;
 
         // Best-effort orderly teardown.
         drop(consumer);
@@ -234,6 +257,7 @@ async fn handle_delivery(
     spawner: &DockerSpawner,
     worker_id: &str,
     delivery: Delivery,
+    lanes_tx: &tokio::sync::watch::Sender<Vec<overmind::protocol::LaneState>>,
 ) {
     let job: Job = match serde_json::from_slice(&delivery.data) {
         Ok(j) => j,
@@ -277,6 +301,14 @@ async fn handle_delivery(
         publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
         return;
     }
+
+    // Slice 7: announce lane transition to Working. Best-effort —
+    // a failed send means the heartbeat task already exited.
+    let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+        id: 0,
+        state: overmind::protocol::LaneStatus::Working,
+        job_id: Some(job.job_id.clone()),
+    }]);
 
     let started_at = Some(overmind::protocol::now_rfc3339());
     let job_id_for_log = job.job_id.clone();
@@ -479,6 +511,12 @@ async fn handle_delivery(
             }
         }
     };
+
+    let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+        id: 0,
+        state: overmind::protocol::LaneStatus::Idle,
+        job_id: None,
+    }]);
 
     publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
 }

@@ -339,3 +339,39 @@ fn parse_worker_id_rejects_wrong_arity() {
     assert!(overmind::heartbeat::parse_worker_id_from_routing_key("x.y.z").is_none());
     assert!(overmind::heartbeat::parse_worker_id_from_routing_key("worker.x.foo").is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn run_reaper_ticks_at_configured_interval() {
+    let (_tmp, url) = tmp_db_url();
+    let s = overmind::state::StateStore::open(&url).await.unwrap();
+
+    // Pre-populate an "old" row that should immediately be marked stale
+    // on the first reaper tick.
+    let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    s.upsert_worker("worker-old", "{}", &old_ts).await.unwrap();
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let store_clone = s.clone();
+    let handle = tokio::spawn(async move {
+        overmind::heartbeat::run_reaper(
+            store_clone,
+            std::time::Duration::from_secs(5),
+            30,
+            rx,
+        )
+        .await;
+    });
+
+    // Advance enough to fire one tick.
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    // Yield so the reaper task gets a chance to run.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    let rows = s.list_workers().await.unwrap();
+    assert!(rows[0].stale, "old row marked stale by reaper tick");
+
+    let _ = tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+}

@@ -165,7 +165,10 @@ fn status_json_emits_array_when_db_empty() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     let trimmed = stdout.trim();
-    assert_eq!(trimmed, "[]", "expected `[]` for empty DB, got: {trimmed:?}");
+    assert_eq!(
+        trimmed, "[]",
+        "expected `[]` for empty DB, got: {trimmed:?}"
+    );
 }
 
 #[test]

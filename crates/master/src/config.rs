@@ -94,9 +94,15 @@ impl Default for HeartbeatConfig {
     }
 }
 
-fn default_interval_seconds() -> u64 { 10 }
-fn default_stale_threshold_seconds() -> u64 { 30 }
-fn default_reaper_interval_seconds() -> u64 { 5 }
+fn default_interval_seconds() -> u64 {
+    10
+}
+fn default_stale_threshold_seconds() -> u64 {
+    30
+}
+fn default_reaper_interval_seconds() -> u64 {
+    5
+}
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -136,8 +142,8 @@ impl std::error::Error for ConfigError {
 /// wrapper that does both and is what `main.rs` calls.
 pub fn read_from_path(path: &Path) -> Result<MasterConfig, ConfigError> {
     let bytes = std::fs::read(path).map_err(|e| ConfigError::Io(e, path.to_path_buf()))?;
-    let cfg: MasterConfig = serde_yml::from_slice(&bytes)
-        .map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
+    let cfg: MasterConfig =
+        serde_yml::from_slice(&bytes).map_err(|e| ConfigError::Parse(e, path.to_path_buf()))?;
     Ok(cfg)
 }
 
@@ -214,10 +220,7 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
             return Err(to_err(format!("workers[{idx}].ssh_user is empty")));
         }
         if w.max_lanes == 0 {
-            return Err(to_err(format!(
-                "workers[{idx}] '{}' has max_lanes=0",
-                w.id
-            )));
+            return Err(to_err(format!("workers[{idx}] '{}' has max_lanes=0", w.id)));
         }
         if !seen.insert(w.id.as_str()) {
             return Err(to_err(format!("duplicate worker id '{}'", w.id)));
@@ -524,10 +527,9 @@ workers:
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.rabbitmq_url is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.rabbitmq_url is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -551,10 +553,9 @@ workers:
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.rabbitmq_url is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.rabbitmq_url is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -726,7 +727,11 @@ workers: []
 "#;
         let f = write_tmp_yaml(body);
         let cfg = load_from_path(f.path()).expect("pre-Slice-5 config must load");
-        assert!(cfg.master.nfs_host.is_none(), "expected nfs_host: None, got {:?}", cfg.master.nfs_host);
+        assert!(
+            cfg.master.nfs_host.is_none(),
+            "expected nfs_host: None, got {:?}",
+            cfg.master.nfs_host
+        );
     }
 
     #[test]
@@ -735,10 +740,9 @@ workers: []
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.nfs_host is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.nfs_host is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }
@@ -749,10 +753,9 @@ workers: []
         let f = write_tmp_yaml(&body);
         let err = load_from_path(f.path()).unwrap_err();
         match err {
-            ConfigError::Validate(msg, _) => assert!(
-                msg.contains("master.nfs_host is empty"),
-                "got: {msg}"
-            ),
+            ConfigError::Validate(msg, _) => {
+                assert!(msg.contains("master.nfs_host is empty"), "got: {msg}")
+            }
             other => panic!("expected Validate, got {other:?}"),
         }
     }

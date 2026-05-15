@@ -26,12 +26,24 @@ fn select_longest<'a>(mounts: &'a [FakeMount], target: &std::path::Path) -> Opti
 fn select_disk_mount_picks_nfs_over_root() {
     // Iteration order puts / first. D50 says we must still pick /mnt/overmind.
     let mounts = vec![
-        FakeMount { mount_point: "/".into(), available_space: 999 },
-        FakeMount { mount_point: "/mnt/overmind".into(), available_space: 42 },
+        FakeMount {
+            mount_point: "/".into(),
+            available_space: 999,
+        },
+        FakeMount {
+            mount_point: "/mnt/overmind".into(),
+            available_space: 42,
+        },
     ];
     let chosen = select_longest(&mounts, std::path::Path::new("/mnt/overmind")).unwrap();
-    assert_eq!(chosen.mount_point, std::path::PathBuf::from("/mnt/overmind"));
-    assert_eq!(chosen.available_space, 42, "longest match wins regardless of iter order");
+    assert_eq!(
+        chosen.mount_point,
+        std::path::PathBuf::from("/mnt/overmind")
+    );
+    assert_eq!(
+        chosen.available_space, 42,
+        "longest match wins regardless of iter order"
+    );
 }
 
 #[test]
@@ -40,8 +52,14 @@ fn select_disk_mount_falls_back_to_root_when_no_nfs() {
     // The real `select_disk_mount` in src/heartbeat.rs has a second pass that
     // looks up `/` as a fallback; this test asserts only the filter-step shape.
     let mounts = vec![
-        FakeMount { mount_point: "/home".into(), available_space: 100 },
-        FakeMount { mount_point: "/boot".into(), available_space: 50 },
+        FakeMount {
+            mount_point: "/home".into(),
+            available_space: 100,
+        },
+        FakeMount {
+            mount_point: "/boot".into(),
+            available_space: 50,
+        },
     ];
     let chosen = select_longest(&mounts, std::path::Path::new("/mnt/overmind"));
     assert!(chosen.is_none(), "no match → caller falls back to /");
@@ -50,13 +68,28 @@ fn select_disk_mount_falls_back_to_root_when_no_nfs() {
 #[test]
 fn select_disk_mount_handles_nested_matches() {
     let mounts = vec![
-        FakeMount { mount_point: "/".into(), available_space: 999 },
-        FakeMount { mount_point: "/var".into(), available_space: 500 },
-        FakeMount { mount_point: "/var/lib".into(), available_space: 250 },
-        FakeMount { mount_point: "/var/lib/overmind".into(), available_space: 50 },
+        FakeMount {
+            mount_point: "/".into(),
+            available_space: 999,
+        },
+        FakeMount {
+            mount_point: "/var".into(),
+            available_space: 500,
+        },
+        FakeMount {
+            mount_point: "/var/lib".into(),
+            available_space: 250,
+        },
+        FakeMount {
+            mount_point: "/var/lib/overmind".into(),
+            available_space: 50,
+        },
     ];
     let chosen = select_longest(&mounts, std::path::Path::new("/var/lib/overmind/sub")).unwrap();
-    assert_eq!(chosen.mount_point, std::path::PathBuf::from("/var/lib/overmind"));
+    assert_eq!(
+        chosen.mount_point,
+        std::path::PathBuf::from("/var/lib/overmind")
+    );
 }
 
 #[test]

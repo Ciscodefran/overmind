@@ -110,12 +110,14 @@ fn main() -> ExitCode {
         Some(Commands::Master) => run_master(&cli.config),
         Some(Commands::Status { json }) => run_status(&cli.config, json),
         Some(Commands::ConfigShow) => run_config_show(&cli.config),
-        Some(Commands::SubmitTestJob { worker_id, assert_nfs }) => {
-            run_submit_test_job(&cli.config, &worker_id, assert_nfs)
-        }
-        Some(Commands::BootstrapWorker { worker_id, ssh_identity }) => {
-            run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref())
-        }
+        Some(Commands::SubmitTestJob {
+            worker_id,
+            assert_nfs,
+        }) => run_submit_test_job(&cli.config, &worker_id, assert_nfs),
+        Some(Commands::BootstrapWorker {
+            worker_id,
+            ssh_identity,
+        }) => run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref()),
         Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
         Some(Commands::BuildTracer { context }) => run_build_tracer(&cli.config, &context),
     }
@@ -161,21 +163,22 @@ fn run_status(config_path: &std::path::Path, as_json: bool) -> ExitCode {
         }
     };
     rt.block_on(async move {
-        let store = match overmind::state::StateStore::open_read_only(&cfg.master.database_url).await {
-            Ok(s) => s,
-            Err(overmind::state::StoreError::Missing { path }) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "error: state DB {} does not exist — has 'overmind master' run yet?",
-                    path.display()
-                );
-                return ExitCode::from(2);
-            }
-            Err(overmind::state::StoreError::Other(e)) => {
-                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
-                return ExitCode::from(1);
-            }
-        };
+        let store =
+            match overmind::state::StateStore::open_read_only(&cfg.master.database_url).await {
+                Ok(s) => s,
+                Err(overmind::state::StoreError::Missing { path }) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "error: state DB {} does not exist — has 'overmind master' run yet?",
+                        path.display()
+                    );
+                    return ExitCode::from(2);
+                }
+                Err(overmind::state::StoreError::Other(e)) => {
+                    let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                    return ExitCode::from(1);
+                }
+            };
         let rows = match store.list_workers().await {
             Ok(r) => r,
             Err(e) => {
@@ -196,8 +199,7 @@ fn print_status_json(rows: &[overmind::state::WorkerRow]) -> ExitCode {
     let out: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let payload: Value = serde_json::from_str(&r.last_payload)
-                .unwrap_or(Value::Null);
+            let payload: Value = serde_json::from_str(&r.last_payload).unwrap_or(Value::Null);
             json!({
                 "id": r.id,
                 "last_seen_at": r.last_seen_at,
@@ -265,9 +267,18 @@ fn lanes_short(payload: &serde_json::Value) -> String {
 
 fn host_metrics_for_display(payload: &serde_json::Value) -> (f64, f64, f64) {
     let host = payload.get("host");
-    let cpu = host.and_then(|h| h.get("cpu_pct")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let mem = host.and_then(|h| h.get("mem_used_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let disk = host.and_then(|h| h.get("disk_free_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let cpu = host
+        .and_then(|h| h.get("cpu_pct"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let mem = host
+        .and_then(|h| h.get("mem_used_gb"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let disk = host
+        .and_then(|h| h.get("disk_free_gb"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     (cpu, mem, disk)
 }
 
@@ -448,8 +459,14 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 fn install_signal_handlers() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
     }
 }
 

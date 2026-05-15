@@ -19,8 +19,7 @@ async fn four_writers_against_one_store_finish_without_busy() {
         handles.push(tokio::spawn(async move {
             for i in 0..WORKERS_PER_TASK {
                 let id = format!("worker-{task_idx:02}-{i:03}");
-                let ts = chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 s.upsert_worker(&id, r#"{"v":1}"#, &ts)
                     .await
                     .unwrap_or_else(|e| panic!("upsert {id} failed: {e:#}"));

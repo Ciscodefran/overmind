@@ -8,9 +8,7 @@
 //! Both tasks share the same `shutdown_rx` watch channel and exit
 //! cleanly when it flips.
 
-use crate::amqp::{
-    declare_master_heartbeat_queue, declare_state_exchange, HEARTBEAT_QUEUE,
-};
+use crate::amqp::{declare_master_heartbeat_queue, declare_state_exchange, HEARTBEAT_QUEUE};
 use crate::protocol::Heartbeat;
 use crate::state::StateStore;
 use anyhow::Result;

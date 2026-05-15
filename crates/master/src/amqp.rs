@@ -96,9 +96,7 @@ impl AmqpClient {
         // its caller. Same credential-leak class Issue #14 closed.
         let conn = Connection::connect(url, props)
             .await
-            .with_context(|| {
-                format!("connecting to AMQP broker at {}", redact_userinfo(url))
-            })?;
+            .with_context(|| format!("connecting to AMQP broker at {}", redact_userinfo(url)))?;
         Ok(Self { conn })
     }
 
@@ -252,13 +250,7 @@ pub async fn publish_reply(
         .with_correlation_id(correlation_id.into())
         .with_delivery_mode(1); // transient
     channel
-        .basic_publish(
-            "",
-            reply_to,
-            BasicPublishOptions::default(),
-            payload,
-            props,
-        )
+        .basic_publish("", reply_to, BasicPublishOptions::default(), payload, props)
         .await
         .with_context(|| format!("publishing reply to {reply_to}"))?
         .await
@@ -325,8 +317,14 @@ pub async fn declare_master_heartbeat_queue(channel: &Channel) -> Result<()> {
     use lapin::options::{QueueBindOptions, QueueDeclareOptions};
     use lapin::types::AMQPValue;
     let mut args = FieldTable::default();
-    args.insert("x-message-ttl".into(), AMQPValue::LongUInt(HEARTBEAT_QUEUE_TTL_MS));
-    args.insert("x-max-length".into(), AMQPValue::LongUInt(HEARTBEAT_QUEUE_MAX_LEN));
+    args.insert(
+        "x-message-ttl".into(),
+        AMQPValue::LongUInt(HEARTBEAT_QUEUE_TTL_MS),
+    );
+    args.insert(
+        "x-max-length".into(),
+        AMQPValue::LongUInt(HEARTBEAT_QUEUE_MAX_LEN),
+    );
     channel
         .queue_declare(
             HEARTBEAT_QUEUE,
@@ -355,11 +353,7 @@ pub async fn declare_master_heartbeat_queue(channel: &Channel) -> Result<()> {
 
 /// Worker-side publish helper. Transient delivery (delivery_mode=1),
 /// no publisher confirms — heartbeats are best-effort.
-pub async fn publish_heartbeat(
-    channel: &Channel,
-    worker_id: &str,
-    payload: &[u8],
-) -> Result<()> {
+pub async fn publish_heartbeat(channel: &Channel, worker_id: &str, payload: &[u8]) -> Result<()> {
     let routing_key = format!("worker.{worker_id}.state");
     let props = BasicProperties::default()
         .with_content_type("application/json".into())
@@ -391,10 +385,7 @@ mod tests {
 
     #[test]
     fn redact_userinfo_handles_amqps_scheme() {
-        assert_eq!(
-            redact_userinfo("amqps://u:p@h:5671"),
-            "amqps://***@h:5671"
-        );
+        assert_eq!(redact_userinfo("amqps://u:p@h:5671"), "amqps://***@h:5671");
     }
 
     #[test]
@@ -421,10 +412,7 @@ mod tests {
     #[test]
     fn redact_userinfo_only_redacts_userinfo_at_authority() {
         // The `@` after the first `/` is part of the path, not userinfo.
-        assert_eq!(
-            redact_userinfo("amqp://u:p@a/b@c"),
-            "amqp://***@a/b@c"
-        );
+        assert_eq!(redact_userinfo("amqp://u:p@a/b@c"), "amqp://***@a/b@c");
     }
 
     #[test]

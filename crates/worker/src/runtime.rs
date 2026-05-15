@@ -314,11 +314,9 @@ async fn handle_delivery(
     let job_id_for_log = job.job_id.clone();
 
     let result = if job.assert_nfs {
-        match preflight_nfs(
-            NFS_MARKER_HOST_PATH,
-            PREFLIGHT_TIMEOUT,
-            || async { tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ()) },
-        )
+        match preflight_nfs(NFS_MARKER_HOST_PATH, PREFLIGHT_TIMEOUT, || async {
+            tokio::fs::metadata(NFS_MARKER_HOST_PATH).await.map(|_| ())
+        })
         .await
         {
             Ok(()) => {}
@@ -415,7 +413,11 @@ async fn handle_delivery(
             Ok(Ok(out)) => {
                 let error = watchdog_msg;
                 let failed = error.is_some();
-                let status = if failed { JobStatus::Failure } else { JobStatus::Success };
+                let status = if failed {
+                    JobStatus::Failure
+                } else {
+                    JobStatus::Success
+                };
                 JobResult {
                     job_id: job.job_id.clone(),
                     worker_id: worker_id.to_string(),
@@ -629,10 +631,16 @@ mod watchdog_tests {
             tokio::time::advance(Duration::from_millis(11)).await;
         }
         let outcome = handle.await.expect("watchdog joined");
-        assert!(outcome.is_some(), "expected error message on threshold breach");
+        assert!(
+            outcome.is_some(),
+            "expected error message on threshold breach"
+        );
         let msg = outcome.unwrap();
         assert!(msg.starts_with("NFS unreachable (in-flight)"), "got: {msg}");
-        assert!(kills.load(Ordering::SeqCst) >= 1, "expected kill to be called");
+        assert!(
+            kills.load(Ordering::SeqCst) >= 1,
+            "expected kill to be called"
+        );
         drop(cancel_tx);
     }
 
@@ -683,7 +691,11 @@ mod watchdog_tests {
         let (killer, kills, removes) = recording_killer();
         super::cleanup_abandoned_container(&killer, "wedged-container-id").await;
         assert_eq!(kills.load(Ordering::SeqCst), 1, "expected exactly one kill");
-        assert_eq!(removes.load(Ordering::SeqCst), 1, "expected exactly one remove_force");
+        assert_eq!(
+            removes.load(Ordering::SeqCst),
+            1,
+            "expected exactly one remove_force"
+        );
     }
 
     struct KillFailsRemoveSucceeds {
@@ -732,14 +744,17 @@ mod watchdog_tests {
     #[tokio::test(start_paused = true)]
     async fn cleanup_kill_timeout_does_not_block_remove() {
         let cleaner = KillHangs;
-        let handle = tokio::spawn(async move {
-            super::cleanup_abandoned_container(&cleaner, "wedged-id").await
-        });
+        let handle =
+            tokio::spawn(
+                async move { super::cleanup_abandoned_container(&cleaner, "wedged-id").await },
+            );
         // Advance past the per-step bound. Kill should time out and
         // cleanup should then attempt (and complete) remove_force.
         tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
         tokio::time::advance(super::CLEANUP_TIMEOUT + Duration::from_millis(50)).await;
-        handle.await.expect("cleanup joined within bounded timeouts");
+        handle
+            .await
+            .expect("cleanup joined within bounded timeouts");
     }
 }
 
@@ -752,23 +767,22 @@ mod preflight_tests {
 
     #[tokio::test]
     async fn preflight_marker_missing_returns_marker_missing() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Err::<(), _>(io::Error::from(io::ErrorKind::NotFound)) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
+        })
         .await;
         let err = result.unwrap_err();
-        assert!(err.starts_with("marker missing: /test/marker.txt"), "got: {err}");
+        assert!(
+            err.starts_with("marker missing: /test/marker.txt"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]
     async fn preflight_permission_denied_returns_nfs_unreachable() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied)) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
         .await;
         let err = result.unwrap_err();
         assert!(err.starts_with("NFS unreachable:"), "got: {err}");
@@ -777,23 +791,22 @@ mod preflight_tests {
 
     #[tokio::test]
     async fn preflight_timeout_returns_nfs_unreachable_timeout() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_millis(50),
-            || async { pending::<io::Result<()>>().await },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_millis(50), || async {
+            pending::<io::Result<()>>().await
+        })
         .await;
         let err = result.unwrap_err();
-        assert!(err.starts_with("NFS unreachable: metadata timeout"), "got: {err}");
+        assert!(
+            err.starts_with("NFS unreachable: metadata timeout"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]
     async fn preflight_ok_returns_ok() {
-        let result = preflight_nfs(
-            "/test/marker.txt",
-            Duration::from_secs(1),
-            || async { Ok::<(), io::Error>(()) },
-        )
+        let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {
+            Ok::<(), io::Error>(())
+        })
         .await;
         assert!(result.is_ok());
     }

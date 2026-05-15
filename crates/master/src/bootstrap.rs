@@ -11,24 +11,59 @@ use std::time::{Duration, Instant};
 /// and an exit code in §12 of the spec.
 #[derive(Debug)]
 pub enum BootstrapError {
-    UnknownWorker { id: String, config_path: PathBuf },
-    DisabledWorker { id: String, config_path: PathBuf },
-    NonUbuntuConfig { id: String, os: WorkerOs, config_path: PathBuf },
-    SshIdentityMissing { path: PathBuf },
-    SshIdentityUnreadable { path: PathBuf, source: std::io::Error },
-    SshIdentityResolutionFailed { reason: String },
-    MasterWorkerBinaryMissing { path: PathBuf },
-    ScpFailure { exit_code: Option<i32>, stderr: String },
-    SshFailure { ssh_user: String, host: String, exit_code: Option<i32>, stderr: String },
-    RemoteStepFailure { worker_id: String, last_step: Option<String>, exit_code: Option<i32> },
+    UnknownWorker {
+        id: String,
+        config_path: PathBuf,
+    },
+    DisabledWorker {
+        id: String,
+        config_path: PathBuf,
+    },
+    NonUbuntuConfig {
+        id: String,
+        os: WorkerOs,
+        config_path: PathBuf,
+    },
+    SshIdentityMissing {
+        path: PathBuf,
+    },
+    SshIdentityUnreadable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    SshIdentityResolutionFailed {
+        reason: String,
+    },
+    MasterWorkerBinaryMissing {
+        path: PathBuf,
+    },
+    ScpFailure {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    SshFailure {
+        ssh_user: String,
+        host: String,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    RemoteStepFailure {
+        worker_id: String,
+        last_step: Option<String>,
+        exit_code: Option<i32>,
+    },
     UnitTemplate(String),
-    AmqpUrlInvalid { reason: String },
+    AmqpUrlInvalid {
+        reason: String,
+    },
     /// Slice 5: `master.nfs_host` is required for `bootstrap-worker`
     /// because the bash payload renders `<nfs_host>:/srv/overmind` into
     /// the worker's `/etc/fstab`. We surface this as a runtime error
     /// (not a schema error) so commands that don't need NFS — `status`,
     /// plain `submit-test-job` — still load existing configs cleanly.
-    MissingNfsHost { config_path: PathBuf },
+    MissingNfsHost {
+        config_path: PathBuf,
+    },
     WorkerNotReady {
         worker_id: String,
         deadline_secs: u64,
@@ -140,10 +175,7 @@ pub fn render_unit_template(worker_id: &str) -> Result<String, BootstrapError> {
 
 /// Inner helper used by the rendering function and by tests that need to
 /// feed a synthetic template (to exercise the leftover-token detector).
-fn render_unit_template_from(
-    template: &str,
-    worker_id: &str,
-) -> Result<String, BootstrapError> {
+fn render_unit_template_from(template: &str, worker_id: &str) -> Result<String, BootstrapError> {
     let rendered = template.replace(WORKER_ID_MARKER, worker_id);
     if let Some(remaining) = find_overmind_marker(&rendered) {
         return Err(BootstrapError::UnitTemplate(format!(
@@ -298,7 +330,7 @@ pub fn validate_amqp_url_for_envfile(url: &str) -> Result<(), BootstrapError> {
             '\n' => Some(format!("newline (0x0a) at byte offset {byte_idx}")),
             '\r' => Some(format!("carriage return (0x0d) at byte offset {byte_idx}")),
             '\0' => Some(format!("null byte (0x00) at byte offset {byte_idx}")),
-            '"'  => Some(format!("double-quote at byte offset {byte_idx}")),
+            '"' => Some(format!("double-quote at byte offset {byte_idx}")),
             '\'' => Some(format!("single-quote at byte offset {byte_idx}")),
             '\\' => Some(format!("backslash at byte offset {byte_idx}")),
             _ => None,
@@ -324,7 +356,10 @@ pub fn resolve_ssh_identity(flag: Option<&Path>) -> Result<PathBuf, BootstrapErr
     }
     match std::fs::File::open(&candidate) {
         Ok(_) => Ok(candidate),
-        Err(source) => Err(BootstrapError::SshIdentityUnreadable { path: candidate, source }),
+        Err(source) => Err(BootstrapError::SshIdentityUnreadable {
+            path: candidate,
+            source,
+        }),
     }
 }
 
@@ -470,9 +505,30 @@ async fn run_bootstrap_inner(
     let remote_env_path = format!("{remote_tmpdir}/worker.env");
 
     // 6. Three scp transfers.
-    scp_file(&identity, &bin_path, &worker.ssh_user, &worker.host, &remote_bin_path).await?;
-    scp_file(&identity, unit_tmp.path(), &worker.ssh_user, &worker.host, &remote_unit_path).await?;
-    scp_file(&identity, env_tmp.path(), &worker.ssh_user, &worker.host, &remote_env_path).await?;
+    scp_file(
+        &identity,
+        &bin_path,
+        &worker.ssh_user,
+        &worker.host,
+        &remote_bin_path,
+    )
+    .await?;
+    scp_file(
+        &identity,
+        unit_tmp.path(),
+        &worker.ssh_user,
+        &worker.host,
+        &remote_unit_path,
+    )
+    .await?;
+    scp_file(
+        &identity,
+        env_tmp.path(),
+        &worker.ssh_user,
+        &worker.host,
+        &remote_env_path,
+    )
+    .await?;
 
     // 7. ssh + pipe the bash script. Seven positional args now (added
     // docker_registry at position 7 for Slice 6, on top of slice 5's
@@ -517,10 +573,14 @@ async fn make_remote_tmpdir(
     host: &str,
 ) -> Result<String, BootstrapError> {
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.arg("-i").arg(identity)
-        .arg("-o").arg("BatchMode=yes")
-        .arg("-o").arg("StrictHostKeyChecking=accept-new")
-        .arg("-o").arg("ConnectTimeout=10")
+    cmd.arg("-i")
+        .arg(identity)
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
         .arg(format!("{ssh_user}@{host}"))
         .arg("mktemp -d -t overmind-bootstrap.XXXXXX");
     let out = cmd.output().await?;
@@ -566,10 +626,14 @@ async fn scp_file(
     remote_path: &str,
 ) -> Result<(), BootstrapError> {
     let mut cmd = tokio::process::Command::new("scp");
-    cmd.arg("-i").arg(identity)
-        .arg("-o").arg("BatchMode=yes")
-        .arg("-o").arg("StrictHostKeyChecking=accept-new")
-        .arg("-o").arg("ConnectTimeout=10")
+    cmd.arg("-i")
+        .arg(identity)
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
         .arg(local)
         .arg(format!("{ssh_user}@{host}:{remote_path}"));
     let out = cmd.output().await?;
@@ -604,17 +668,26 @@ async fn run_remote_script(
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     let mut cmd = tokio::process::Command::new("ssh");
-    cmd.arg("-i").arg(identity)
-        .arg("-o").arg("BatchMode=yes")
-        .arg("-o").arg("StrictHostKeyChecking=accept-new")
-        .arg("-o").arg("ConnectTimeout=10")
-        .arg("-o").arg("ServerAliveInterval=30")
+    cmd.arg("-i")
+        .arg(identity)
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=30")
         .arg(format!("{ssh_user}@{host}"))
-        .arg("bash").arg("-s").arg("--");
+        .arg("bash")
+        .arg("-s")
+        .arg("--");
     for arg in positional {
         cmd.arg(arg);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(BootstrapError::from)?;
     let mut stdin = child.stdin.take().expect("piped stdin");
@@ -711,8 +784,14 @@ mod tests {
         // EnvironmentFile=) are exercised by the integration-tests drift-guard
         // `rendered_unit_contains_no_amqp_url` in tests/bootstrap.rs.
         let out = render_unit_template("worker-01").unwrap();
-        assert!(!out.contains("__OVERMIND_WORKER_ID__"), "marker leaked: {out}");
-        assert!(out.contains("--id worker-01"), "missing worker id substitution: {out}");
+        assert!(
+            !out.contains("__OVERMIND_WORKER_ID__"),
+            "marker leaked: {out}"
+        );
+        assert!(
+            out.contains("--id worker-01"),
+            "missing worker id substitution: {out}"
+        );
     }
 
     #[test]
@@ -798,7 +877,10 @@ mod tests {
         let err = validate_amqp_url_for_envfile("amqp://h\n").unwrap_err();
         match err {
             BootstrapError::AmqpUrlInvalid { reason } => {
-                assert!(reason.contains("newline") || reason.contains("0x0a"), "{reason}");
+                assert!(
+                    reason.contains("newline") || reason.contains("0x0a"),
+                    "{reason}"
+                );
             }
             other => panic!("expected AmqpUrlInvalid, got {other:?}"),
         }
@@ -868,7 +950,10 @@ mod tests {
         let s = format!("{e}");
         assert!(s.contains("wid-01"), "{s}");
         assert!(s.contains("15s"), "{s}");
-        assert!(!s.contains("(last error:"), "must omit parenthetical when None: {s}");
+        assert!(
+            !s.contains("(last error:"),
+            "must omit parenthetical when None: {s}"
+        );
         assert!(s.contains("journalctl"), "{s}");
     }
 
@@ -928,7 +1013,11 @@ mod tests {
             "should return shortly after deadline; elapsed={elapsed:?}"
         );
         match err {
-            BootstrapError::WorkerNotReady { worker_id, deadline_secs, last_error } => {
+            BootstrapError::WorkerNotReady {
+                worker_id,
+                deadline_secs,
+                last_error,
+            } => {
                 assert_eq!(worker_id, "wid-test");
                 assert_eq!(deadline_secs, 2);
                 assert!(last_error.is_some(), "last_error should be populated");

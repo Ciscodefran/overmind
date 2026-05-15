@@ -34,7 +34,9 @@ fn resolve_sqlite_path_rejects_empty_path() {
 
 #[test]
 fn store_error_missing_displays_human_message() {
-    let err = StoreError::Missing { path: PathBuf::from("/tmp/nope.db") };
+    let err = StoreError::Missing {
+        path: PathBuf::from("/tmp/nope.db"),
+    };
     let msg = format!("{err}");
     assert!(msg.contains("/tmp/nope.db"), "got: {msg}");
     assert!(msg.contains("overmind master"), "got: {msg}");
@@ -222,10 +224,8 @@ async fn upsert_worker_replaces_on_conflict_and_clears_stale() {
         .unwrap();
     // Manually flip stale=1 in the DB to simulate a reaper run.
     {
-        let conn = rusqlite::Connection::open(
-            overmind::state::resolve_sqlite_path(&url).unwrap(),
-        )
-        .unwrap();
+        let conn = rusqlite::Connection::open(overmind::state::resolve_sqlite_path(&url).unwrap())
+            .unwrap();
         conn.execute("UPDATE workers SET stale = 1 WHERE id = ?1", ["worker-01"])
             .unwrap();
     }
@@ -234,7 +234,11 @@ async fn upsert_worker_replaces_on_conflict_and_clears_stale() {
         .await
         .unwrap();
     let rows = s.list_workers().await.unwrap();
-    assert_eq!(rows.len(), 1, "still one row — INSERT OR REPLACE keyed on id");
+    assert_eq!(
+        rows.len(),
+        1,
+        "still one row — INSERT OR REPLACE keyed on id"
+    );
     assert_eq!(rows[0].last_seen_at, "2026-05-15T10:00:10.000Z");
     assert_eq!(rows[0].last_payload, "{\"v\":2}");
     assert!(!rows[0].stale, "upsert clears stale flag");
@@ -244,10 +248,22 @@ async fn upsert_worker_replaces_on_conflict_and_clears_stale() {
 async fn list_workers_returns_rows_ordered_by_id() {
     let (_tmp, url) = tmp_db_url();
     let s = overmind::state::StateStore::open(&url).await.unwrap();
-    s.upsert_worker("worker-03", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
-    s.upsert_worker("worker-01", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
-    s.upsert_worker("worker-02", "{}", "2026-05-15T10:00:00.000Z").await.unwrap();
-    let ids: Vec<String> = s.list_workers().await.unwrap().into_iter().map(|r| r.id).collect();
+    s.upsert_worker("worker-03", "{}", "2026-05-15T10:00:00.000Z")
+        .await
+        .unwrap();
+    s.upsert_worker("worker-01", "{}", "2026-05-15T10:00:00.000Z")
+        .await
+        .unwrap();
+    s.upsert_worker("worker-02", "{}", "2026-05-15T10:00:00.000Z")
+        .await
+        .unwrap();
+    let ids: Vec<String> = s
+        .list_workers()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
     assert_eq!(ids, vec!["worker-01", "worker-02", "worker-03"]);
 }
 
@@ -271,13 +287,10 @@ async fn mark_stale_clears_flag_on_fresh_rows() {
     let s = overmind::state::StateStore::open(&url).await.unwrap();
     // Manually insert an already-stale fresh row to prove the reaper
     // un-flips it. (upsert_worker would have set stale=0 itself.)
-    let ts_fresh = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts_fresh = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     {
-        let conn = rusqlite::Connection::open(
-            overmind::state::resolve_sqlite_path(&url).unwrap(),
-        )
-        .unwrap();
+        let conn = rusqlite::Connection::open(overmind::state::resolve_sqlite_path(&url).unwrap())
+            .unwrap();
         conn.execute(
             "INSERT INTO workers (id, last_seen_at, last_payload, stale)
              VALUES (?1, ?2, '{}', 1)",
@@ -297,8 +310,7 @@ async fn mark_stale_flips_in_both_directions() {
     let s = overmind::state::StateStore::open(&url).await.unwrap();
     let ts_old = (chrono::Utc::now() - chrono::Duration::seconds(60))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let ts_new = chrono::Utc::now()
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts_new = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     s.upsert_worker("w-old", "{}", &ts_old).await.unwrap();
     s.upsert_worker("w-new", "{}", &ts_new).await.unwrap();
     s.mark_stale(30).await.unwrap();
@@ -311,9 +323,7 @@ async fn mark_stale_flips_in_both_directions() {
 
 #[test]
 fn parse_worker_id_accepts_canonical_form() {
-    let id = overmind::heartbeat::parse_worker_id_from_routing_key(
-        "worker.worker-01.state",
-    );
+    let id = overmind::heartbeat::parse_worker_id_from_routing_key("worker.worker-01.state");
     assert_eq!(id.as_deref(), Some("worker-01"));
 }
 
@@ -354,13 +364,8 @@ async fn run_reaper_ticks_at_configured_interval() {
     let (tx, rx) = tokio::sync::watch::channel(false);
     let store_clone = s.clone();
     let handle = tokio::spawn(async move {
-        overmind::heartbeat::run_reaper(
-            store_clone,
-            std::time::Duration::from_secs(5),
-            30,
-            rx,
-        )
-        .await;
+        overmind::heartbeat::run_reaper(store_clone, std::time::Duration::from_secs(5), 30, rx)
+            .await;
     });
 
     // Advance enough to fire one tick.

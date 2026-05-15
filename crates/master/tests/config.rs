@@ -81,7 +81,10 @@ workers:
     let err = config::load_from_path(f.path()).unwrap_err();
     match err {
         ConfigError::Validate(msg, _) => {
-            assert!(msg.contains("duplicate worker id 'worker-01'"), "got: {msg}")
+            assert!(
+                msg.contains("duplicate worker id 'worker-01'"),
+                "got: {msg}"
+            )
         }
         other => panic!("expected Validate, got {other:?}"),
     }
@@ -115,7 +118,10 @@ policies:
 fn find_worker_round_trips_via_public_api() {
     let f = write_tmp_yaml(MINIMAL_VALID);
     let cfg = config::load_from_path(f.path()).expect("load");
-    assert_eq!(cfg.find_worker("worker-01").map(|w| w.host.as_str()), Some("localhost"));
+    assert_eq!(
+        cfg.find_worker("worker-01").map(|w| w.host.as_str()),
+        Some("localhost")
+    );
     assert!(cfg.find_worker("ghost").is_none());
 }
 
@@ -160,7 +166,10 @@ workers: []
     let tmp = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), body).unwrap();
     let cfg = overmind::config::load_from_path(tmp.path()).expect("parse OK");
-    assert!(cfg.master.heartbeat.is_none(), "absent subsection stays None");
+    assert!(
+        cfg.master.heartbeat.is_none(),
+        "absent subsection stays None"
+    );
 }
 
 #[test]
@@ -209,8 +218,7 @@ workers: []
     let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
     let msg = format!("{err}");
     assert!(
-        msg.contains("interval_seconds")
-            && msg.contains("stale_threshold_seconds"),
+        msg.contains("interval_seconds") && msg.contains("stale_threshold_seconds"),
         "expected interval > threshold rejection, got: {msg}"
     );
 }

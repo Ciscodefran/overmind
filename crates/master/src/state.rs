@@ -67,9 +67,7 @@ pub fn resolve_sqlite_path(url: &str) -> Result<PathBuf> {
         .strip_prefix("sqlite://")
         .or_else(|| url.strip_prefix("sqlite:"))
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "database_url must use sqlite:// or sqlite: scheme; got {url:?}"
-            )
+            anyhow::anyhow!("database_url must use sqlite:// or sqlite: scheme; got {url:?}")
         })?;
     if stripped.is_empty() {
         anyhow::bail!("database_url {url:?} has empty path");
@@ -138,10 +136,7 @@ impl StateStore {
                 use std::os::unix::fs::PermissionsExt;
                 let perms = std::fs::Permissions::from_mode(0o640);
                 if let Err(e) = std::fs::set_permissions(&path_clone, perms) {
-                    tracing::warn!(
-                        "setting 0640 on {}: {e}",
-                        path_clone.display()
-                    );
+                    tracing::warn!("setting 0640 on {}: {e}", path_clone.display());
                 }
             }
             Ok(conn)
@@ -171,9 +166,7 @@ impl StateStore {
                     | OpenFlags::SQLITE_OPEN_URI
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
-            .with_context(|| {
-                format!("opening {} read-only", path_clone.display())
-            })?;
+            .with_context(|| format!("opening {} read-only", path_clone.display()))?;
             // Safe to set on a RO connection — `busy_timeout` only
             // affects local waits, never disk writes.
             conn.pragma_update(None, "busy_timeout", 5000)
@@ -258,9 +251,7 @@ impl StateStore {
                         THEN 1 ELSE 0 END",
                     params![modifier],
                 )
-                .with_context(|| {
-                    format!("mark_stale (threshold {threshold_secs}s)")
-                })?;
+                .with_context(|| format!("mark_stale (threshold {threshold_secs}s)"))?;
             Ok(n)
         })
         .await
@@ -333,9 +324,8 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         .context("reading current schema version")?;
     for (v, sql) in MIGRATIONS {
         if *v > current {
-            let batch = format!(
-                "BEGIN; {sql} INSERT INTO schema_version(version) VALUES ({v}); COMMIT;"
-            );
+            let batch =
+                format!("BEGIN; {sql} INSERT INTO schema_version(version) VALUES ({v}); COMMIT;");
             conn.execute_batch(&batch)
                 .with_context(|| format!("applying migration v{v}"))?;
         }

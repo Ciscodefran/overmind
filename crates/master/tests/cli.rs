@@ -781,3 +781,26 @@ fn install_sh_step_11_5_runs_between_start_service_and_finalize() {
         "ordering must be: start-service < build-tracer < finalize"
     );
 }
+
+#[test]
+fn overmind_service_requires_docker_service() {
+    let body = std::fs::read_to_string("../../systemd/overmind.service")
+        .expect("read overmind.service");
+    let requires_line = body
+        .lines()
+        .find(|l| l.starts_with("Requires="))
+        .expect("Requires= directive present");
+    assert!(
+        requires_line.contains("docker.service"),
+        "Requires= must list docker.service; got: {requires_line}"
+    );
+    // After= keeps docker.service for ordering — slice 5 already had this.
+    let after_line = body
+        .lines()
+        .find(|l| l.starts_with("After="))
+        .expect("After= directive present");
+    assert!(
+        after_line.contains("docker.service"),
+        "After= must keep docker.service for ordering; got: {after_line}"
+    );
+}

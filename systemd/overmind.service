@@ -3,7 +3,7 @@ Description=Overmind master daemon
 Documentation=https://github.com/Ciscodefran/overmind
 After=network-online.target rabbitmq-server.service nfs-kernel-server.service docker.service
 Wants=network-online.target
-Requires=rabbitmq-server.service nfs-kernel-server.service
+Requires=rabbitmq-server.service nfs-kernel-server.service docker.service
 
 [Service]
 Type=simple

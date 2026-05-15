@@ -335,6 +335,16 @@ async fn handle_delivery(
                     error: Some(msg),
                     tracer_stdout: None,
                 };
+                // Slice 7 T18 fix: revert lane to Idle before exiting the
+                // preflight-failure path (the trailing publish_and_ack at
+                // function bottom handles only the success/normal-failure
+                // path). Without this the lane stays Working until the
+                // next delivery.
+                let _ = lanes_tx.send(vec![overmind::protocol::LaneState {
+                    id: 0,
+                    state: overmind::protocol::LaneStatus::Idle,
+                    job_id: None,
+                }]);
                 publish_and_ack(channel, &reply_to, &correlation_id, &result, delivery).await;
                 return;
             }

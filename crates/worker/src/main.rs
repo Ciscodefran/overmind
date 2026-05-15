@@ -4,6 +4,7 @@ use clap::Parser;
 use std::process::ExitCode;
 
 mod docker;
+mod execution;
 mod heartbeat;
 mod runtime;
 

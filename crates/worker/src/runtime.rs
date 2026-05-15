@@ -2,7 +2,6 @@
 
 use crate::docker::DockerSpawner;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use lapin::message::Delivery;
 use lapin::options::BasicAckOptions;
@@ -286,7 +285,7 @@ async fn handle_delivery(
         .map(|s| s.as_str().to_string())
         .unwrap_or_else(|| job.job_id.clone());
 
-    if past_deadline(&job.deadline_at) {
+    if crate::execution::past_deadline(&job.deadline_at) {
         let result = JobResult {
             job_id: job.job_id.clone(),
             worker_id: worker_id.to_string(),
@@ -565,15 +564,6 @@ async fn publish_and_ack(
     let _ = delivery.ack(BasicAckOptions::default()).await;
 }
 
-fn past_deadline(deadline_at: &str) -> bool {
-    match DateTime::parse_from_rfc3339(deadline_at) {
-        Ok(dt) => Utc::now() > dt.with_timezone(&Utc),
-        Err(e) => {
-            tracing::warn!("unparseable deadline_at {deadline_at:?}: {e}; treating as not expired");
-            false
-        }
-    }
-}
 
 #[cfg(test)]
 mod watchdog_tests {

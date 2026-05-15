@@ -55,7 +55,7 @@ pub struct MasterSection {
     pub heartbeat: Option<HeartbeatConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerEntry {
     pub id: String,
@@ -135,6 +135,15 @@ impl std::error::Error for ConfigError {
             ConfigError::Validate(_, _) => None,
         }
     }
+}
+
+/// Why an "enabled Worker" capability query failed. Carries the queried
+/// id so callers can render their own existing operator-facing wording
+/// (each command path keeps a different prefix/channel/exit code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCapabilityError {
+    Unknown { id: String },
+    Disabled { id: String },
 }
 
 /// Read and parse the master config at `path`. Does NOT run `validate()`;
@@ -248,6 +257,32 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
 impl MasterConfig {
     pub fn find_worker(&self, id: &str) -> Option<&WorkerEntry> {
         self.workers.iter().find(|w| w.id == id)
+    }
+
+    /// Capability: resolve an *enabled* Worker by id. Single source of
+    /// truth for "what an enabled Worker is" (present AND `enabled`).
+    /// Callers map the typed error to their existing presentation.
+    pub fn require_enabled_worker(
+        &self,
+        id: &str,
+    ) -> Result<&WorkerEntry, WorkerCapabilityError> {
+        match self.find_worker(id) {
+            None => Err(WorkerCapabilityError::Unknown { id: id.to_string() }),
+            Some(w) if !w.enabled => {
+                Err(WorkerCapabilityError::Disabled { id: id.to_string() })
+            }
+            Some(w) => Ok(w),
+        }
+    }
+
+    /// Capability: ids of every enabled Worker, config order preserved.
+    /// This is `verify-phase-1`'s default target set.
+    pub fn enabled_worker_ids(&self) -> Vec<String> {
+        self.workers
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.id.clone())
+            .collect()
     }
 }
 
@@ -774,5 +809,63 @@ workers: []
             }
             other => panic!("expected Validate, got {other:?}"),
         }
+    }
+
+    fn parse_cfg(yaml: &str) -> MasterConfig {
+        serde_yml::from_str(yaml).expect("parse cfg fixture")
+    }
+
+    const TWO_WORKERS_ONE_DISABLED: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker-on
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-off
+    host: b
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: false
+"#;
+
+    #[test]
+    fn require_enabled_worker_unknown() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(
+            cfg.require_enabled_worker("nope"),
+            Err(WorkerCapabilityError::Unknown { id: "nope".to_string() })
+        );
+    }
+
+    #[test]
+    fn require_enabled_worker_disabled() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(
+            cfg.require_enabled_worker("worker-off"),
+            Err(WorkerCapabilityError::Disabled { id: "worker-off".to_string() })
+        );
+    }
+
+    #[test]
+    fn require_enabled_worker_ok() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        let w = cfg.require_enabled_worker("worker-on").expect("enabled");
+        assert_eq!(w.id, "worker-on");
+    }
+
+    #[test]
+    fn enabled_worker_ids_filters_disabled() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(cfg.enabled_worker_ids(), vec!["worker-on".to_string()]);
     }
 }

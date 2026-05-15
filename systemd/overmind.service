@@ -21,6 +21,7 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/srv/overmind /var/lib/overmind
 PrivateTmp=true
+UMask=0027
 
 StandardOutput=journal
 StandardError=journal

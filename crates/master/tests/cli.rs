@@ -852,3 +852,12 @@ fn install_sh_finalize_banner_documents_registry() {
         "finalize banner must mention operator network ACL responsibility"
     );
 }
+
+#[test]
+fn overmind_service_pins_umask_0027() {
+    let unit = include_str!("../../../systemd/overmind.service");
+    assert!(
+        unit.lines().any(|l| l.trim() == "UMask=0027"),
+        "systemd/overmind.service must set UMask=0027 (D38). Current unit:\n{unit}"
+    );
+}

@@ -118,3 +118,29 @@ fn find_worker_round_trips_via_public_api() {
     assert_eq!(cfg.find_worker("worker-01").map(|w| w.host.as_str()), Some("localhost"));
     assert!(cfg.find_worker("ghost").is_none());
 }
+
+#[test]
+fn empty_docker_registry_rejected_with_slice6_message() {
+    // Slice 6 repurposes docker_registry semantically (host:port reachable
+    // from workers). The validation must still reject empty/whitespace
+    // bodies because step_11_5_build_tracer would otherwise produce an
+    // invalid image tag like "/overmind/tracer:latest".
+    let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "   "
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers: []
+"#;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), body).unwrap();
+    let err = overmind::config::load_from_path(tmp.path()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("master.docker_registry is empty"),
+        "expected docker_registry empty error, got: {msg}"
+    );
+}

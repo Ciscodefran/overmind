@@ -24,6 +24,12 @@ pub struct MasterSection {
     pub bind_addr: String,
     pub rabbitmq_url: String,
     pub database_url: String,
+    /// host:port of the Docker registry workers should pull from. Slice 6
+    /// repurposed this field: it is now the master's private-network
+    /// reachable host:port (e.g. `master.tailnet:5000`). The single-host
+    /// default `localhost:5000` keeps the install.sh smoke flow working
+    /// on a freshly installed master. Empty/whitespace rejected by
+    /// `validate()`.
     pub docker_registry: String,
     pub nfs_export: String,
 

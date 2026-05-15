@@ -5,4 +5,5 @@ pub mod bootstrap;
 pub mod config;
 pub mod nfs;
 pub mod protocol;
+pub mod registry;
 pub mod submit;

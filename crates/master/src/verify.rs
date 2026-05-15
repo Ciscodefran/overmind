@@ -224,6 +224,32 @@ pub fn check_registry(
     })
 }
 
+/// D8 slice-2 wire parity: translate a worker-returned `JobResult` into
+/// either Ok(()) (the job ran cleanly: status=Success, exit_code=Some(0))
+/// or Err(<operator-facing reason>) for any other outcome (non-zero exit,
+/// status=Failure with an error message, status=Expired, missing
+/// exit_code on Success).
+///
+/// `submit_with_assertions` calls this AFTER receiving the JobResult and
+/// folds Err into `submit_error` so the report fails even when every
+/// assertion was opted out — restoring the slice-2 contract that a
+/// non-zero worker exit produces a non-zero CLI exit.
+pub fn interpret_job_result(result: &crate::protocol::JobResult) -> Result<(), String> {
+    use crate::protocol::JobStatus;
+    match result.status {
+        JobStatus::Success => match result.exit_code {
+            Some(0) => Ok(()),
+            Some(n) => Err(format!("worker exit code {n}")),
+            None => Err("worker success reply missing exit_code".into()),
+        },
+        JobStatus::Failure => Err(format!(
+            "worker reported failure: {}",
+            result.error.as_deref().unwrap_or("<no error>")
+        )),
+        JobStatus::Expired => Err("worker reported job expired".into()),
+    }
+}
+
 /// Test-only image override (D46). When set + non-empty, overrides
 /// `Job.image` for the assertion-aware submit path. cfg.master.docker_registry
 /// is NOT touched, so the registry assertion still computes its expected
@@ -308,9 +334,16 @@ pub async fn submit_with_assertions(
         None
     };
 
-    // 5. Branch on submit outcome.
+    // 5. Branch on submit outcome. D8: a parseable JobResult that
+    // reports status=Failure / Expired / non-zero exit_code is still a
+    // failed submit from the operator's perspective — fold the
+    // interpretation into submit_error so the report fails even when
+    // every assertion is opted out (slice-2 wire parity).
     let (result, submit_error) = match raw {
-        Ok(r) => (Some(r), None),
+        Ok(r) => {
+            let job_err = interpret_job_result(&r).err();
+            (Some(r), job_err)
+        }
         Err(e) => (None, Some(format!("{e:#}"))),
     };
 

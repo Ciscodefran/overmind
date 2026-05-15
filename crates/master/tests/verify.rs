@@ -628,6 +628,71 @@ async fn submit_with_assertions_all_off_produces_no_assertion_evidence() {
     );
 }
 
+// ===== Codex P1 regression: job-level failures must fail the report =====
+//
+// These tests exercise `interpret_job_result` directly so we can cover
+// the four legacy slice-2 failure modes without driving a real broker.
+// `submit_with_assertions` folds the result of this function into
+// `submit_error`, which makes `passed()` return false. See verify.rs
+// `interpret_job_result` doc-comment for the contract.
+
+fn job_result_with(status: JobStatus, exit_code: Option<i64>, error: Option<&str>) -> JobResult {
+    JobResult {
+        job_id: "j".into(),
+        worker_id: "w".into(),
+        status,
+        exit_code,
+        container_id: Some("c".into()),
+        started_at: None,
+        ended_at: None,
+        error: error.map(str::to_string),
+        tracer_stdout: None,
+        image_pulled: None,
+    }
+}
+
+#[test]
+fn interpret_job_result_success_exit_zero_is_ok() {
+    let r = job_result_with(JobStatus::Success, Some(0), None);
+    assert!(overmind::verify::interpret_job_result(&r).is_ok());
+}
+
+#[test]
+fn interpret_job_result_success_nonzero_exit_is_err_with_code() {
+    let r = job_result_with(JobStatus::Success, Some(1), None);
+    let err = overmind::verify::interpret_job_result(&r).unwrap_err();
+    assert!(err.contains("worker exit code 1"), "got: {err}");
+}
+
+#[test]
+fn interpret_job_result_success_missing_exit_is_err() {
+    let r = job_result_with(JobStatus::Success, None, None);
+    let err = overmind::verify::interpret_job_result(&r).unwrap_err();
+    assert!(err.contains("missing exit_code"), "got: {err}");
+}
+
+#[test]
+fn interpret_job_result_failure_propagates_error_string() {
+    let r = job_result_with(JobStatus::Failure, None, Some("docker create failed"));
+    let err = overmind::verify::interpret_job_result(&r).unwrap_err();
+    assert!(err.contains("worker reported failure"), "got: {err}");
+    assert!(err.contains("docker create failed"), "got: {err}");
+}
+
+#[test]
+fn interpret_job_result_failure_handles_missing_error_string() {
+    let r = job_result_with(JobStatus::Failure, None, None);
+    let err = overmind::verify::interpret_job_result(&r).unwrap_err();
+    assert!(err.contains("<no error>"), "got: {err}");
+}
+
+#[test]
+fn interpret_job_result_expired_is_err() {
+    let r = job_result_with(JobStatus::Expired, None, None);
+    let err = overmind::verify::interpret_job_result(&r).unwrap_err();
+    assert!(err.contains("expired"), "got: {err}");
+}
+
 // -- T10: verify_phase_1 aggregator + renderers ------------------------------
 
 fn ok_evidence() -> AssertionReport {

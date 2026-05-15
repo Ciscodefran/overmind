@@ -18,8 +18,16 @@ use uuid::Uuid;
 /// Default command run inside the busybox container when the operator
 /// does not override `OVERMIND_TEST_CMD`.
 pub const DEFAULT_CMD: &[&str] = &["echo", "hello"];
-/// Hard-coded image for Slice 2. Configurable in Slice 3.
-pub const DEFAULT_IMAGE: &str = "busybox:latest";
+/// Default image for the tracer flow. Resolves from the master's
+/// configured registry. Slice 6: replaces the hard-coded
+/// `busybox:latest` const so workers pull from `<docker_registry>`
+/// instead of Docker Hub. Tests in `crates/master/tests/protocol.rs`
+/// keep `"busybox:latest"` as a test fixture (they only exercise
+/// wire encoding/decoding); the slice-6 production path is exercised
+/// by `default_image_uses_configured_registry` below.
+pub fn default_image(cfg: &MasterConfig) -> String {
+    format!("{}/overmind/tracer:latest", cfg.master.docker_registry)
+}
 /// Wall-clock budget for the submit operation, matched to the AMQP
 /// per-message expiration in `publish_job_mandatory`.
 pub const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -163,7 +171,7 @@ pub async fn submit_test_job(
         None
     };
 
-    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url, assert_nfs, local_marker.as_deref()).await {
+    match submit_test_job_inner(worker_id, &cfg.master.rabbitmq_url, &default_image(cfg), assert_nfs, local_marker.as_deref()).await {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("submit failed: {e:#}");
@@ -175,6 +183,7 @@ pub async fn submit_test_job(
 async fn submit_test_job_inner(
     worker_id: &str,
     amqp_url: &str,
+    image: &str,
     assert_nfs: bool,
     local_marker: Option<&str>,
 ) -> Result<ExitCode> {
@@ -218,7 +227,7 @@ async fn submit_test_job_inner(
     let job = Job {
         job_id: job_id.clone(),
         worker_id: worker_id.to_string(),
-        image: DEFAULT_IMAGE.to_string(),
+        image: image.to_string(),
         cmd,
         submitted_at,
         deadline_at,
@@ -436,6 +445,36 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{MasterConfig, MasterSection};
+
+    fn cfg(registry: &str) -> MasterConfig {
+        MasterConfig {
+            master: MasterSection {
+                bind_addr: "0.0.0.0:8080".to_string(),
+                rabbitmq_url: "amqp://localhost:5672".to_string(),
+                database_url: "sqlite:///var/overmind/state.db".to_string(),
+                docker_registry: registry.to_string(),
+                nfs_export: "/srv/overmind".to_string(),
+                nfs_host: Some("localhost".to_string()),
+            },
+            workers: vec![],
+        }
+    }
+
+    #[test]
+    fn default_image_uses_configured_registry() {
+        let c = cfg("master.tailnet:5000");
+        assert_eq!(
+            default_image(&c),
+            "master.tailnet:5000/overmind/tracer:latest"
+        );
+    }
+
+    #[test]
+    fn default_image_localhost_smoke() {
+        let c = cfg("localhost:5000");
+        assert_eq!(default_image(&c), "localhost:5000/overmind/tracer:latest");
+    }
 
     #[test]
     fn unset_env_returns_none() {

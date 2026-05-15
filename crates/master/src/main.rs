@@ -436,7 +436,26 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
         );
         let _ = io::stderr().flush();
 
-        while !STOP.load(Ordering::Relaxed) {
+        // Idle until SIGTERM OR the ingestor exits prematurely. If the
+        // ingestor returns before shutdown is signaled (broker disconnect,
+        // consumer stream None/Err) the daemon would otherwise keep
+        // running with no observability into worker liveness — every
+        // worker would silently go stale forever. Exit non-zero so
+        // systemd's `Restart=on-failure` (already set in
+        // overmind.service) restarts the whole master and re-runs the
+        // AMQP+state bootstrap path.
+        let mut ingestor_failed = false;
+        loop {
+            if STOP.load(Ordering::Relaxed) {
+                break;
+            }
+            if ingestor_handle.is_finished() {
+                tracing::error!(
+                    "heartbeat ingestor exited unexpectedly (broker disconnect?); failing daemon for systemd restart"
+                );
+                ingestor_failed = true;
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
         let _ = shutdown_tx.send(true);
@@ -447,9 +466,15 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
 
         eprintln!("[overmind master] stopping overmind-registry");
         overmind::registry::stop_and_remove(&docker).await;
-        eprintln!("[overmind master] clean exit");
-        let _ = io::stderr().flush();
-        ExitCode::SUCCESS
+        if ingestor_failed {
+            eprintln!("[overmind master] exiting non-zero (ingestor failure) — systemd will restart");
+            let _ = io::stderr().flush();
+            ExitCode::from(1)
+        } else {
+            eprintln!("[overmind master] clean exit");
+            let _ = io::stderr().flush();
+            ExitCode::SUCCESS
+        }
     })
 }
 

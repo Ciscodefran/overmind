@@ -11,6 +11,11 @@ IFS=$'\n\t'
 
 COMPOSE_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bootstrap_e2e.compose.yaml"
 WORK_DIR="$(mktemp -d -t overmind-slice5-e2e.XXXXXX)"
+# Host directory bind-mounted into nfs-server's /srv/overmind AND read
+# locally by the master via `read_local_marker`. Both ends see the
+# same bytes, so `submit-test-job --assert-nfs` can diff against the
+# real exported content rather than a host file that doesn't exist.
+SRV_OVERMIND="$WORK_DIR/srv-overmind"
 trap cleanup EXIT
 
 log() { printf '[slice5-e2e] %s\n' "$*" >&2; }
@@ -19,7 +24,9 @@ ok()   { printf '[slice5-e2e] OK   %s\n' "$*" >&2; }
 
 cleanup() {
   sudo -u overmind docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
-  rm -rf "$WORK_DIR"
+  # The nfs-server entrypoint chowns the marker to 1000:1000; remove as
+  # root so the cleanup doesn't fail under a non-root test user.
+  sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR"
 }
 
 if [[ "${OVERMIND_E2E:-0}" != "1" ]]; then
@@ -34,8 +41,12 @@ require docker
 require ssh
 require sudo
 
-log "bringing up worker + nfs-server"
-sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d worker nfs-server
+mkdir -p "$SRV_OVERMIND"
+export OVERMIND_E2E_SRV_OVERMIND="$SRV_OVERMIND"
+
+log "bringing up worker + nfs-server (shared volume: $SRV_OVERMIND)"
+sudo -u overmind --preserve-env=OVERMIND_E2E_SRV_OVERMIND \
+  docker compose -f "$COMPOSE_FILE" up -d worker nfs-server
 
 # Wait for worker sshd.
 for _ in $(seq 1 30); do
@@ -46,18 +57,16 @@ for _ in $(seq 1 30); do
 done
 nc -z 127.0.0.1 2222 || fail "sshd never came up on 127.0.0.1:2222"
 
-# Wait for nfs-server.
-log "waiting for nfs-server"
+# Wait for nfs-server to write the marker into the bind-mounted host dir.
+log "waiting for nfs-server to populate $SRV_OVERMIND/test-marker.txt"
 for _ in $(seq 1 60); do
-  if sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
-      test -f /srv/overmind/test-marker.txt; then
+  if [[ -f "$SRV_OVERMIND/test-marker.txt" ]]; then
     break
   fi
   sleep 1
 done
-sudo -u overmind docker compose -f "$COMPOSE_FILE" exec -T nfs-server \
-    test -f /srv/overmind/test-marker.txt \
-  || fail "nfs-server never wrote /srv/overmind/test-marker.txt"
+[[ -f "$SRV_OVERMIND/test-marker.txt" ]] \
+  || fail "nfs-server never wrote $SRV_OVERMIND/test-marker.txt"
 
 CFG="$WORK_DIR/overmind.yaml"
 cat > "$CFG" <<EOF
@@ -66,7 +75,7 @@ master:
   rabbitmq_url: "amqp://localhost:5672"
   database_url: "sqlite:///var/overmind/state.db"
   docker_registry: "localhost:5000"
-  nfs_export: "/srv/overmind"
+  nfs_export: "$SRV_OVERMIND"
   nfs_host: "nfs-server"
 workers:
   - id: worker-01

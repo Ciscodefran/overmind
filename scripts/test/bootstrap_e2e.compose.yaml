@@ -36,6 +36,12 @@ services:
     networks:
       - overmind-slice4
     volumes:
+      # The harness MUST export OVERMIND_E2E_SRV_OVERMIND to a host
+      # directory it owns. That same path is what the master reads via
+      # `read_local_marker` (config's `nfs_export`), so master and
+      # worker see byte-identical content. The entrypoint creates the
+      # marker if missing and reasserts 1000:1000 / 0644 on every start.
+      - ${OVERMIND_E2E_SRV_OVERMIND:?must be set by the harness — see slice5_e2e.sh}:/srv/overmind
       - ./nfs_server.entrypoint.sh:/seed/entrypoint.sh:ro
     command:
       - /bin/bash

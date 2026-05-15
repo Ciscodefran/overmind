@@ -22,6 +22,12 @@ WORK_DIR="$(mktemp -d -t overmind-slice4.XXXXXX)"
 # inside get their own `chmod a+r` as they are created.
 chmod 0755 "$WORK_DIR"
 CONFIG_FILE="$WORK_DIR/config.yaml"
+# Slice 5 compose requires a host path to bind-mount into nfs-server's
+# /srv/overmind. The slice 4 cases do not read the marker themselves —
+# the nfs-server entrypoint will populate this directory at startup.
+SRV_OVERMIND="$WORK_DIR/srv-overmind"
+mkdir -p "$SRV_OVERMIND"
+chmod 0755 "$SRV_OVERMIND"
 # Resolve overmind user's actual home dir — install.sh creates a SYSTEM
 # user via `useradd --system --create-home`, and on some Debian/Ubuntu
 # configs that yields /var/lib/overmind rather than /home/overmind.
@@ -46,7 +52,10 @@ cleanup() {
     sudo -u overmind docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
     sudo -u overmind docker rm -f overmind-slice4-uid-mismatch >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK_DIR"
+  # The nfs-server entrypoint chowns the bind-mounted dir to 1000:1000;
+  # remove as root so the cleanup doesn't fail under a non-root test
+  # runner. Fall back to a plain rm if sudo is unavailable.
+  sudo rm -rf "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR"
 }
 
 # ===== Opt-in gate =====
@@ -88,7 +97,9 @@ chmod a+r "$CONFIG_FILE"
 # ===== Compose up =====
 log "compose: bringing up disposable worker and nfs-server"
 OVERMIND_E2E_PUBKEY="$MASTER_SSH_PUBKEY" \
-  sudo -u overmind docker compose -f "$COMPOSE_FILE" up -d worker nfs-server >/dev/null
+OVERMIND_E2E_SRV_OVERMIND="$SRV_OVERMIND" \
+  sudo -u overmind --preserve-env=OVERMIND_E2E_PUBKEY,OVERMIND_E2E_SRV_OVERMIND \
+    docker compose -f "$COMPOSE_FILE" up -d worker nfs-server >/dev/null
 # Wait for sshd.
 end=$((SECONDS + 60))
 while (( SECONDS < end )); do

@@ -95,10 +95,21 @@ pub async fn submit_test_job(
         match crate::nfs::read_local_marker(cfg) {
             Ok(s) => Some(s),
             Err(e) => {
-                tracing::error!(
-                    "cannot read {}: {e}; install.sh step 06.7 or 'overmind reset-nfs-marker' missing?",
-                    crate::nfs::marker_path(cfg).display()
-                );
+                // Phrase this as "marker missing" so the user-facing AC
+                // ("clear marker-missing error") surfaces uniformly
+                // whether the master fast-fails here or the worker
+                // preflight does. The path is named in both forms.
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    tracing::error!(
+                        "marker missing: {}; run install.sh step 06.7 or 'overmind reset-nfs-marker'",
+                        crate::nfs::marker_path(cfg).display()
+                    );
+                } else {
+                    tracing::error!(
+                        "marker missing: {} ({e}); run install.sh step 06.7 or 'overmind reset-nfs-marker'",
+                        crate::nfs::marker_path(cfg).display()
+                    );
+                }
                 return ExitCode::from(1);
             }
         }

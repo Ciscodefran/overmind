@@ -41,6 +41,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Load and validate the config, then print it as YAML.
+    ///
+    /// Pre-Slice-7 `overmind status` did this; in Slice 7 `status` was
+    /// rewritten to query the state DB, and this verb preserves the
+    /// old behaviour for callers that want a config-validation echo.
+    ConfigShow,
     /// Publish a test job to the named worker and wait for the reply
     SubmitTestJob {
         /// Worker id, must be present in the config's workers[]
@@ -103,6 +109,7 @@ fn main() -> ExitCode {
         }
         Some(Commands::Master) => run_master(&cli.config),
         Some(Commands::Status { json }) => run_status(&cli.config, json),
+        Some(Commands::ConfigShow) => run_config_show(&cli.config),
         Some(Commands::SubmitTestJob { worker_id, assert_nfs }) => {
             run_submit_test_job(&cli.config, &worker_id, assert_nfs)
         }
@@ -111,6 +118,26 @@ fn main() -> ExitCode {
         }
         Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
         Some(Commands::BuildTracer { context }) => run_build_tracer(&cli.config, &context),
+    }
+}
+
+fn run_config_show(path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match serde_yml::to_string(&cfg) {
+        Ok(s) => {
+            print!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: failed to serialize config: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 

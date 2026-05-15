@@ -217,10 +217,13 @@ fn help_mentions_submit_test_job() {
 }
 
 #[test]
-fn status_prints_yaml_and_exits_0() {
+fn config_show_prints_yaml_and_exits_0() {
+    // Slice 7 (D21/D46): pre-Slice-7 `status` dumped the parsed config as
+    // YAML; that behaviour was moved to `config show`. `status` itself now
+    // queries the state DB.
     let f = write_tmp_config(MINIMAL_CONFIG);
     let out = Command::new(bin())
-        .args(["--config", f.path().to_str().unwrap(), "status"])
+        .args(["--config", f.path().to_str().unwrap(), "config-show"])
         .output()
         .unwrap();
     assert!(out.status.success(), "expected exit 0, got {:?}; stderr={}", out.status,

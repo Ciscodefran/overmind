@@ -284,6 +284,38 @@ impl StateStore {
         .await
         .context("spawn_blocking list_workers")?
     }
+
+    /// Slice 8: single-row lookup by worker id. Returns `Ok(None)` when
+    /// the row does not exist. Used by `verify::check_heartbeat`.
+    pub async fn find_worker(&self, id: &str) -> Result<Option<WorkerRow>> {
+        let pool = self.pool.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<WorkerRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, last_seen_at, last_payload, stale
+                     FROM workers WHERE id = ?1",
+                )
+                .context("preparing find_worker query")?;
+            let mut rows = stmt
+                .query_map([&id], |row| {
+                    Ok(WorkerRow {
+                        id: row.get(0)?,
+                        last_seen_at: row.get(1)?,
+                        last_payload: row.get(2)?,
+                        stale: row.get::<_, i64>(3)? != 0,
+                    })
+                })
+                .context("running find_worker")?;
+            match rows.next() {
+                Some(r) => Ok(Some(r.context("decoding find_worker row")?)),
+                None => Ok(None),
+            }
+        })
+        .await
+        .context("spawn_blocking find_worker")?
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The

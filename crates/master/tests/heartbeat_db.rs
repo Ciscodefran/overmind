@@ -414,3 +414,32 @@ async fn upsert_worker_against_dropped_dir_returns_err() {
     // primarily a compile-time gate that upsert_worker remains Result.
     let _ = result;
 }
+
+#[tokio::test]
+async fn find_worker_returns_some_for_present_id() {
+    let (_tmp, url) = tmp_db_url();
+    let store = overmind::state::StateStore::open(&url).await.unwrap();
+    store
+        .upsert_worker(
+            "worker-01",
+            r#"{"lanes":[],"host":{"cpu_pct":0.0,"mem_used_gb":0.0,"disk_free_gb":0.0},"ts":"2026-05-15T00:00:00.000Z"}"#,
+            "2026-05-15T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+
+    let got = store.find_worker("worker-01").await.unwrap();
+    assert!(got.is_some(), "expected Some, got None");
+    let row = got.unwrap();
+    assert_eq!(row.id, "worker-01");
+    assert_eq!(row.last_seen_at, "2026-05-15T00:00:00.000Z");
+    assert!(!row.stale);
+}
+
+#[tokio::test]
+async fn find_worker_returns_none_for_absent_id() {
+    let (_tmp, url) = tmp_db_url();
+    let store = overmind::state::StateStore::open(&url).await.unwrap();
+    let got = store.find_worker("ghost").await.unwrap();
+    assert!(got.is_none(), "expected None, got {got:?}");
+}

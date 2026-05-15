@@ -166,3 +166,36 @@ impl HeartbeatTask {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sysinfo::{Disks, System};
+
+    #[test]
+    fn select_disk_mount_returns_some_for_root() {
+        let disks = Disks::new_with_refreshed_list();
+        let v = select_disk_mount(&disks, std::path::Path::new("/"));
+        assert!(v.is_some(), "every Linux host has a / mount");
+    }
+
+    #[test]
+    fn build_heartbeat_payload_passes_through_lanes_and_ts() {
+        let mut sys = System::new_all();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let mut disks = Disks::new_with_refreshed_list();
+        disks.refresh();
+        let lanes = vec![LaneState {
+            id: 7,
+            state: LaneStatus::Setup,
+            job_id: Some("xyz".to_string()),
+        }];
+        let hb = build_heartbeat_payload(&lanes, &sys, &disks, std::path::Path::new("/"));
+        assert_eq!(hb.lanes.len(), 1);
+        assert_eq!(hb.lanes[0].id, 7);
+        assert_eq!(hb.lanes[0].state, LaneStatus::Setup);
+        assert_eq!(hb.lanes[0].job_id.as_deref(), Some("xyz"));
+        assert!(!hb.ts.is_empty(), "ts populated by now_rfc3339");
+    }
+}

@@ -1,4 +1,5 @@
 use overmind::config::{HeartbeatConfig, MasterConfig, MasterSection};
+use overmind::protocol::{JobResult, JobStatus};
 use overmind::verify::{
     AssertionOpts, AssertionReport, HeartbeatEvidence, NfsEvidence, RegistryEvidence,
 };
@@ -205,4 +206,87 @@ async fn check_heartbeat_clamps_negative_skew() {
         .unwrap();
     assert_eq!(ev.age_secs, 0, "expected clamped to 0, got {}", ev.age_secs);
     assert!(!ev.stale);
+}
+
+// -- T7: check_nfs -----------------------------------------------------------
+
+fn cfg_for_marker(export_dir: &str) -> MasterConfig {
+    let mut c = cfg_for_db("sqlite://unused");
+    c.master.nfs_export = export_dir.into();
+    c
+}
+
+fn ok_result_with_stdout(stdout: &str) -> JobResult {
+    JobResult {
+        job_id: "j".into(),
+        worker_id: "w".into(),
+        status: JobStatus::Success,
+        exit_code: Some(0),
+        container_id: Some("c".into()),
+        started_at: Some("2026-05-15T00:00:00.000Z".into()),
+        ended_at: Some("2026-05-15T00:00:01.000Z".into()),
+        error: None,
+        tracer_stdout: Some(stdout.into()),
+        image_pulled: Some("r/i:t".into()),
+    }
+}
+
+#[test]
+fn check_nfs_matching_triple_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("test-marker.txt"), "overmind-master-1700\n").unwrap();
+    let cfg = cfg_for_marker(tmp.path().to_str().unwrap());
+
+    let r = ok_result_with_stdout("overmind-master-1700\n");
+    let ev = overmind::verify::check_nfs(&cfg, "overmind-master-1700\n".into(), &r).unwrap();
+    assert_eq!(ev.marker_pre, "overmind-master-1700");
+    assert_eq!(ev.marker_post, "overmind-master-1700");
+    assert_eq!(ev.worker_stdout, "overmind-master-1700");
+}
+
+#[test]
+fn check_nfs_worker_mismatch_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("test-marker.txt"), "expected\n").unwrap();
+    let cfg = cfg_for_marker(tmp.path().to_str().unwrap());
+
+    let r = ok_result_with_stdout("got-something-else\n");
+    let err = overmind::verify::check_nfs(&cfg, "expected\n".into(), &r).unwrap_err();
+    assert!(err.contains("worker stdout mismatch"), "got: {err}");
+}
+
+#[test]
+fn check_nfs_mid_flight_edit_fails() {
+    // marker_post differs from marker_pre even though worker matched
+    // marker_pre — someone touched the file during the round trip.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("test-marker.txt"), "AFTER\n").unwrap();
+    let cfg = cfg_for_marker(tmp.path().to_str().unwrap());
+
+    let r = ok_result_with_stdout("BEFORE\n");
+    let err = overmind::verify::check_nfs(&cfg, "BEFORE\n".into(), &r).unwrap_err();
+    assert!(err.contains("marker changed mid-flight"), "got: {err}");
+}
+
+#[test]
+fn check_nfs_missing_tracer_stdout_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("test-marker.txt"), "x\n").unwrap();
+    let cfg = cfg_for_marker(tmp.path().to_str().unwrap());
+
+    let mut r = ok_result_with_stdout("ignored");
+    r.tracer_stdout = None;
+    let err = overmind::verify::check_nfs(&cfg, "x\n".into(), &r).unwrap_err();
+    assert!(err.contains("did not return tracer_stdout"), "got: {err}");
+}
+
+#[test]
+fn check_nfs_post_read_failure_surfaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Note: do NOT create the marker — read_local_marker will error.
+    let cfg = cfg_for_marker(tmp.path().to_str().unwrap());
+
+    let r = ok_result_with_stdout("anything");
+    let err = overmind::verify::check_nfs(&cfg, "anything".into(), &r).unwrap_err();
+    assert!(err.contains("reading post-completion marker"), "got: {err}");
 }

@@ -130,3 +130,55 @@ pub async fn check_heartbeat(
     }
     Ok(HeartbeatEvidence { age_secs: age, stale: false })
 }
+
+use crate::protocol::JobResult;
+
+/// Short, char-boundary-safe truncation for error messages. 60 chars is
+/// plenty for the typical marker shape "overmind-master-<unix-ts>".
+fn short(s: &str) -> String {
+    const N: usize = 60;
+    if s.chars().count() <= N { return s.to_string(); }
+    let cut: String = s.chars().take(N).collect();
+    format!("{cut}…")
+}
+
+/// Slice 8 NFS triple-compare: verify the marker the master saw
+/// pre-dispatch equals the worker's stdout AND equals the marker the
+/// master sees post-completion. Catches mid-flight marker edits
+/// deterministically regardless of NFS cache state on the worker.
+pub fn check_nfs(
+    cfg: &MasterConfig,
+    marker_pre: String,
+    result: &JobResult,
+) -> Result<NfsEvidence, String> {
+    let marker_post = crate::nfs::read_local_marker(cfg)
+        .map_err(|e| format!("reading post-completion marker: {e}"))?;
+    let worker_stdout = result
+        .tracer_stdout
+        .clone()
+        .ok_or_else(|| "worker did not return tracer_stdout".to_string())?;
+
+    let pre = marker_pre.trim();
+    let post = marker_post.trim();
+    let got = worker_stdout.trim();
+
+    if pre != got {
+        return Err(format!(
+            "worker stdout mismatch (pre={} worker={})",
+            short(pre),
+            short(got)
+        ));
+    }
+    if pre != post {
+        return Err(format!(
+            "marker changed mid-flight (pre={} post={})",
+            short(pre),
+            short(post)
+        ));
+    }
+    Ok(NfsEvidence {
+        marker_pre: pre.to_string(),
+        marker_post: post.to_string(),
+        worker_stdout: got.to_string(),
+    })
+}

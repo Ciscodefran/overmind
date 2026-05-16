@@ -43,6 +43,7 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 }
 
 fn install_signal_handlers() {
+    // SAFETY: handle_signal only stores to a static AtomicBool (async-signal-safe); it is extern "C", does not unwind, and does not allocate.
     unsafe {
         libc::signal(
             libc::SIGTERM,

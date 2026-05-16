@@ -45,8 +45,12 @@ The Worker behavior, behind a single interface within the Worker Execution Modul
 _Avoid_: NFS handler, consume-loop NFS logic, inline assertion branch
 
 **Job Transport**:
-The AMQP control-plane seam for the tracer **Worker Job** path — submitting a **Worker Job** and awaiting its correlated **Job Result** (master), and consuming Worker Jobs and publishing Job replies (worker) — owning channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check. Heartbeat transport is separate.
+The AMQP control-plane seam for the tracer **Worker Job** path — submitting a **Worker Job** and awaiting its correlated **Job Result** (master), and consuming Worker Jobs and publishing Job replies (worker) — owning channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check. **Heartbeat Transport** is a distinct term living in the same seam.
 _Avoid_: lapin wrapper, AMQP client, channel helper
+
+**Heartbeat Transport**:
+The part of the AMQP control-plane seam that carries **Heartbeat** payloads — the worker publish channel + state-exchange declare, and the master exchange/queue declare + bind, consume, routing-key parse, and ACK/NACK policy. Callers work in `Heartbeat` payloads and persistence outcomes; the stale reaper is separate (pure state-DB).
+_Avoid_: heartbeat lapin glue, ingestor channel, publish_heartbeat caller
 
 ## Relationships
 
@@ -60,7 +64,8 @@ _Avoid_: lapin wrapper, AMQP client, channel helper
 - Command paths obtain config decisions through a **Config Capability Query**; the config module owns the invariant, callers own only the operator-facing wording and exit code.
 - The CLI shell parses arguments, presents config-load failures, and maps the **Master Daemon Runtime** result to a process exit code; it does not own daemon lifecycle.
 - **Worker Job Execution** delegates an `assert_nfs` **Worker Job** to **NFS Assertion Execution** and emits the surrounding Working/Idle **Lane Transitions** itself; the **Worker AMQP Consume Loop** never owns NFS orchestration.
-- Master submit and the **Worker AMQP Consume Loop** exchange **Worker Jobs** and **Job Results** through **Job Transport**; lapin channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check live only there (heartbeat transport is a separate follow-up).
+- Master submit and the **Worker AMQP Consume Loop** exchange **Worker Jobs** and **Job Results** through **Job Transport**; lapin channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check live only there (heartbeat transport now lives alongside it — see **Heartbeat Transport**).
+- Worker heartbeat publishing and master heartbeat ingestion go through **Heartbeat Transport** in the same AMQP seam as **Job Transport**; the stale reaper stays outside the seam because it is pure state-DB logic with no AMQP.
 
 ## Example Dialogue
 

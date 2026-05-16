@@ -1,11 +1,14 @@
-//! AMQP control-plane seam for the tracer **Job** path — Issue #28.
+//! AMQP control-plane seam — Issues #28 (Job path) and #29 (heartbeat).
 //!
-//! Owns every lapin primitive for submitting a **Worker Job** and
-//! awaiting its correlated **Job Result** (master side) and for
-//! consuming Worker Jobs + publishing Job replies (worker side), so
-//! `submit.rs` and the worker `runtime.rs` work in `Job`/`JobResult`
-//! terms only. Heartbeat transport is intentionally **not** here
-//! (Issue #29). See `CONTEXT.md` ("Job Transport").
+//! Owns every lapin primitive for the tracer **Job** path (submit a
+//! **Worker Job** + await its correlated **Job Result**; consume Worker
+//! Jobs + publish Job replies) AND for **heartbeat** transport (worker
+//! `HeartbeatPublisher`; master `HeartbeatIngestChannel`), so
+//! `submit.rs`, the worker `runtime.rs`/`heartbeat.rs`, and the master
+//! `daemon.rs` work in `Job`/`JobResult`/`Heartbeat` + persistence-
+//! outcome terms only. The stale **reaper** stays in
+//! `crate::heartbeat` (pure state-DB logic, not AMQP transport). See
+//! `CONTEXT.md` ("Job Transport", "Heartbeat Transport").
 
 use crate::amqp::{
     channel_has_unroutable_returns, declare_master_heartbeat_queue, declare_reply_queue,

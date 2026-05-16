@@ -1,9 +1,9 @@
 //! Slice 7: worker-side heartbeat publisher.
 //!
 //! `build_heartbeat_payload` and `select_disk_mount` are pure and
-//! covered by `crates/worker/tests/heartbeat_publisher.rs`. The lapin
-//! glue in `HeartbeatTask::run` is exercised end-to-end by
-//! `scripts/test/slice7_e2e.sh`.
+//! covered by `crates/worker/tests/heartbeat_publisher.rs`. AMQP
+//! publish is behind `HeartbeatPublisher` (see `job_transport.rs`);
+//! the full task is exercised end-to-end by `scripts/test/slice7_e2e.sh`.
 
 use anyhow::Result;
 use overmind::amqp::AmqpClient;

@@ -179,6 +179,12 @@ impl GhWorkpadStore {
         Self { repo: repo.into() }
     }
 
+    /// The already-resolved `owner/name`. Lets the caller reuse the
+    /// slug instead of re-running `gh repo view` a second time.
+    pub fn slug(&self) -> &str {
+        &self.repo
+    }
+
     fn gh_json(args: &[String]) -> Result<Vec<u8>> {
         let out = std::process::Command::new("gh")
             .args(args)

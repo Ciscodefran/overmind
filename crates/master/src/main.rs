@@ -547,7 +547,9 @@ fn run_claim_issue(
             return ExitCode::from(1);
         }
     };
-    let repo_slug = store_repo_slug(repo_path);
+    // Reuse the slug the store already resolved (no second `gh repo
+    // view`); `from_repo_path` already hard-failed if it was bad.
+    let repo_slug = store.slug().to_string();
     let default_branch = repo_default_branch(repo_path);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -595,27 +597,6 @@ fn run_claim_issue(
             }
         }
     })
-}
-
-/// `owner/name` from `gh repo view`; empty string on failure (the claim
-/// still runs — repo_slug only feeds template rendering, and a bad slug
-/// surfaces as a normal claim/Workpad outcome, not a crash).
-fn store_repo_slug(repo_path: &std::path::Path) -> String {
-    std::process::Command::new("gh")
-        .args([
-            "repo",
-            "view",
-            "--json",
-            "nameWithOwner",
-            "-q",
-            ".nameWithOwner",
-        ])
-        .current_dir(repo_path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Default branch from `gh repo view`; falls back to "main".

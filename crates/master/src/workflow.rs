@@ -285,6 +285,126 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
     Ok(())
 }
 
+use std::collections::BTreeMap;
+
+/// The closed set of variables a Stage Spec template may reference.
+/// An unknown `{{ key }}` is a `Template` error (fail closed).
+#[derive(Debug, Clone)]
+pub struct RenderVars {
+    pub issue_number: u64,
+    pub repo: String,
+    pub default_branch: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub workflow_hash: String,
+    pub branch_name: String,
+}
+
+impl RenderVars {
+    fn as_map(&self) -> BTreeMap<&'static str, String> {
+        let mut m = BTreeMap::new();
+        m.insert("issue_number", self.issue_number.to_string());
+        m.insert("repo", self.repo.clone());
+        m.insert("default_branch", self.default_branch.clone());
+        m.insert("job_id", self.job_id.clone());
+        m.insert("attempt_id", self.attempt_id.clone());
+        m.insert("workflow_hash", self.workflow_hash.clone());
+        m.insert("branch_name", self.branch_name.clone());
+        m
+    }
+}
+
+/// A stage with its single action rendered to a concrete string.
+#[derive(Debug, Clone)]
+pub struct RenderedStage {
+    pub id: String,
+    pub runner: Runner,
+    /// The rendered prompt or command. `None` only for skill-chain
+    /// stages (skills are names, not templated in Phase 2a).
+    pub rendered: Option<String>,
+    pub skills: Vec<String>,
+}
+
+/// The fully rendered workflow. Phase 2a only proves this is
+/// producible; #46 consumes it to run stages.
+#[derive(Debug, Clone)]
+pub struct RenderedWorkflow {
+    pub stages: Vec<RenderedStage>,
+}
+
+/// Substitute `{{ key }}` (any internal spacing) from `map`. Unknown
+/// key or an unbalanced `{{` → `Err(detail)`. UTF-8-safe: all slicing
+/// is on the ASCII `{{`/`}}` byte offsets returned by `str::find`
+/// (always char boundaries) and copying is by `&str`, never
+/// byte-as-char — multibyte template text survives verbatim.
+pub fn substitute(
+    input: &str,
+    map: &BTreeMap<&'static str, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let close = after
+            .find("}}")
+            .ok_or_else(|| "unbalanced `{{` (no closing `}}`)".to_string())?;
+        let key = after[..close].trim();
+        match map.get(key) {
+            Some(v) => out.push_str(v),
+            None => {
+                return Err(format!(
+                    "unknown placeholder `{{{{ {key} }}}}` (known: {:?})",
+                    map.keys().collect::<Vec<_>>()
+                ))
+            }
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Render every stage's single action with `vars`. Fails closed on any
+/// unknown placeholder or unbalanced braces (→ `invalid_workflow`).
+pub fn render(
+    loaded: &LoadedWorkflow,
+    vars: &RenderVars,
+) -> Result<RenderedWorkflow, WorkflowError> {
+    let map = vars.as_map();
+    let mut stages = Vec::with_capacity(loaded.manifest.stages.len());
+    for (idx, s) in loaded.manifest.stages.iter().enumerate() {
+        let (raw, kind) = if let Some(t) = &s.prompt_template {
+            (Some(t.as_str()), "prompt_template")
+        } else if let Some(c) = &s.command {
+            (Some(c.as_str()), "command")
+        } else {
+            (None, "skills")
+        };
+        let rendered = match raw {
+            Some(template) => {
+                let field = format!("stages[{idx}].{}.{kind}", s.id);
+                let r = substitute(template, &map).map_err(|detail| {
+                    WorkflowError::Template {
+                        path: PathBuf::new(),
+                        field,
+                        detail,
+                    }
+                })?;
+                Some(r)
+            }
+            None => None,
+        };
+        stages.push(RenderedStage {
+            id: s.id.clone(),
+            runner: s.runner,
+            rendered,
+            skills: s.skills.clone(),
+        });
+    }
+    Ok(RenderedWorkflow { stages })
+}
+
 #[cfg(test)]
 mod load_tests {
     use super::*;
@@ -401,5 +521,127 @@ mod load_tests {
         assert_eq!(y, "a: 1\n");
         assert!(split_frontmatter("no fence\n").is_none());
         assert!(split_frontmatter("---\nunterminated\n").is_none());
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn vars() -> RenderVars {
+        RenderVars {
+            issue_number: 45,
+            repo: "Ciscodefran/overmind".to_string(),
+            default_branch: "main".to_string(),
+            job_id: "job-abc".to_string(),
+            attempt_id: "att-1".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            branch_name: "overmind/issue-45".to_string(),
+        }
+    }
+
+    fn manifest_with(plan_tpl: &str) -> WorkflowManifest {
+        WorkflowManifest {
+            version: 1,
+            stages: vec![
+                StageSpec {
+                    id: "plan".into(),
+                    runner: Runner::Claude,
+                    prompt_template: Some(plan_tpl.to_string()),
+                    command: None,
+                    skills: vec![],
+                },
+                StageSpec {
+                    id: "execute".into(),
+                    runner: Runner::Claude,
+                    prompt_template: Some("do {{ issue_number }}".into()),
+                    command: None,
+                    skills: vec![],
+                },
+                StageSpec {
+                    id: "verify".into(),
+                    runner: Runner::Shell,
+                    prompt_template: None,
+                    command: Some("cargo test --workspace".into()),
+                    skills: vec![],
+                },
+            ],
+        }
+    }
+
+    fn loaded(m: WorkflowManifest) -> LoadedWorkflow {
+        LoadedWorkflow {
+            manifest: m,
+            raw: b"raw".to_vec(),
+            hash: "deadbeef".into(),
+        }
+    }
+
+    #[test]
+    fn render_substitutes_all_known_vars() {
+        let lw = loaded(manifest_with(
+            "Plan #{{ issue_number }} in {{ repo }} on {{default_branch}}; branch {{ branch_name }}",
+        ));
+        let r = render(&lw, &vars()).expect("renders");
+        assert_eq!(
+            r.stages[0].rendered.as_deref(),
+            Some("Plan #45 in Ciscodefran/overmind on main; branch overmind/issue-45")
+        );
+        // The shell command stage renders too (no vars → unchanged).
+        assert_eq!(
+            r.stages[2].rendered.as_deref(),
+            Some("cargo test --workspace")
+        );
+        assert_eq!(r.stages[0].id, "plan");
+    }
+
+    #[test]
+    fn render_unknown_placeholder_is_template_error_naming_the_stage() {
+        let lw = loaded(manifest_with("Plan {{ nope }}"));
+        let err = render(&lw, &vars()).expect_err("unknown var");
+        match &err {
+            WorkflowError::Template { field, detail, .. } => {
+                assert_eq!(field, "stages[0].plan.prompt_template");
+                assert!(detail.contains("nope"), "names the bad key: {detail}");
+            }
+            other => panic!("expected Template, got {other:?}"),
+        }
+        assert_eq!(err.reason_code(), "invalid_workflow");
+    }
+
+    #[test]
+    fn render_unbalanced_braces_is_template_error() {
+        let lw = loaded(manifest_with("Plan {{ issue_number "));
+        let err = render(&lw, &vars()).expect_err("unbalanced");
+        assert!(matches!(err, WorkflowError::Template { .. }));
+        assert!(err.detail().contains("unbalanced"));
+    }
+
+    #[test]
+    fn render_preserves_multibyte_template() {
+        let lw = loaded(manifest_with("Café plan — issue {{ issue_number }} 日本語 🚀"));
+        let r = render(&lw, &vars()).expect("renders");
+        assert_eq!(
+            r.stages[0].rendered.as_deref(),
+            Some("Café plan — issue 45 日本語 🚀")
+        );
+    }
+
+    #[test]
+    fn substitute_is_utf8_safe_and_handles_spacing() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("a", "X".to_string());
+        assert_eq!(
+            substitute("{{a}}-{{ a }}-{{  a  }}", &map).unwrap(),
+            "X-X-X"
+        );
+        assert_eq!(substitute("no vars", &map).unwrap(), "no vars");
+        // Regression: multibyte text before/around the placeholder must
+        // survive verbatim (no byte-as-char corruption / boundary panic).
+        assert_eq!(
+            substitute("café — über {{a}} 日本語 🚀", &map).unwrap(),
+            "café — über X 日本語 🚀"
+        );
+        assert!(substitute("{{ a ", &map).is_err(), "unbalanced");
     }
 }

@@ -52,6 +52,26 @@ _Avoid_: lapin wrapper, AMQP client, channel helper
 The part of the AMQP control-plane seam that carries **Heartbeat** payloads — the worker publish channel + state-exchange declare, and the master exchange/queue declare + bind, consume, routing-key parse, and ACK/NACK policy. Callers work in `Heartbeat` payloads and persistence outcomes; the stale reaper is separate (pure state-DB).
 _Avoid_: heartbeat lapin glue, ingestor channel, publish_heartbeat caller
 
+**Workflow Manifest**:
+The repository-owned `OVERMIND_WORKFLOW.md` the master loads, schema-validates, template-renders, and SHA-256 snapshots before claiming a lane. It declares the fixed Phase 2a `plan -> execute -> verify` **Stage Specs**. It is the project-owned automation contract; there is no default fallback.
+_Avoid_: workflow config, manifest file, spec document
+
+**Stage Spec**:
+One declared stage inside a **Workflow Manifest**: a stage `id`, a generic `runner` (`claude`, `codex`, `gemini`, or `shell`), and exactly one of a prompt template, a command, or a skill chain. The master depends on the stage `id` and runner contract, never on a specific provider.
+_Avoid_: stage config, runner block, job spec
+
+**Overmind Workpad**:
+Exactly one master-managed GitHub issue comment, headed `## Overmind Workpad`, that is the issue-side source of truth for a job's **Workpad State** and **Lane Claim**. The master creates it or finds the existing one; agents never post duplicate progress comments.
+_Avoid_: status comment, dashboard, progress note
+
+**Lane Claim**:
+The boundary at which the master commits a job to one account/lane and records `job_id`, `attempt_id`, `issue_number`, **Workpad State**, workflow ref + snapshot hash, account, lane, current stage, and the Workpad comment id to durable state. An invalid **Workflow Manifest** produces no Lane Claim.
+_Avoid_: job claim, lease, lane lock
+
+**Workpad State**:
+The lifecycle state shown on the **Overmind Workpad** and stored with the **Lane Claim**: one of `claimed`, `planning`, `executing`, `verifying`, `pr_opened`, `pending`, `blocked`, `failed`.
+_Avoid_: job status, phase, stage
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -66,6 +86,9 @@ _Avoid_: heartbeat lapin glue, ingestor channel, publish_heartbeat caller
 - **Worker Job Execution** delegates an `assert_nfs` **Worker Job** to **NFS Assertion Execution** and emits the surrounding Working/Idle **Lane Transitions** itself; the **Worker AMQP Consume Loop** never owns NFS orchestration.
 - Master submit and the **Worker AMQP Consume Loop** exchange **Worker Jobs** and **Job Results** through **Job Transport**; lapin channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check live only there (heartbeat transport now lives alongside it — see **Heartbeat Transport**).
 - Worker heartbeat publishing and master heartbeat ingestion go through **Heartbeat Transport** in the same AMQP seam as **Job Transport**; the stale reaper stays outside the seam because it is pure state-DB logic with no AMQP.
+- The master loads exactly one repository-owned **Workflow Manifest** and must validate, render, and snapshot it before any **Lane Claim**; a missing, schema-invalid, shape-invalid, or unrenderable Manifest yields a `blocked` **Overmind Workpad** with reason `invalid_workflow` and no **Lane Claim**.
+- A **Workflow Manifest** declares exactly the fixed Phase 2a **Stage Specs** `plan -> execute -> verify`; the master validates by stage id and runner contract, never by provider, so review/runner providers stay interchangeable.
+- Each GitHub issue has exactly one **Overmind Workpad**; the master creates it or finds the existing one and records the **Lane Claim** and **Workpad State** there and in durable state.
 
 ## Example Dialogue
 

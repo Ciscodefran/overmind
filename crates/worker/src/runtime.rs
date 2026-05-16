@@ -3,11 +3,8 @@
 use crate::docker::DockerSpawner;
 use crate::execution::{JobExecutor, WatchLaneSink};
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
-use lapin::message::Delivery;
-use lapin::options::BasicAckOptions;
-use overmind::amqp::{declare_worker_queue, publish_reply, AmqpClient};
-use overmind::protocol::{Job, JobResult};
+use overmind::amqp::AmqpClient;
+use overmind::job_transport::{JobDelivery, WorkerJobChannel, WorkerRecv};
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
@@ -22,25 +19,7 @@ impl WorkerRuntime {
         );
 
         let client = AmqpClient::connect(amqp_url).await?;
-        let channel = client.open_channel().await?;
-        declare_worker_queue(&channel, worker_id).await?;
-
-        // Set prefetch=1 and start consuming.
-        channel
-            .basic_qos(1, lapin::options::BasicQosOptions::default())
-            .await
-            .context("setting prefetch=1")?;
-
-        let queue = overmind::amqp::worker_queue_name(worker_id);
-        let mut consumer = channel
-            .basic_consume(
-                &queue,
-                &format!("overmind-worker-{worker_id}"),
-                lapin::options::BasicConsumeOptions::default(),
-                lapin::types::FieldTable::default(),
-            )
-            .await
-            .with_context(|| format!("consuming {queue}"))?;
+        let mut job_channel = WorkerJobChannel::open(&client, worker_id).await?;
 
         let spawner = DockerSpawner::connect()?;
 
@@ -75,16 +54,25 @@ impl WorkerRuntime {
                         break;
                     }
                 }
-                maybe_delivery = consumer.next() => {
-                    match maybe_delivery {
-                        Some(Ok(delivery)) => {
-                            handle_delivery(&channel, &spawner, worker_id, delivery, &lanes_tx).await;
+                recv = job_channel.recv() => {
+                    match recv {
+                        WorkerRecv::Delivery(incoming) => {
+                            match incoming.into_job().await {
+                                JobDelivery::HandledInternally => {}
+                                JobDelivery::Job { job, reply } => {
+                                    let sink = WatchLaneSink(&lanes_tx);
+                                    let output = JobExecutor::new(&spawner, worker_id)
+                                        .execute(job, &sink)
+                                        .await;
+                                    reply.reply_and_ack(&output.result).await;
+                                }
+                            }
                         }
-                        Some(Err(e)) => {
+                        WorkerRecv::Error(e) => {
                             tracing::error!("consumer error: {e}");
                             break;
                         }
-                        None => {
+                        WorkerRecv::Ended => {
                             tracing::warn!("consumer stream ended");
                             break;
                         }
@@ -98,8 +86,7 @@ impl WorkerRuntime {
         let _ = tokio::time::timeout(Duration::from_secs(2), hb_handle).await;
 
         // Best-effort orderly teardown.
-        drop(consumer);
-        drop(channel);
+        drop(job_channel);
         drop(client);
         Ok(())
     }
@@ -116,81 +103,4 @@ fn spawn_signal_listener(shutdown_tx: watch::Sender<bool>) -> Result<()> {
         let _ = shutdown_tx.send(true);
     });
     Ok(())
-}
-
-async fn handle_delivery(
-    channel: &lapin::Channel,
-    spawner: &DockerSpawner,
-    worker_id: &str,
-    delivery: Delivery,
-    lanes_tx: &tokio::sync::watch::Sender<Vec<overmind::protocol::LaneState>>,
-) {
-    let job: Job = match serde_json::from_slice(&delivery.data) {
-        Ok(j) => j,
-        Err(e) => {
-            tracing::warn!("poison message dropped: {e}");
-            let _ = delivery.ack(BasicAckOptions::default()).await;
-            return;
-        }
-    };
-
-    let reply_to = match delivery.properties.reply_to().as_ref() {
-        Some(r) => r.as_str().to_string(),
-        None => {
-            tracing::warn!(
-                "job {} has no reply_to; acking without publishing a result",
-                job.job_id
-            );
-            let _ = delivery.ack(BasicAckOptions::default()).await;
-            return;
-        }
-    };
-    let correlation_id = delivery
-        .properties
-        .correlation_id()
-        .as_ref()
-        .map(|s| s.as_str().to_string())
-        .unwrap_or_else(|| job.job_id.clone());
-
-    // Delegate the execution decision tree to the Worker Execution
-    // Module. The consume loop owns only the AMQP envelope: validate,
-    // delegate, publish the reply, ack.
-    let sink = WatchLaneSink(lanes_tx);
-    let output = JobExecutor::new(spawner, worker_id)
-        .execute(job, &sink)
-        .await;
-
-    publish_and_ack(
-        channel,
-        &reply_to,
-        &correlation_id,
-        &output.result,
-        delivery,
-    )
-    .await;
-}
-
-async fn publish_and_ack(
-    channel: &lapin::Channel,
-    reply_to: &str,
-    correlation_id: &str,
-    result: &JobResult,
-    delivery: Delivery,
-) {
-    let payload = match serde_json::to_vec(result) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!("serializing JobResult failed: {e}");
-            let _ = delivery.ack(BasicAckOptions::default()).await;
-            return;
-        }
-    };
-    if let Err(e) = publish_reply(channel, reply_to, &payload, correlation_id).await {
-        // Spec D8: log and ack; do not requeue.
-        tracing::warn!(
-            "publishing reply for job {} to {reply_to} failed: {e:#} — acking anyway",
-            result.job_id
-        );
-    }
-    let _ = delivery.ack(BasicAckOptions::default()).await;
 }

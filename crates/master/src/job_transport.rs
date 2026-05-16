@@ -8,12 +8,14 @@
 //! (Issue #29). See `CONTEXT.md` ("Job Transport").
 
 use crate::amqp::{
-    channel_has_unroutable_returns, declare_reply_queue, publish_job_mandatory, AmqpClient,
+    channel_has_unroutable_returns, declare_reply_queue, declare_worker_queue,
+    publish_job_mandatory, publish_reply, worker_queue_name, AmqpClient,
 };
 use crate::protocol::{Job, JobResult};
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
-use lapin::options::{BasicAckOptions, BasicConsumeOptions};
+use lapin::message::Delivery;
+use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicQosOptions};
 use lapin::types::FieldTable;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -136,4 +138,169 @@ pub async fn submit_and_await(
     drop(channel);
     drop(client);
     Ok(result)
+}
+
+/// Worker side: the per-worker Job consume channel. Owns the lapin
+/// channel + consumer for the worker's job queue (prefetch=1). The
+/// consume *loop* + shutdown select stay in the worker runtime; this
+/// type provides Job-level `recv`/reply primitives.
+pub struct WorkerJobChannel {
+    channel: lapin::Channel,
+    consumer: lapin::Consumer,
+}
+
+/// One stream poll result from [`WorkerJobChannel::recv`]. Mirrors the
+/// pre-Issue-28 `consumer.next()` match arms.
+pub enum WorkerRecv {
+    Delivery(IncomingDelivery),
+    Ended,
+    Error(String),
+}
+
+/// A raw delivery pulled from the job queue, not yet parsed. Parsing,
+/// reply-to/correlation extraction, and the poison/no-reply ACK policy
+/// live in [`IncomingDelivery::into_job`] so the runtime never touches
+/// `lapin::message::Delivery`.
+pub struct IncomingDelivery {
+    channel: lapin::Channel,
+    delivery: Delivery,
+}
+
+/// Outcome of parsing a delivery. `HandledInternally` means the seam
+/// already logged + ACKed a poison / missing-reply-to message (no reply
+/// is owed); the runtime simply moves on — exactly as before.
+pub enum JobDelivery {
+    Job { job: Job, reply: ReplyHandle },
+    HandledInternally,
+}
+
+/// Carries what's needed to publish the reply for one Job and ACK the
+/// originating delivery, with the pre-Issue-28 best-effort policy.
+pub struct ReplyHandle {
+    channel: lapin::Channel,
+    delivery: Delivery,
+    reply_to: String,
+    correlation_id: String,
+}
+
+impl WorkerJobChannel {
+    /// Open the per-worker job channel: confirms channel, declare the
+    /// durable worker queue, prefetch=1, start consuming. `client` is
+    /// owned by the caller (the worker runtime also needs it for the
+    /// heartbeat task — Issue #29 territory, untouched here).
+    pub async fn open(client: &AmqpClient, worker_id: &str) -> Result<Self> {
+        let channel = client.open_channel().await?;
+        declare_worker_queue(&channel, worker_id).await?;
+
+        // Set prefetch=1 and start consuming.
+        channel
+            .basic_qos(1, BasicQosOptions::default())
+            .await
+            .context("setting prefetch=1")?;
+
+        let queue = worker_queue_name(worker_id);
+        let consumer = channel
+            .basic_consume(
+                &queue,
+                &format!("overmind-worker-{worker_id}"),
+                BasicConsumeOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .with_context(|| format!("consuming {queue}"))?;
+        Ok(Self { channel, consumer })
+    }
+
+    /// Poll the job queue for the next delivery. Cancel-safe: only polls
+    /// the consumer stream (no ACK/reply here), so it is safe inside the
+    /// runtime's `tokio::select!` against the shutdown signal.
+    pub async fn recv(&mut self) -> WorkerRecv {
+        match self.consumer.next().await {
+            Some(Ok(delivery)) => WorkerRecv::Delivery(IncomingDelivery {
+                channel: self.channel.clone(),
+                delivery,
+            }),
+            Some(Err(e)) => WorkerRecv::Error(e.to_string()),
+            None => WorkerRecv::Ended,
+        }
+    }
+}
+
+impl IncomingDelivery {
+    /// Parse the delivery into a `Job` + `ReplyHandle`. Poison payloads
+    /// and missing `reply_to` are logged + ACKed here (no reply owed)
+    /// and reported as `HandledInternally` — identical to the
+    /// pre-Issue-28 `handle_delivery` early-return arms.
+    pub async fn into_job(self) -> JobDelivery {
+        let job: Job = match serde_json::from_slice(&self.delivery.data) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!("poison message dropped: {e}");
+                let _ = self.delivery.ack(BasicAckOptions::default()).await;
+                return JobDelivery::HandledInternally;
+            }
+        };
+
+        let reply_to = match self.delivery.properties.reply_to().as_ref() {
+            Some(r) => r.as_str().to_string(),
+            None => {
+                tracing::warn!(
+                    "job {} has no reply_to; acking without publishing a result",
+                    job.job_id
+                );
+                let _ = self.delivery.ack(BasicAckOptions::default()).await;
+                return JobDelivery::HandledInternally;
+            }
+        };
+        let correlation_id = self
+            .delivery
+            .properties
+            .correlation_id()
+            .as_ref()
+            .map(|s| s.as_str().to_string())
+            .unwrap_or_else(|| job.job_id.clone());
+
+        JobDelivery::Job {
+            job,
+            reply: ReplyHandle {
+                channel: self.channel,
+                delivery: self.delivery,
+                reply_to,
+                correlation_id,
+            },
+        }
+    }
+}
+
+impl ReplyHandle {
+    /// Publish the **Job Result** to the request's reply queue and ACK
+    /// the originating delivery. Best-effort reply (Spec D8): a publish
+    /// failure is logged and the delivery is ACKed anyway; a serialize
+    /// failure logs + ACKs without publishing. Always ACKs.
+    pub async fn reply_and_ack(self, result: &JobResult) {
+        let payload = match serde_json::to_vec(result) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!("serializing JobResult failed: {e}");
+                let _ = self.delivery.ack(BasicAckOptions::default()).await;
+                return;
+            }
+        };
+        if let Err(e) = publish_reply(
+            &self.channel,
+            &self.reply_to,
+            &payload,
+            &self.correlation_id,
+        )
+        .await
+        {
+            // Spec D8: log and ack; do not requeue.
+            tracing::warn!(
+                "publishing reply for job {} to {} failed: {e:#} — acking anyway",
+                result.job_id,
+                self.reply_to
+            );
+        }
+        let _ = self.delivery.ack(BasicAckOptions::default()).await;
+    }
 }

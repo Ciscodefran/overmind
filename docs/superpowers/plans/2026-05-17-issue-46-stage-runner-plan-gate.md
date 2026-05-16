@@ -613,6 +613,33 @@ pub struct StageOutput {
 /// `Err(String)` the caller maps to `invalid_stage_output`. This is the
 /// only Stage Output parser — pure, no I/O, no provider awareness.
 pub fn parse_stage_output(text: &str) -> Result<StageOutput, String> {
+    // Pre-check: serde treats an `Option<T>` field as implicitly
+    // optional (a missing key deserializes to `None`) EVEN without
+    // `#[serde(default)]` and EVEN with `#[serde(deny_unknown_fields)]`
+    // (which only rejects *unknown* keys, not *absent* ones). So to
+    // enforce "all 8 fields required-present", verify every key exists
+    // in the raw object first — `error` must appear as `"error": null`,
+    // not be absent. Then typed-deserialize (deny_unknown_fields then
+    // rejects extras; the closed enums reject bad values).
+    let raw: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    const REQUIRED: &[&str] = &[
+        "stage",
+        "status",
+        "summary",
+        "evidence",
+        "next_action",
+        "follow_up_requests",
+        "workpad_update",
+        "error",
+    ];
+    if let Some(obj) = raw.as_object() {
+        for key in REQUIRED {
+            if !obj.contains_key(*key) {
+                return Err(format!("missing field `{key}` at line 1 column 1"));
+            }
+        }
+    }
     serde_json::from_str::<StageOutput>(text).map_err(|e| e.to_string())
 }
 ```
@@ -2474,3 +2501,7 @@ Adversarial-review findings applied (resolutions taken as given, not re-decided)
 - **n1 (NIT) — `BlockedInfo.offending`.** `run_plan_stage` now sets `offending` from the runner's `output.error.message` (the real diagnostic, incl. the sentinel hint), falling back to `output.summary` only when `error` is absent — replacing `format!("plan.json ({})", output.summary)`.
 - **n2 (NIT) — presence-only no-claimed-job check.** The `plan-issue` handler's pre-flight is now the committed presence-only form `match state.find_job_by_issue(issue as i64).await { Ok(Some(_)) => { /* proceed */ } Ok(None) => { /* exit 2 */ } Err(e) => { /* exit 1 */ } }` (no `let claimed`/`let _ = claimed;`); Task 6 Step 4's clippy note updated to match.
 - **n3 (NIT) — CONTEXT.md insertion anchor.** Raw line numbers dropped from Task 1 Step 1; the anchor is now purely textual ("insert between the `**Workpad State**:` block's `_Avoid_:` line and the `## Relationships` heading").
+
+## Execution-discovered plan defect (Task 2, 2026-05-17)
+
+Adversarial-review fix m1 ("remove `#[serde(default)]` to make all 8 `StageOutput` fields required-present") was insufficient for the `error: Option<StageError>` field: serde treats an `Option<T>` field as implicitly optional (missing key → `None`) regardless of `#[serde(default)]`, and `#[serde(deny_unknown_fields)]` rejects only *unknown* keys, not *absent* ones — so a 7-field JSON omitting `error` still deserialized successfully, failing `missing_a_required_field_is_a_parse_error`. Resolved by a raw-JSON 8-key presence pre-pass in `parse_stage_output` (above) before typed deserialization. Upholds the "all 8 required-present" contract, keeps the test authoritative (not weakened), no provider branching, `deny_unknown_fields` retained. Plan corrected to match the implementation (`188acb0`).

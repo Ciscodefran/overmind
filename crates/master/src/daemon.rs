@@ -63,6 +63,12 @@ fn install_signal_handlers() {
 pub fn run(cfg: MasterConfig) -> DaemonOutcome {
     let hb_cfg = cfg.heartbeat_settings();
 
+    // `run` is a public entry point; clear the process-global signal
+    // atomic so a fresh daemon run never inherits a STOP set by a
+    // previous run in the same process (no-op for the single
+    // `overmind master` call, defensive for library/test callers).
+    STOP.store(false, Ordering::Relaxed);
+
     install_signal_handlers();
 
     let rt = match tokio::runtime::Builder::new_current_thread()

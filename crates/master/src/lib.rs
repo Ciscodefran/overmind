@@ -3,6 +3,7 @@
 pub mod amqp;
 pub mod bootstrap;
 pub mod config;
+pub mod daemon;
 pub mod heartbeat;
 pub mod nfs;
 pub mod protocol;

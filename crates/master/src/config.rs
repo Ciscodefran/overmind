@@ -55,7 +55,7 @@ pub struct MasterSection {
     pub heartbeat: Option<HeartbeatConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerEntry {
     pub id: String,
@@ -133,6 +133,57 @@ impl std::error::Error for ConfigError {
             ConfigError::Io(e, _) => Some(e),
             ConfigError::Parse(e, _) => Some(e),
             ConfigError::Validate(_, _) => None,
+        }
+    }
+}
+
+/// Why an "enabled Worker" capability query failed. Carries the queried
+/// id so callers can render their own existing operator-facing wording
+/// (each command path keeps a different prefix/channel/exit code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCapabilityError {
+    Unknown { id: String },
+    Disabled { id: String },
+}
+
+impl fmt::Display for WorkerCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { id } => write!(f, "unknown worker id '{id}'"),
+            Self::Disabled { id } => write!(f, "worker '{id}' is disabled"),
+        }
+    }
+}
+impl std::error::Error for WorkerCapabilityError {}
+
+/// Why a "bootstrap-capable Worker" capability query failed. Bootstrap
+/// additionally requires the Worker to be Ubuntu. Callers map this 1:1
+/// to their existing `BootstrapError` variants (wording unchanged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapCapabilityError {
+    Unknown { id: String },
+    Disabled { id: String },
+    NonUbuntu { id: String, os: WorkerOs },
+}
+
+impl fmt::Display for BootstrapCapabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { id } => write!(f, "unknown worker id '{id}'"),
+            Self::Disabled { id } => write!(f, "worker '{id}' is disabled"),
+            Self::NonUbuntu { id, os } => {
+                write!(f, "worker '{id}' has non-Ubuntu OS ({os:?})")
+            }
+        }
+    }
+}
+impl std::error::Error for BootstrapCapabilityError {}
+
+impl From<WorkerCapabilityError> for BootstrapCapabilityError {
+    fn from(e: WorkerCapabilityError) -> Self {
+        match e {
+            WorkerCapabilityError::Unknown { id } => BootstrapCapabilityError::Unknown { id },
+            WorkerCapabilityError::Disabled { id } => BootstrapCapabilityError::Disabled { id },
         }
     }
 }
@@ -248,6 +299,62 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
 impl MasterConfig {
     pub fn find_worker(&self, id: &str) -> Option<&WorkerEntry> {
         self.workers.iter().find(|w| w.id == id)
+    }
+
+    /// Capability: resolve an *enabled* Worker by id. Single source of
+    /// truth for "what an enabled Worker is" (present AND `enabled`).
+    /// Callers map the typed error to their existing presentation.
+    pub fn require_enabled_worker(&self, id: &str) -> Result<&WorkerEntry, WorkerCapabilityError> {
+        match self.find_worker(id) {
+            None => Err(WorkerCapabilityError::Unknown { id: id.to_string() }),
+            Some(w) if !w.enabled => Err(WorkerCapabilityError::Disabled { id: id.to_string() }),
+            Some(w) => Ok(w),
+        }
+    }
+
+    /// Capability: ids of every enabled Worker, config order preserved.
+    /// This is `verify-phase-1`'s default target set.
+    pub fn enabled_worker_ids(&self) -> Vec<String> {
+        self.workers
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.id.clone())
+            .collect()
+    }
+
+    /// Capability: the configured NFS host the way 'bootstrap-worker' needs it.
+    /// 'Some' only when set AND not whitespace-only; the raw stored string is
+    /// returned. Returns 'Option' (not require_/Result) because the single
+    /// caller maps 'None' to its own BootstrapError::MissingNfsHost wording.
+    pub fn configured_nfs_host(&self) -> Option<&str> {
+        match self.master.nfs_host.as_deref() {
+            Some(h) if !h.trim().is_empty() => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Capability: heartbeat cadence/threshold knobs with Slice-7
+    /// defaults applied. Replaces the `unwrap_or_default()` /
+    /// `map(..).unwrap_or(30)` patterns scattered across callers.
+    pub fn heartbeat_settings(&self) -> HeartbeatConfig {
+        self.master.heartbeat.clone().unwrap_or_default()
+    }
+
+    /// Capability: resolve a *bootstrap-capable* Worker — present,
+    /// enabled, and Ubuntu (Slice 4 supports Ubuntu only). Reuses
+    /// `require_enabled_worker` so "enabled Worker" stays single-sourced.
+    pub fn require_bootstrap_worker(
+        &self,
+        id: &str,
+    ) -> Result<&WorkerEntry, BootstrapCapabilityError> {
+        let w = self.require_enabled_worker(id)?;
+        if w.os != WorkerOs::Ubuntu {
+            return Err(BootstrapCapabilityError::NonUbuntu {
+                id: id.to_string(),
+                os: w.os,
+            });
+        }
+        Ok(w)
     }
 }
 
@@ -774,5 +881,216 @@ workers: []
             }
             other => panic!("expected Validate, got {other:?}"),
         }
+    }
+
+    fn parse_cfg(yaml: &str) -> MasterConfig {
+        serde_yml::from_str(yaml).expect("parse cfg fixture")
+    }
+
+    const TWO_WORKERS_ONE_DISABLED: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker-on
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: worker-off
+    host: b
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: false
+"#;
+
+    #[test]
+    fn require_enabled_worker_unknown() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(
+            cfg.require_enabled_worker("nope"),
+            Err(WorkerCapabilityError::Unknown {
+                id: "nope".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn require_enabled_worker_disabled() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(
+            cfg.require_enabled_worker("worker-off"),
+            Err(WorkerCapabilityError::Disabled {
+                id: "worker-off".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn require_enabled_worker_ok() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        let w = cfg.require_enabled_worker("worker-on").expect("enabled");
+        assert_eq!(w.id, "worker-on");
+    }
+
+    #[test]
+    fn enabled_worker_ids_filters_disabled() {
+        let cfg = parse_cfg(TWO_WORKERS_ONE_DISABLED);
+        assert_eq!(cfg.enabled_worker_ids(), vec!["worker-on".to_string()]);
+    }
+
+    const NO_NFS_HOST: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+workers: []
+"#;
+
+    const WITH_PARTIAL_HEARTBEAT: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "nfs.example"
+  heartbeat:
+    interval_seconds: 7
+workers: []
+"#;
+
+    #[test]
+    fn configured_nfs_host_missing_is_none() {
+        let cfg = parse_cfg(NO_NFS_HOST);
+        assert_eq!(cfg.configured_nfs_host(), None);
+    }
+
+    #[test]
+    fn configured_nfs_host_present_is_some_raw() {
+        let cfg = parse_cfg(WITH_PARTIAL_HEARTBEAT);
+        assert_eq!(cfg.configured_nfs_host(), Some("nfs.example"));
+    }
+
+    #[test]
+    fn heartbeat_settings_defaults_when_absent() {
+        let cfg = parse_cfg(NO_NFS_HOST);
+        let hb = cfg.heartbeat_settings();
+        assert_eq!(hb.interval_seconds, 10);
+        assert_eq!(hb.stale_threshold_seconds, 30);
+        assert_eq!(hb.reaper_interval_seconds, 5);
+    }
+
+    #[test]
+    fn heartbeat_settings_merges_partial_with_defaults() {
+        let cfg = parse_cfg(WITH_PARTIAL_HEARTBEAT);
+        let hb = cfg.heartbeat_settings();
+        assert_eq!(hb.interval_seconds, 7);
+        assert_eq!(hb.stale_threshold_seconds, 30);
+        assert_eq!(hb.reaper_interval_seconds, 5);
+    }
+
+    const BOOTSTRAP_FIXTURE: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: ubuntu-on
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: true
+  - id: ubuntu-off
+    host: b
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+  - id: mac-on
+    host: c
+    ssh_user: overmind
+    os: macos
+    max_lanes: 1
+    enabled: true
+"#;
+
+    #[test]
+    fn require_bootstrap_worker_unknown() {
+        let cfg = parse_cfg(BOOTSTRAP_FIXTURE);
+        assert_eq!(
+            cfg.require_bootstrap_worker("ghost"),
+            Err(BootstrapCapabilityError::Unknown {
+                id: "ghost".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn require_bootstrap_worker_disabled() {
+        let cfg = parse_cfg(BOOTSTRAP_FIXTURE);
+        assert_eq!(
+            cfg.require_bootstrap_worker("ubuntu-off"),
+            Err(BootstrapCapabilityError::Disabled {
+                id: "ubuntu-off".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn require_bootstrap_worker_non_ubuntu() {
+        let cfg = parse_cfg(BOOTSTRAP_FIXTURE);
+        assert_eq!(
+            cfg.require_bootstrap_worker("mac-on"),
+            Err(BootstrapCapabilityError::NonUbuntu {
+                id: "mac-on".to_string(),
+                os: WorkerOs::Macos,
+            })
+        );
+    }
+
+    #[test]
+    fn require_bootstrap_worker_ok() {
+        let cfg = parse_cfg(BOOTSTRAP_FIXTURE);
+        let w = cfg
+            .require_bootstrap_worker("ubuntu-on")
+            .expect("bootstrap ok");
+        assert_eq!(w.id, "ubuntu-on");
+        assert_eq!(w.os, WorkerOs::Ubuntu);
+    }
+
+    const ALL_DISABLED: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: only-worker
+    host: a
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 1
+    enabled: false
+"#;
+
+    #[test]
+    fn enabled_worker_ids_empty_when_all_disabled() {
+        let cfg = parse_cfg(ALL_DISABLED);
+        assert!(cfg.enabled_worker_ids().is_empty());
     }
 }

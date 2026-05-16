@@ -415,7 +415,7 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let hb_cfg = cfg.master.heartbeat.clone().unwrap_or_default();
+    let hb_cfg = cfg.heartbeat_settings();
 
     init_tracing();
     install_signal_handlers();

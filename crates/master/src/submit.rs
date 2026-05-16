@@ -125,23 +125,24 @@ pub async fn submit_test_job(
     assert_nfs: bool,
 ) -> ExitCode {
     // Pre-AMQP fast-fail: unknown / disabled worker → exit 1 without any
-    // broker connection. Spec §8 step 3.
-    let worker = match cfg.find_worker(worker_id) {
-        None => {
+    // broker connection. Spec §8 step 3. Decision delegated to the
+    // config capability; wording/exit kept identical here.
+    match cfg.require_enabled_worker(worker_id) {
+        Ok(_) => {}
+        Err(crate::config::WorkerCapabilityError::Unknown { .. }) => {
             tracing::error!(
                 "unknown worker-id '{worker_id}' in {}",
                 config_path.display()
             );
             return ExitCode::from(1);
         }
-        Some(w) => w,
-    };
-    if !worker.enabled {
-        tracing::error!(
-            "worker '{worker_id}' is disabled in {}",
-            config_path.display()
-        );
-        return ExitCode::from(1);
+        Err(crate::config::WorkerCapabilityError::Disabled { .. }) => {
+            tracing::error!(
+                "worker '{worker_id}' is disabled in {}",
+                config_path.display()
+            );
+            return ExitCode::from(1);
+        }
     }
 
     let local_marker = if assert_nfs {

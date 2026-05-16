@@ -32,6 +32,10 @@ _Avoid_: Cleanup, result state
 The local output of **Worker Job Execution**, consisting of one **Job Result** and any recorded **Lane Transitions** observed during execution.
 _Avoid_: JobResult, AMQP reply
 
+**Config Capability Query**:
+A domain-ready decision the config module answers for command paths — resolving an enabled **Worker**, a bootstrap-capable Ubuntu **Worker**, the required NFS host, or heartbeat settings — so command paths do not re-interpret the YAML schema.
+_Avoid_: config getter, schema lookup, find_worker check
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -41,6 +45,7 @@ _Avoid_: JobResult, AMQP reply
 - A **Worker Job Execution Output** contains exactly one **Job Result** and may record emitted **Lane Transitions** for verification.
 - An expired **Worker Job** produces a **Job Result** without a working **Lane Transition**.
 - A **Job Result** is master-visible wire protocol; a **Lane Transition** is worker-local heartbeat state.
+- Command paths obtain config decisions through a **Config Capability Query**; the config module owns the invariant, callers own only the operator-facing wording and exit code.
 
 ## Example Dialogue
 

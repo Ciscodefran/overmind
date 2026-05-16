@@ -40,7 +40,9 @@ pub enum ClaimOutcome {
 pub type ClaimError = anyhow::Error;
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    // Millis to match the crate's other RFC3339 producers
+    // (protocol.rs / submit.rs) so durable timestamps are uniform.
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// `OVERMIND_WORKFLOW.md@<7-hex>` — stable, human-scannable workflow ref.
@@ -93,6 +95,11 @@ async fn block_invalid_workflow(
         updated_at: now(),
         blocked: Some(BlockedInfo {
             reason: err.reason_code().to_string(),
+            // `detail()` (not `offending_field()`): for Template errors
+            // only `detail()` carries the offending placeholder (e.g.
+            // `not_a_var`); for Missing/Schema/Shape it still names the
+            // file. The Workpad's `offending` must be actionable, so it
+            // gets the file/field *and* the specific cause.
             offending: err.detail(),
             human_action: err.human_action(),
         }),
@@ -295,6 +302,21 @@ mod claim_tests {
         let wp = fx.store.find(45).await.unwrap().unwrap();
         assert!(wp.body.contains("invalid_workflow"));
         assert!(wp.body.contains("not_a_var"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_workflow_is_infra_err_not_blocked() {
+        // A directory named OVERMIND_WORKFLOW.md makes std::fs::read
+        // fail with a non-NotFound io error → WorkflowError::Io → an
+        // infra Err, NOT a blocked Workpad. Portable (no chmod; safe
+        // even when tests run as root).
+        let fx = fixture(None).await;
+        std::fs::create_dir(fx.repo_path.join("OVERMIND_WORKFLOW.md")).unwrap();
+        let out = claim_issue(&req(&fx.repo_path), &fx.store, &fx.state).await;
+        assert!(out.is_err(), "Io is infrastructure, not a blocked outcome");
+        // No Workpad written and no Lane Claim on the infra-error path.
+        assert!(fx.store.find(45).await.unwrap().is_none());
+        assert!(fx.state.find_job_by_issue(45).await.unwrap().is_none());
     }
 
     #[tokio::test]

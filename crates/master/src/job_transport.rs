@@ -145,8 +145,10 @@ pub async fn submit_and_await(
 /// consume *loop* + shutdown select stay in the worker runtime; this
 /// type provides Job-level `recv`/reply primitives.
 pub struct WorkerJobChannel {
-    channel: lapin::Channel,
+    // Field order = drop order: consumer before channel, matching the
+    // pre-Issue-28 `drop(consumer); drop(channel)` teardown sequence.
     consumer: lapin::Consumer,
+    channel: lapin::Channel,
 }
 
 /// One stream poll result from [`WorkerJobChannel::recv`]. Mirrors the

@@ -8,17 +8,19 @@
 //! (Issue #29). See `CONTEXT.md` ("Job Transport").
 
 use crate::amqp::{
-    channel_has_unroutable_returns, declare_reply_queue, declare_state_exchange,
-    declare_worker_queue, publish_heartbeat, publish_job_mandatory, publish_reply,
-    worker_queue_name, AmqpClient,
+    channel_has_unroutable_returns, declare_master_heartbeat_queue, declare_reply_queue,
+    declare_state_exchange, declare_worker_queue, publish_heartbeat, publish_job_mandatory,
+    publish_reply, worker_queue_name, AmqpClient, HEARTBEAT_QUEUE,
 };
-use crate::protocol::{Job, JobResult};
+use crate::protocol::{Heartbeat, Job, JobResult};
+use crate::state::StateStore;
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
 use lapin::message::Delivery;
-use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicQosOptions};
+use lapin::options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions};
 use lapin::types::FieldTable;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -339,5 +341,164 @@ impl HeartbeatPublisher {
     /// best-effort; the caller owns retry/logging policy.
     pub async fn publish(&self, payload: &[u8]) -> Result<()> {
         publish_heartbeat(&self.channel, &self.worker_id, payload).await
+    }
+}
+
+/// Extract the `{id}` part of `worker.{id}.state`. Returns None if
+/// the routing key does not match the expected shape OR if the `id`
+/// segment is empty (defence against an upstream typo publishing
+/// `worker..state`).
+pub fn parse_worker_id_from_routing_key(rk: &str) -> Option<String> {
+    let parts: Vec<&str> = rk.split('.').collect();
+    if parts.len() == 3 && parts[0] == "worker" && parts[2] == "state" && !parts[1].is_empty() {
+        Some(parts[1].to_string())
+    } else {
+        None
+    }
+}
+
+/// Outcome of processing a single heartbeat delivery.
+///
+/// `Persisted` and `Poison` both flow through to ACK (the message is
+/// done with the broker either way — either we recorded it, or it's
+/// garbage and re-queueing wouldn't help). `PersistenceError` carries
+/// the underlying SQL/IO failure so the caller can NACK + propagate;
+/// the daemon's supervisor will see the task end in Err and exit the
+/// daemon for systemd to restart.
+enum DeliveryOutcome {
+    Persisted,
+    Poison,
+    PersistenceError(anyhow::Error),
+}
+
+/// Pure-ish per-delivery handler. Separated so it could be unit-tested
+/// against a fake delivery in a future slice; for now it's only
+/// exercised by the e2e harness because Delivery's lapin internals are
+/// not constructable from outside the crate.
+async fn handle_one_delivery(
+    store: &StateStore,
+    delivery: &lapin::message::Delivery,
+) -> DeliveryOutcome {
+    let hb: Heartbeat = match serde_json::from_slice(&delivery.data) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("malformed heartbeat payload dropped: {e}");
+            return DeliveryOutcome::Poison;
+        }
+    };
+    let worker_id = match parse_worker_id_from_routing_key(delivery.routing_key.as_str()) {
+        Some(id) => id,
+        None => {
+            tracing::warn!(
+                "heartbeat with unparseable routing key {:?} — dropping",
+                delivery.routing_key.as_str()
+            );
+            return DeliveryOutcome::Poison;
+        }
+    };
+    let payload_str = String::from_utf8_lossy(&delivery.data).into_owned();
+    match store.upsert_worker(&worker_id, &payload_str, &hb.ts).await {
+        Ok(()) => DeliveryOutcome::Persisted,
+        Err(e) => DeliveryOutcome::PersistenceError(
+            e.context(format!("upserting heartbeat for {worker_id}")),
+        ),
+    }
+}
+
+/// Master side: the heartbeat ingest channel. Owns the state-exchange
+/// and heartbeat-queue declare/bind, plus the consumer.
+///
+/// The consume loop, shutdown select, and ACK/NACK policy run in
+/// [`HeartbeatIngestChannel::run`]; callers (`daemon.rs`) work in
+/// `StateStore` and shutdown terms only.
+pub struct HeartbeatIngestChannel {
+    // Field order = drop order: consumer before channel, matching the
+    // `WorkerJobChannel` convention. lapin's `Consumer` holds its own
+    // `ChannelCloser` arc, so keeping the `Channel` handle solely for
+    // its `Drop` is correct; the field is otherwise unread.
+    consumer: lapin::Consumer,
+    #[allow(dead_code)] // kept alive: its Drop closes the AMQP channel
+    channel: lapin::Channel,
+}
+
+impl HeartbeatIngestChannel {
+    /// Declare the exchange + heartbeat queue + binding idempotently
+    /// (workers may race the master at startup; whoever wins the first
+    /// declare locks the topology), then start consuming.
+    pub async fn open(client: &AmqpClient) -> Result<Self> {
+        let channel = client.open_channel_no_confirms().await?;
+        declare_state_exchange(&channel).await?;
+        declare_master_heartbeat_queue(&channel).await?;
+        let consumer = channel
+            .basic_consume(
+                HEARTBEAT_QUEUE,
+                "overmind-master-heartbeat",
+                BasicConsumeOptions::default(),
+                Default::default(),
+            )
+            .await?;
+        Ok(Self { channel, consumer })
+    }
+
+    /// Consume heartbeats until shutdown.
+    ///
+    /// Per-delivery semantics (post-PR-22 adversarial review):
+    /// - **Poison payload** (JSON parse / routing-key parse): log WARN,
+    ///   ACK, continue. Re-queueing would just poison-loop.
+    /// - **Persistence failure** (`store.upsert_worker` Err): log ERROR,
+    ///   NACK with `requeue: false`, then **return Err** so the spawned
+    ///   task ends in an error state. The daemon supervisor polls
+    ///   `ingestor_handle.is_finished()` and exits the daemon with code 1
+    ///   → systemd `Restart=on-failure` restarts with a fresh
+    ///   `StateStore::open`.
+    pub async fn run(
+        mut self,
+        store: StateStore,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        tracing::info!("heartbeat ingestor: consuming {HEARTBEAT_QUEUE}");
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_ok() && *shutdown_rx.borrow() {
+                        tracing::info!("heartbeat ingestor: shutdown signal");
+                        break;
+                    }
+                }
+                maybe = self.consumer.next() => {
+                    match maybe {
+                        Some(Ok(delivery)) => {
+                            match handle_one_delivery(&store, &delivery).await {
+                                DeliveryOutcome::Persisted | DeliveryOutcome::Poison => {
+                                    let _ = delivery.ack(BasicAckOptions::default()).await;
+                                }
+                                DeliveryOutcome::PersistenceError(e) => {
+                                    tracing::error!(
+                                        "heartbeat persistence failed; nacking + exiting ingestor: {e:#}"
+                                    );
+                                    let _ = delivery
+                                        .nack(BasicNackOptions {
+                                            multiple: false,
+                                            requeue: false,
+                                        })
+                                        .await;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            tracing::error!("heartbeat consumer error: {e:#}");
+                            break;
+                        }
+                        None => {
+                            tracing::warn!("heartbeat consumer stream ended");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -98,6 +98,23 @@ pub struct WorkerRow {
     pub stale: bool,
 }
 
+/// One Lane Claim row (jobs table, migration v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub issue_number: i64,
+    pub state: String,
+    pub workflow_ref: String,
+    pub workflow_hash: String,
+    pub account: String,
+    pub lane: String,
+    pub stage: String,
+    pub workpad_comment_id: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 impl StateStore {
     /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
     /// runs migrations, and chmods the file to 0640.
@@ -316,6 +333,116 @@ impl StateStore {
         .await
         .context("spawn_blocking find_worker")?
     }
+
+    /// Persist a Lane Claim. `job_id` is the primary key, so a second
+    /// claim of the same job_id fails — the duplicate-claim guard.
+    pub async fn claim_job(&self, row: &JobRow) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let r = row.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            conn.execute(
+                "INSERT INTO jobs
+                   (job_id, attempt_id, issue_number, state, workflow_ref,
+                    workflow_hash, account, lane, stage, workpad_comment_id,
+                    created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    r.job_id,
+                    r.attempt_id,
+                    r.issue_number,
+                    r.state,
+                    r.workflow_ref,
+                    r.workflow_hash,
+                    r.account,
+                    r.lane,
+                    r.stage,
+                    r.workpad_comment_id,
+                    r.created_at,
+                    r.updated_at
+                ],
+            )
+            .with_context(|| format!("claiming job {}", r.job_id))?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking claim_job")?
+    }
+
+    /// Most-recent Lane Claim for an issue (the duplicate-dispatch seed
+    /// for #51 and the reconciliation seed for #42). `Ok(None)` when the
+    /// issue has never been claimed.
+    pub async fn find_job_by_issue(&self, issue_number: i64) -> Result<Option<JobRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<JobRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT job_id, attempt_id, issue_number, state, workflow_ref,
+                            workflow_hash, account, lane, stage, workpad_comment_id,
+                            created_at, updated_at
+                     FROM jobs WHERE issue_number = ?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                )
+                .context("preparing find_job_by_issue")?;
+            let mut rows = stmt
+                .query_map([issue_number], |row| {
+                    Ok(JobRow {
+                        job_id: row.get(0)?,
+                        attempt_id: row.get(1)?,
+                        issue_number: row.get(2)?,
+                        state: row.get(3)?,
+                        workflow_ref: row.get(4)?,
+                        workflow_hash: row.get(5)?,
+                        account: row.get(6)?,
+                        lane: row.get(7)?,
+                        stage: row.get(8)?,
+                        workpad_comment_id: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                    })
+                })
+                .context("running find_job_by_issue")?;
+            match rows.next() {
+                Some(r) => Ok(Some(r.context("decoding job row")?)),
+                None => Ok(None),
+            }
+        })
+        .await
+        .context("spawn_blocking find_job_by_issue")?
+    }
+
+    /// Advance a claimed job's `state`/`stage`/`updated_at`.
+    pub async fn set_job_state(
+        &self,
+        job_id: &str,
+        state: &str,
+        stage: &str,
+        updated_at: &str,
+    ) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let (job_id, state, stage, updated_at) = (
+            job_id.to_string(),
+            state.to_string(),
+            stage.to_string(),
+            updated_at.to_string(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n = conn
+                .execute(
+                    "UPDATE jobs SET state=?2, stage=?3, updated_at=?4 WHERE job_id=?1",
+                    params![job_id, state, stage, updated_at],
+                )
+                .with_context(|| format!("set_job_state {job_id}"))?;
+            anyhow::ensure!(n == 1, "set_job_state: job {job_id} not found");
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking set_job_state")?
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The
@@ -325,15 +452,35 @@ impl StateStore {
 ///
 /// v1: workers table only. Future slices append new entries; do not
 /// renumber.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    "CREATE TABLE workers (
-         id            TEXT NOT NULL PRIMARY KEY,
-         last_seen_at  TEXT NOT NULL,
-         last_payload  TEXT NOT NULL,
-         stale         INTEGER NOT NULL DEFAULT 0
-     );",
-)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        "CREATE TABLE workers (
+             id            TEXT NOT NULL PRIMARY KEY,
+             last_seen_at  TEXT NOT NULL,
+             last_payload  TEXT NOT NULL,
+             stale         INTEGER NOT NULL DEFAULT 0
+         );",
+    ),
+    (
+        2,
+        "CREATE TABLE jobs (
+             job_id             TEXT NOT NULL PRIMARY KEY,
+             attempt_id         TEXT NOT NULL,
+             issue_number       INTEGER NOT NULL,
+             state              TEXT NOT NULL,
+             workflow_ref       TEXT NOT NULL,
+             workflow_hash      TEXT NOT NULL,
+             account            TEXT NOT NULL,
+             lane               TEXT NOT NULL,
+             stage              TEXT NOT NULL,
+             workpad_comment_id TEXT NOT NULL,
+             created_at         TEXT NOT NULL,
+             updated_at         TEXT NOT NULL
+         );
+         CREATE INDEX jobs_issue_idx ON jobs(issue_number);",
+    ),
+];
 
 /// Apply any pending migrations against `conn`. Creates the
 /// `schema_version` book-keeping table on first run. Idempotent:

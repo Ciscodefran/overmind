@@ -2,6 +2,7 @@
 
 pub mod amqp;
 pub mod bootstrap;
+pub mod claim;
 pub mod config;
 pub mod daemon;
 pub mod heartbeat;
@@ -13,3 +14,5 @@ pub mod state;
 pub mod submit;
 pub mod tracer;
 pub mod verify;
+pub mod workflow;
+pub mod workpad;

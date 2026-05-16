@@ -97,6 +97,24 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = "./docker/tracer")]
         context: std::path::PathBuf,
     },
+    /// Phase 2a input gate: load+validate+render the repo-owned
+    /// OVERMIND_WORKFLOW.md and create/find the single `## Overmind
+    /// Workpad` comment, recording the Lane Claim — or write the
+    /// Workpad blocked/invalid_workflow and claim nothing.
+    ClaimIssue {
+        /// Issue number whose Workpad to manage.
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        /// Prepared local repo containing OVERMIND_WORKFLOW.md.
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+        /// Account identity to claim. Phase 2a: single account.
+        #[arg(long, value_name = "ACCOUNT", default_value = "default")]
+        account: String,
+        /// Lane identity to claim. Phase 2a: single lane.
+        #[arg(long, value_name = "LANE", default_value = "0")]
+        lane: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -144,6 +162,12 @@ fn main() -> ExitCode {
         }) => run_bootstrap_worker(&cli.config, &worker_id, ssh_identity.as_deref()),
         Some(Commands::ResetNfsMarker) => run_reset_nfs_marker(&cli.config),
         Some(Commands::BuildTracer { context }) => run_build_tracer(&cli.config, &context),
+        Some(Commands::ClaimIssue {
+            issue_number,
+            repo_path,
+            account,
+            lane,
+        }) => run_claim_issue(&cli.config, issue_number, &repo_path, &account, &lane),
     }
 }
 
@@ -495,4 +519,102 @@ fn run_reset_nfs_marker(config_path: &std::path::Path) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn run_claim_issue(
+    config_path: &std::path::Path,
+    issue_number: u64,
+    repo_path: &std::path::Path,
+    account: &str,
+    lane: &str,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    // Resolve the gh-backed identity synchronously BEFORE the runtime —
+    // these shell out to `gh` (blocking) and need no async, mirroring
+    // how every other verb loads config before `block_on`. This keeps
+    // no blocking subprocess on the current-thread runtime.
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    // Reuse the slug the store already resolved (no second `gh repo
+    // view`); `from_repo_path` already hard-failed if it was bad.
+    let repo_slug = store.slug().to_string();
+    let default_branch = repo_default_branch(repo_path);
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let req = overmind::claim::ClaimRequest {
+            repo_path: repo_path.to_path_buf(),
+            repo_slug,
+            default_branch,
+            issue_number,
+            account: account.to_string(),
+            lane: lane.to_string(),
+        };
+        match overmind::claim::claim_issue(&req, &store, &state).await {
+            Ok(overmind::claim::ClaimOutcome::Claimed { job_id, comment_id }) => {
+                println!("claimed issue {issue_number}: job {job_id} (workpad {comment_id})");
+                ExitCode::SUCCESS
+            }
+            Ok(overmind::claim::ClaimOutcome::Blocked { reason }) => {
+                // Not an error: the gate correctly refused and wrote the
+                // Workpad. Loud on stdout; exit 0 (no silent fallback).
+                println!("blocked issue {issue_number}: {reason} (see Overmind Workpad)");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: claim-issue infrastructure failure: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+/// Default branch from `gh repo view`; falls back to "main".
+fn repo_default_branch(repo_path: &std::path::Path) -> String {
+    std::process::Command::new("gh")
+        .args([
+            "repo",
+            "view",
+            "--json",
+            "defaultBranchRef",
+            "-q",
+            ".defaultBranchRef.name",
+        ])
+        .current_dir(repo_path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string())
 }

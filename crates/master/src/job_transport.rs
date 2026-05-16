@@ -31,6 +31,10 @@ fn now_unix_secs() -> u64 {
 /// and the correlation-id/ACK/timeout select loop. `job.job_id` is the
 /// correlation id and the reply-queue key. Behavior is identical to the
 /// pre-Issue-28 inline flow in `submit.rs`.
+///
+/// Connects internally (one-shot submit, no shared client); the worker
+/// seam in this module instead takes `&AmqpClient` because the worker
+/// daemon connects once and reuses it for its whole lifetime.
 pub async fn submit_and_await(
     amqp_url: &str,
     worker_id: &str,

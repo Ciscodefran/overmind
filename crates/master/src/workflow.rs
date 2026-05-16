@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The only Workflow Manifest version Phase 2a supports.
@@ -284,8 +285,6 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
     }
     Ok(())
 }
-
-use std::collections::BTreeMap;
 
 /// The closed set of variables a Stage Spec template may reference.
 /// An unknown `{{ key }}` is a `Template` error (fail closed).
@@ -642,6 +641,7 @@ mod render_tests {
             substitute("café — über {{a}} 日本語 🚀", &map).unwrap(),
             "café — über X 日本語 🚀"
         );
+        assert!(substitute("{{}}", &map).is_err(), "empty key is unknown -> fail closed");
         assert!(substitute("{{ a ", &map).is_err(), "unbalanced");
     }
 }

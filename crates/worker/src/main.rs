@@ -6,6 +6,7 @@ use std::process::ExitCode;
 mod docker;
 mod execution;
 mod heartbeat;
+mod nfs_execution;
 mod runtime;
 
 #[derive(Debug, Parser)]

@@ -290,7 +290,11 @@ mod load_tests {
             }
             other => panic!("expected Schema, got {other:?}"),
         }
-        assert_eq!(err.offending_field(), "frontmatter");
+        assert!(
+            err.offending_field().contains("frontmatter"),
+            "offending names the frontmatter: {}",
+            err.offending_field()
+        );
     }
 
     #[test]
@@ -437,7 +441,9 @@ impl WorkflowError {
             | WorkflowError::Io { path, .. }
             | WorkflowError::NoFrontmatter { path }
             | WorkflowError::UnsupportedShape { path, .. } => path.display().to_string(),
-            WorkflowError::Schema { .. } => "frontmatter".to_string(),
+            WorkflowError::Schema { path, .. } => {
+                format!("{} (frontmatter)", path.display())
+            }
             WorkflowError::Template { field, .. } => field.clone(),
         }
     }
@@ -522,6 +528,11 @@ pub fn snapshot_hash(raw: &[u8]) -> String {
 
 /// Return the YAML between a leading `---\n` line and the next `\n---\n`
 /// (or trailing `\n---`) line, or `None` if there is no such block.
+///
+/// Takes the *first* closing fence. Phase 2a's frozen v1 schema
+/// (`version` + `stages`) cannot contain a body line that is exactly
+/// `---`, so this is unambiguous here; revisit if the schema ever
+/// admits free-form multi-line string values.
 pub fn split_frontmatter(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("---\n")?;
     if let Some(end) = rest.find("\n---\n") {
@@ -757,14 +768,31 @@ mod render_tests {
     }
 
     #[test]
-    fn substitute_handles_spacing_and_repeats() {
+    fn render_preserves_multibyte_template() {
+        let lw = loaded(manifest_with("Café plan — issue {{ issue_number }} 日本語 🚀"));
+        let r = render(&lw, &vars()).expect("renders");
+        assert_eq!(
+            r.stages[0].rendered.as_deref(),
+            Some("Café plan — issue 45 日本語 🚀")
+        );
+    }
+
+    #[test]
+    fn substitute_is_utf8_safe_and_handles_spacing() {
         let mut map = std::collections::BTreeMap::new();
         map.insert("a", "X".to_string());
         assert_eq!(
-            substitute("{{a}}-{{ a }}-{{  a  }}", &map, "f").unwrap(),
+            substitute("{{a}}-{{ a }}-{{  a  }}", &map).unwrap(),
             "X-X-X"
         );
-        assert_eq!(substitute("no vars", &map, "f").unwrap(), "no vars");
+        assert_eq!(substitute("no vars", &map).unwrap(), "no vars");
+        // Regression: multibyte text before/around the placeholder must
+        // survive verbatim (no byte-as-char corruption / boundary panic).
+        assert_eq!(
+            substitute("café — über {{a}} 日本語 🚀", &map).unwrap(),
+            "café — über X 日本語 🚀"
+        );
+        assert!(substitute("{{ a ", &map).is_err(), "unbalanced");
     }
 }
 ```
@@ -827,38 +855,35 @@ pub struct RenderedWorkflow {
 }
 
 /// Substitute `{{ key }}` (any internal spacing) from `map`. Unknown
-/// key or an unbalanced `{{` → `Err(detail)`. `field` is only used to
-/// label errors by the caller.
+/// key or an unbalanced `{{` → `Err(detail)`. UTF-8-safe: all slicing
+/// is on the ASCII `{{`/`}}` byte offsets returned by `str::find`
+/// (always char boundaries) and copying is by `&str`, never
+/// byte-as-char — multibyte template text survives verbatim.
 pub fn substitute(
     input: &str,
     map: &BTreeMap<&'static str, String>,
-    field: &str,
 ) -> Result<String, String> {
-    let _ = field;
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            let close = input[i + 2..]
-                .find("}}")
-                .ok_or_else(|| "unbalanced `{{` (no closing `}}`)".to_string())?;
-            let key = input[i + 2..i + 2 + close].trim();
-            match map.get(key) {
-                Some(v) => out.push_str(v),
-                None => {
-                    return Err(format!(
-                        "unknown placeholder `{{{{ {key} }}}}` (known: {:?})",
-                        map.keys().collect::<Vec<_>>()
-                    ))
-                }
+    let mut rest = input;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let close = after
+            .find("}}")
+            .ok_or_else(|| "unbalanced `{{` (no closing `}}`)".to_string())?;
+        let key = after[..close].trim();
+        match map.get(key) {
+            Some(v) => out.push_str(v),
+            None => {
+                return Err(format!(
+                    "unknown placeholder `{{{{ {key} }}}}` (known: {:?})",
+                    map.keys().collect::<Vec<_>>()
+                ))
             }
-            i = i + 2 + close + 2;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
         }
+        rest = &after[close + 2..];
     }
+    out.push_str(rest);
     Ok(out)
 }
 
@@ -881,7 +906,7 @@ pub fn render(
         let rendered = match raw {
             Some(template) => {
                 let field = format!("stages[{idx}].{}.{kind}", s.id);
-                let r = substitute(template, &map, &field).map_err(|detail| {
+                let r = substitute(template, &map).map_err(|detail| {
                     WorkflowError::Template {
                         path: PathBuf::new(),
                         field,
@@ -906,7 +931,7 @@ pub fn render(
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib workflow::render_tests 2>&1 | tail -20`
-Expected: PASS — all 4 `render_tests` green.
+Expected: PASS — all 5 `render_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
@@ -1021,6 +1046,27 @@ mod workpad_tests {
         assert!(body.contains("invalid_workflow"));
     }
 
+    #[test]
+    fn json_block_survives_a_fenced_snippet_in_a_string_value() {
+        // Regression (review M2): a string value containing a newline
+        // + ``` must not let extract_json_block stop early. Compact
+        // single-line JSON guarantees the only `\n```` is the closing
+        // fence.
+        let mut c = claim();
+        c.state = WorkpadState::Blocked;
+        c.blocked = Some(BlockedInfo {
+            reason: "invalid_workflow".into(),
+            offending: "OVERMIND_WORKFLOW.md (frontmatter)".into(),
+            human_action: "Fix it, e.g.:\n```yaml\nversion: 1\n```\nthen retry.".into(),
+        });
+        let body = render_workpad_body(&c);
+        let json = extract_json_block(&body).expect("json block present");
+        let v: serde_json::Value =
+            serde_json::from_str(&json).expect("still valid json despite the fence");
+        assert_eq!(v["reason"], "invalid_workflow");
+        assert!(v["human_action"].as_str().unwrap().contains("```yaml"));
+    }
+
     #[tokio::test]
     async fn fake_store_is_find_or_create_idempotent() {
         let store = FakeWorkpadStore::new();
@@ -1096,6 +1142,9 @@ pub struct BlockedInfo {
 }
 
 /// Everything the Workpad records at the claim/blocked boundary.
+///
+/// NB: no `#[serde(deny_unknown_fields)]` here — it is incompatible
+/// with the `#[serde(flatten)]` on `blocked` and will fail to compile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkpadClaim {
     pub job_id: String,
@@ -1123,7 +1172,13 @@ fn de_state<'de, D: serde::Deserializer<'de>>(de: D) -> Result<WorkpadState, D::
 /// Render the canonical Workpad comment body: the exact heading, a one
 /// line human summary, then the fenced ```json machine source of truth.
 pub fn render_workpad_body(c: &WorkpadClaim) -> String {
-    let json = serde_json::to_string_pretty(c).expect("WorkpadClaim is always serializable");
+    // Compact (single-line) on purpose: a pretty-printed value that
+    // itself contains a newline + ```` ``` ```` (e.g. a human_action
+    // echoing a fenced snippet) would let `extract_json_block` stop at
+    // a false terminator. With one line, the only `\n``` ` is the true
+    // closing fence. This is the machine source of truth all later
+    // Phase 2a slices (#42 reconcile, #51 dup-dispatch) parse.
+    let json = serde_json::to_string(c).expect("WorkpadClaim is always serializable");
     let summary = match &c.blocked {
         Some(b) => format!(
             "**State:** `{}` — reason `{}` ({}). Action: {}",
@@ -1248,14 +1303,26 @@ impl WorkpadStore for GhWorkpadStore {
             ];
             let stdout = GhWorkpadStore::gh_json(&args)?;
             let text = String::from_utf8_lossy(&stdout);
+            let mut found: Vec<WorkpadComment> = Vec::new();
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 let v: serde_json::Value =
                     serde_json::from_str(line).context("parsing gh comment json")?;
                 let id = v["id"].to_string().trim_matches('"').to_string();
                 let body = v["body"].as_str().unwrap_or_default().to_string();
-                return Ok(Some(WorkpadComment { id, body }));
+                found.push(WorkpadComment { id, body });
             }
-            Ok(None)
+            match found.len() {
+                0 => Ok(None),
+                1 => Ok(Some(found.pop().expect("len==1"))),
+                // "Exactly one Workpad" is an invariant, not an
+                // assumption. Duplicates (a crash mid-create, a manual
+                // paste, a race) must be loud — infra Err → exit 1 with
+                // the ids so a human can clean up. Never silently pick.
+                n => anyhow::bail!(
+                    "Overmind Workpad invariant violated: {n} `## Overmind Workpad` comments on issue {issue} (ids {:?}); manual cleanup required",
+                    found.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+                ),
+            }
         })
         .await
         .context("spawn_blocking gh find")?
@@ -1365,7 +1432,7 @@ impl WorkpadStore for FakeWorkpadStore {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib workpad::workpad_tests 2>&1 | tail -20`
-Expected: PASS — all 4 `workpad_tests` green.
+Expected: PASS — all 5 `workpad_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
@@ -2129,6 +2196,19 @@ fn run_claim_issue(
         }
     };
     init_tracing();
+    // Resolve the gh-backed identity synchronously BEFORE the runtime —
+    // these shell out to `gh` (blocking) and need no async, mirroring
+    // how every other verb loads config before `block_on`. This keeps
+    // no blocking subprocess on the current-thread runtime.
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let repo_slug = store_repo_slug(repo_path);
+    let default_branch = repo_default_branch(repo_path);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -2140,16 +2220,6 @@ fn run_claim_issue(
         }
     };
     rt.block_on(async move {
-        let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
-                return ExitCode::from(1);
-            }
-        };
-        // Derive owner/name + default branch from the same gh context.
-        let repo_slug = store_repo_slug(repo_path);
-        let default_branch = repo_default_branch(repo_path);
         let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
             Ok(s) => s,
             Err(e) => {
@@ -2278,29 +2348,39 @@ trap 'rm -rf "$WORK"' EXIT
 # Fake `gh`: `repo view` returns a slug/branch; `api` records the
 # Workpad to a file and echoes a comment id. Put it first on PATH.
 mkdir -p "$WORK/bin"
+export OVERMIND_WP_FILE="$WORK/workpad.md"
+export OVERMIND_GH_LOG="$WORK/gh_calls.log"
+: > "$OVERMIND_GH_LOG"
 cat > "$WORK/bin/gh" <<'GH'
 #!/usr/bin/env bash
 set -euo pipefail
+echo "gh $*" >> "$OVERMIND_GH_LOG"
 if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   if [[ "$*" == *defaultBranchRef* ]]; then echo "main"; else echo "Ciscodefran/overmind"; fi
   exit 0
 fi
 if [[ "${1:-}" == "api" ]]; then
-  # find (GET): no existing Workpad -> empty. create (POST)/update(PATCH):
-  # capture the @file body and echo a fixed id.
+  # create (POST)/update (PATCH): capture the @file body, echo a fixed id.
   if [[ "$*" == *"--method POST"* || "$*" == *"--method PATCH"* ]]; then
     for a in "$@"; do
       if [[ "$a" == body=@* ]]; then cp "${a#body=@}" "$OVERMIND_WP_FILE"; fi
     done
     echo "1001"; exit 0
   fi
-  exit 0   # GET find: empty stdout = no Workpad yet
+  # find (GET): emit one compact NDJSON line iff a Workpad exists, so
+  # the find-or-update path is genuinely exercised (review MI4).
+  if [[ -s "$OVERMIND_WP_FILE" ]]; then
+    python3 - "$OVERMIND_WP_FILE" <<'PY'
+import json, sys
+print(json.dumps({"id": 1001, "body": open(sys.argv[1]).read()}))
+PY
+  fi
+  exit 0
 fi
 exit 0
 GH
 chmod +x "$WORK/bin/gh"
 export PATH="$WORK/bin:$PATH"
-export OVERMIND_WP_FILE="$WORK/workpad.md"
 
 # Minimal valid master config (sqlite state DB in the work dir).
 CFG="$WORK/config.yaml"
@@ -2340,6 +2420,18 @@ grep -q '"state": "blocked"' "$OVERMIND_WP_FILE" || fail "Workpad not blocked"
 grep -q '"reason": "invalid_workflow"' "$OVERMIND_WP_FILE" || fail "missing reason code"
 ok "missing workflow -> blocked/invalid_workflow, no claim"
 
+# --- Case 3: re-running the claim updates the ONE Workpad (no dup) ---
+: > "$OVERMIND_WP_FILE"
+: > "$OVERMIND_GH_LOG"
+"$BIN" --config "$CFG" claim-issue 77 --repo-path "$REPO_OK" >/dev/null
+"$BIN" --config "$CFG" claim-issue 77 --repo-path "$REPO_OK" >/dev/null
+grep -q -- "--method POST" "$OVERMIND_GH_LOG" || fail "first run should create (POST)"
+grep -q -- "--method PATCH" "$OVERMIND_GH_LOG" || fail "second run should update (PATCH)"
+test "$(grep -c -- '--method POST' "$OVERMIND_GH_LOG")" -eq 1 \
+  || fail "more than one POST = duplicate Workpad"
+grep -q '"state": "claimed"' "$OVERMIND_WP_FILE" || fail "not claimed after re-run"
+ok "re-run updates the single Workpad (1 POST then PATCH, no duplicate)"
+
 echo "[slice45_e2e] ALL OK"
 ```
 
@@ -2349,7 +2441,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (or commit the sweep with the standard footer); clippy is clean. The likeliest finding is an unused import — remove it and re-run until clean.
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS, including the new `workflow::load_tests` (8), `workflow::render_tests` (4), `workpad::workpad_tests` (4), `claim::claim_tests` (4), and `tests/jobs_state.rs` (4), plus the full pre-existing suite (regression preserved).
+Expected: all tests PASS, including the new `workflow::load_tests` (8), `workflow::render_tests` (5), `workpad::workpad_tests` (5), `claim::claim_tests` (4), and `tests/jobs_state.rs` (4), plus the full pre-existing suite (regression preserved).
 
 - [ ] **Step 7: Run the opt-in functional smoke**
 
@@ -2407,7 +2499,7 @@ Phase 2a input gate + Lane Claim boundary:
 ## Verification
 - `cargo fmt --all` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — all pass (24 new tests; pre-existing suite green)
+- `cargo test --workspace` — all pass (26 new tests; pre-existing suite green)
 - Functional smoke: `OVERMIND_E2E=1 bash scripts/test/slice45_e2e.sh`
   — `[slice45_e2e] ALL OK` (valid → `claimed`; missing →
   `blocked`/`invalid_workflow`, no claim)
@@ -2439,3 +2531,20 @@ EOF
 **2. Placeholder scan:** No "TBD"/"handle errors"/"similar to"/"write tests for the above". Every code step contains complete code; every run step has an exact command and expected output.
 
 **3. Type consistency:** `WorkflowManifest{version:u32,stages:Vec<StageSpec>}`, `StageSpec{id,runner:Runner,prompt_template:Option<String>,command:Option<String>,skills:Vec<String>}`, `LoadedWorkflow{manifest,raw:Vec<u8>,hash:String}`, `RenderVars{issue_number:u64,repo,default_branch,job_id,attempt_id,workflow_hash,branch_name}`, `RenderedWorkflow{stages:Vec<RenderedStage>}`, `WorkflowError::{Missing,Io,NoFrontmatter,Schema,UnsupportedShape,Template}` with `reason_code()/offending_field()/detail()/human_action()`, `WorkpadState` (8) `.as_str()`, `WorkpadClaim`/`BlockedInfo`, `WorkpadComment{id:String,body:String}`, `WorkpadStore::{find,create,update}`, `JobRow` (12 fields; `issue_number:i64`), `StateStore::{claim_job,find_job_by_issue,set_job_state}`, `ClaimRequest{repo_path,repo_slug,default_branch,issue_number:u64,account,lane}`, `ClaimOutcome::{Claimed{job_id,comment_id},Blocked{reason}}`, `claim_issue(&ClaimRequest,&dyn WorkpadStore,&StateStore)`. Names/signatures are consistent across Tasks 1–7 and across the `main.rs` call site (`issue_number:u64`, `ClaimRequest` fields match). `issue_number` is `u64` at the API/Workpad layer and stored as `i64` in SQLite (`as i64` at the single `claim_job` call), matching rusqlite's integer affinity and the existing schema style.
+
+---
+
+## Post-review fixes (review step, 2026-05-17)
+
+Adversarial plan review returned `REVISE (1 blocker, 4 majors)`. All findings applied to this plan before execution:
+
+- **B1+M1 (blocker):** `substitute()` rewritten char-safe (`str::find` on ASCII `{{`/`}}`, `&str` copy — never `byte as char`); dead `field` param dropped. Added `render_preserves_multibyte_template` + a multibyte/unbalanced case to `substitute_is_utf8_safe_and_handles_spacing` so the red→green cycle protects the UTF-8 contract.
+- **M2:** Canonical Workpad JSON is now compact single-line (`serde_json::to_string`), so a string value containing a fenced block can no longer truncate `extract_json_block`. Added `json_block_survives_a_fenced_snippet_in_a_string_value`.
+- **M3:** `GhWorkpadStore::from_repo_path`, `store_repo_slug`, `repo_default_branch` resolved synchronously *before* the tokio runtime in `run_claim_issue` (no blocking subprocess on the current-thread runtime; matches the load-before-`block_on` convention).
+- **M4:** `GhWorkpadStore::find` collects all matches; ≥2 `## Overmind Workpad` comments is a loud infra `Err` (exit 1 + ids), not a silent first-match — the "exactly one" invariant is enforced, not assumed.
+- **MI2:** `split_frontmatter` doc notes first-fence behavior under the frozen v1 schema.
+- **MI3:** `WorkflowError::Schema` `offending_field()` now names the file too (`<path> (frontmatter)`); test asserts `.contains("frontmatter")`.
+- **MI4:** e2e fake `gh` persists the Workpad and serves it on find; added Case 3 (re-run = 1 POST then PATCH, no duplicate).
+- Test-count expectations updated: `render_tests` 5, `workpad_tests` 5; 26 new tests total.
+
+All review-confirmed correct (codebase anchors/line numbers, serde `flatten`+`Option` round-trip, `Runner` lowercase deserialize, `gh api` POST/PATCH/`--paginate --jq` semantics, migration `execute_batch` multi-statement, exit-code scheme, YAGNI cut vs the PRD durable-state list) — kept as-is.

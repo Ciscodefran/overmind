@@ -54,7 +54,7 @@ fn run_migrations_creates_v1_schema_and_records_version() {
         )
         .unwrap();
     assert_eq!(version, 2); // v2 (jobs table) added in Issue 45
-    // workers table exists with expected columns
+                            // workers table exists with expected columns
     let mut cols = conn
         .prepare("SELECT name FROM pragma_table_info('workers') ORDER BY cid")
         .unwrap();

@@ -151,7 +151,14 @@ impl GhWorkpadStore {
     /// `gh repo view`. This is the only place repo identity is derived.
     pub fn from_repo_path(repo_path: &std::path::Path) -> Result<Self> {
         let out = std::process::Command::new("gh")
-            .args(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
+            .args([
+                "repo",
+                "view",
+                "--json",
+                "nameWithOwner",
+                "-q",
+                ".nameWithOwner",
+            ])
             .current_dir(repo_path)
             .output()
             .context("running `gh repo view` (is gh installed and authenticated?)")?;
@@ -440,7 +447,10 @@ mod workpad_tests {
     async fn fake_store_is_find_or_create_idempotent() {
         let store = FakeWorkpadStore::new();
         assert!(store.find(45).await.unwrap().is_none());
-        let c = store.create(45, "## Overmind Workpad\nfirst").await.unwrap();
+        let c = store
+            .create(45, "## Overmind Workpad\nfirst")
+            .await
+            .unwrap();
         let found = store.find(45).await.unwrap().expect("now present");
         assert_eq!(found.id, c.id);
         store

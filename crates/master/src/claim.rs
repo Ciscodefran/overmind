@@ -128,8 +128,7 @@ pub async fn claim_issue(
     let loaded = match workflow::load(&workflow_path) {
         Ok(l) => l,
         Err(WorkflowError::Io { path, source }) => {
-            return Err(anyhow::Error::new(source)
-                .context(format!("reading {}", path.display())))
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
         }
         Err(e) => return block_invalid_workflow(store, req, &e).await,
     };

@@ -59,7 +59,10 @@ async fn duplicate_job_id_is_rejected() {
     let store = StateStore::open(&url).await.expect("open");
     store.claim_job(&sample(45, "job-a")).await.unwrap();
     let err = store.claim_job(&sample(45, "job-a")).await;
-    assert!(err.is_err(), "job_id is the primary key — re-claim must fail");
+    assert!(
+        err.is_err(),
+        "job_id is the primary key — re-claim must fail"
+    );
 }
 
 #[tokio::test]

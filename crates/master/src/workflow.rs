@@ -76,12 +76,29 @@ pub struct LoadedWorkflow {
 /// `StoreError` style (no `thiserror`).
 #[derive(Debug)]
 pub enum WorkflowError {
-    Missing { path: PathBuf },
-    Io { path: PathBuf, source: std::io::Error },
-    NoFrontmatter { path: PathBuf },
-    Schema { path: PathBuf, detail: String },
-    UnsupportedShape { path: PathBuf, detail: String },
-    Template { path: PathBuf, field: String, detail: String },
+    Missing {
+        path: PathBuf,
+    },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    NoFrontmatter {
+        path: PathBuf,
+    },
+    Schema {
+        path: PathBuf,
+        detail: String,
+    },
+    UnsupportedShape {
+        path: PathBuf,
+        detail: String,
+    },
+    Template {
+        path: PathBuf,
+        field: String,
+        detail: String,
+    },
 }
 
 impl WorkflowError {
@@ -138,8 +155,7 @@ impl WorkflowError {
                 "Fix file permissions/encoding on OVERMIND_WORKFLOW.md.".to_string()
             }
             WorkflowError::NoFrontmatter { .. } => {
-                "Wrap the workflow in a leading `---` ... `---` YAML frontmatter block."
-                    .to_string()
+                "Wrap the workflow in a leading `---` ... `---` YAML frontmatter block.".to_string()
             }
             WorkflowError::Schema { .. } => {
                 "Fix the OVERMIND_WORKFLOW.md frontmatter to match the Stage Spec schema."
@@ -336,10 +352,7 @@ pub struct RenderedWorkflow {
 /// is on the ASCII `{{`/`}}` byte offsets returned by `str::find`
 /// (always char boundaries) and copying is by `&str`, never
 /// byte-as-char — multibyte template text survives verbatim.
-pub fn substitute(
-    input: &str,
-    map: &BTreeMap<&'static str, String>,
-) -> Result<String, String> {
+pub fn substitute(input: &str, map: &BTreeMap<&'static str, String>) -> Result<String, String> {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(open) = rest.find("{{") {
@@ -383,12 +396,10 @@ pub fn render(
         let rendered = match raw {
             Some(template) => {
                 let field = format!("stages[{idx}].{}.{kind}", s.id);
-                let r = substitute(template, &map).map_err(|detail| {
-                    WorkflowError::Template {
-                        path: PathBuf::new(),
-                        field,
-                        detail,
-                    }
+                let r = substitute(template, &map).map_err(|detail| WorkflowError::Template {
+                    path: PathBuf::new(),
+                    field,
+                    detail,
                 })?;
                 Some(r)
             }
@@ -442,8 +453,8 @@ mod load_tests {
 
     #[test]
     fn load_missing_file_is_missing_variant() {
-        let err = load(std::path::Path::new("/no/such/OVERMIND_WORKFLOW.md"))
-            .expect_err("missing file");
+        let err =
+            load(std::path::Path::new("/no/such/OVERMIND_WORKFLOW.md")).expect_err("missing file");
         assert!(matches!(err, WorkflowError::Missing { .. }));
         assert_eq!(err.reason_code(), "invalid_workflow");
         assert!(err.human_action().to_lowercase().contains("add"));
@@ -459,9 +470,7 @@ mod load_tests {
 
     #[test]
     fn load_unknown_field_is_schema_error_naming_the_field() {
-        let f = write_tmp(
-            "---\nversion: 1\nstages: []\nbogus: 1\n---\n",
-        );
+        let f = write_tmp("---\nversion: 1\nstages: []\nbogus: 1\n---\n");
         let err = load(f.path()).expect_err("unknown field");
         match &err {
             WorkflowError::Schema { detail, .. } => {
@@ -484,9 +493,7 @@ mod load_tests {
         );
         let err = load(f.path()).expect_err("wrong shape");
         assert!(matches!(err, WorkflowError::UnsupportedShape { .. }));
-        assert!(err
-            .detail()
-            .contains("plan -> execute -> verify"));
+        assert!(err.detail().contains("plan -> execute -> verify"));
     }
 
     #[test]
@@ -618,7 +625,9 @@ mod render_tests {
 
     #[test]
     fn render_preserves_multibyte_template() {
-        let lw = loaded(manifest_with("Café plan — issue {{ issue_number }} 日本語 🚀"));
+        let lw = loaded(manifest_with(
+            "Café plan — issue {{ issue_number }} 日本語 🚀",
+        ));
         let r = render(&lw, &vars()).expect("renders");
         assert_eq!(
             r.stages[0].rendered.as_deref(),
@@ -641,7 +650,10 @@ mod render_tests {
             substitute("café — über {{a}} 日本語 🚀", &map).unwrap(),
             "café — über X 日本語 🚀"
         );
-        assert!(substitute("{{}}", &map).is_err(), "empty key is unknown -> fail closed");
+        assert!(
+            substitute("{{}}", &map).is_err(),
+            "empty key is unknown -> fail closed"
+        );
         assert!(substitute("{{ a ", &map).is_err(), "unbalanced");
     }
 }

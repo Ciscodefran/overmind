@@ -62,7 +62,7 @@ impl WorkerRuntime {
                                 JobDelivery::Job { job, reply } => {
                                     let sink = WatchLaneSink(&lanes_tx);
                                     let output = JobExecutor::new(&spawner, worker_id)
-                                        .execute(job, &sink)
+                                        .execute(*job, &sink)
                                         .await;
                                     reply.reply_and_ack(&output.result).await;
                                 }

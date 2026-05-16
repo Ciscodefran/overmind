@@ -152,7 +152,7 @@ pub struct WorkerJobChannel {
 /// One stream poll result from [`WorkerJobChannel::recv`]. Mirrors the
 /// pre-Issue-28 `consumer.next()` match arms.
 pub enum WorkerRecv {
-    Delivery(IncomingDelivery),
+    Delivery(Box<IncomingDelivery>),
     Ended,
     Error(String),
 }
@@ -170,7 +170,10 @@ pub struct IncomingDelivery {
 /// already logged + ACKed a poison / missing-reply-to message (no reply
 /// is owed); the runtime simply moves on — exactly as before.
 pub enum JobDelivery {
-    Job { job: Job, reply: ReplyHandle },
+    Job {
+        job: Box<Job>,
+        reply: Box<ReplyHandle>,
+    },
     HandledInternally,
 }
 
@@ -216,10 +219,10 @@ impl WorkerJobChannel {
     /// runtime's `tokio::select!` against the shutdown signal.
     pub async fn recv(&mut self) -> WorkerRecv {
         match self.consumer.next().await {
-            Some(Ok(delivery)) => WorkerRecv::Delivery(IncomingDelivery {
+            Some(Ok(delivery)) => WorkerRecv::Delivery(Box::new(IncomingDelivery {
                 channel: self.channel.clone(),
                 delivery,
-            }),
+            })),
             Some(Err(e)) => WorkerRecv::Error(e.to_string()),
             None => WorkerRecv::Ended,
         }
@@ -261,13 +264,13 @@ impl IncomingDelivery {
             .unwrap_or_else(|| job.job_id.clone());
 
         JobDelivery::Job {
-            job,
-            reply: ReplyHandle {
+            job: Box::new(job),
+            reply: Box::new(ReplyHandle {
                 channel: self.channel,
                 delivery: self.delivery,
                 reply_to,
                 correlation_id,
-            },
+            }),
         }
     }
 }

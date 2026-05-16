@@ -2428,7 +2428,7 @@ cp "$ROOT/docs/examples/OVERMIND_WORKFLOW.md" "$REPO_OK/OVERMIND_WORKFLOW.md"
 : > "$OVERMIND_WP_FILE"
 OUT="$("$BIN" --config "$CFG" claim-issue 45 --repo-path "$REPO_OK" --account a1 --lane 0)"
 echo "$OUT" | grep -q "claimed issue 45" || fail "expected claimed, got: $OUT"
-grep -q '"state": "claimed"' "$OVERMIND_WP_FILE" || fail "Workpad not claimed: $(cat "$OVERMIND_WP_FILE")"
+grep -Eq '"state":[[:space:]]*"claimed"' "$OVERMIND_WP_FILE" || fail "Workpad not claimed: $(cat "$OVERMIND_WP_FILE")"
 head -1 "$OVERMIND_WP_FILE" | grep -qx "## Overmind Workpad" || fail "missing heading"
 ok "valid workflow -> claimed + Workpad json state=claimed"
 
@@ -2438,8 +2438,8 @@ mkdir -p "$REPO_BAD"   # no OVERMIND_WORKFLOW.md
 : > "$OVERMIND_WP_FILE"
 OUT="$("$BIN" --config "$CFG" claim-issue 99 --repo-path "$REPO_BAD")"
 echo "$OUT" | grep -q "blocked issue 99: invalid_workflow" || fail "expected blocked, got: $OUT"
-grep -q '"state": "blocked"' "$OVERMIND_WP_FILE" || fail "Workpad not blocked"
-grep -q '"reason": "invalid_workflow"' "$OVERMIND_WP_FILE" || fail "missing reason code"
+grep -Eq '"state":[[:space:]]*"blocked"' "$OVERMIND_WP_FILE" || fail "Workpad not blocked"
+grep -Eq '"reason":[[:space:]]*"invalid_workflow"' "$OVERMIND_WP_FILE" || fail "missing reason code"
 ok "missing workflow -> blocked/invalid_workflow, no claim"
 
 # --- Case 3: re-running the claim updates the ONE Workpad (no dup) ---
@@ -2451,7 +2451,7 @@ grep -q -- "--method POST" "$OVERMIND_GH_LOG" || fail "first run should create (
 grep -q -- "--method PATCH" "$OVERMIND_GH_LOG" || fail "second run should update (PATCH)"
 test "$(grep -c -- '--method POST' "$OVERMIND_GH_LOG")" -eq 1 \
   || fail "more than one POST = duplicate Workpad"
-grep -q '"state": "claimed"' "$OVERMIND_WP_FILE" || fail "not claimed after re-run"
+grep -Eq '"state":[[:space:]]*"claimed"' "$OVERMIND_WP_FILE" || fail "not claimed after re-run"
 ok "re-run updates the single Workpad (1 POST then PATCH, no duplicate)"
 
 echo "[slice45_e2e] ALL OK"
@@ -2582,3 +2582,7 @@ During subagent-driven execution of Task 6, the implementer found a test/impl in
 - **Minor 2:** restored the explanatory comment above `offending: err.detail()` (the single most surprising line — it documents the execution-discovered defect rationale for future readers).
 - **Minor 3:** added `unreadable_workflow_is_infra_err_not_blocked` — the previously-untested half of #45's load-failure dichotomy (`WorkflowError::Io` → infra `Err`, no Workpad, no claim). `claim_tests` is now 5; 27 new tests total.
 Out-of-scope items the reviewer raised (partial-state if `claim_job` fails after Workpad=`claimed`; `upsert_workpad` TOCTOU) confirmed correctly deferred to #42/#51 per the PRD — no #45 change.
+
+## Execution-discovered plan defect (Task 7 e2e, 2026-05-17)
+
+Task 7 execution found that the M2 fix (canonical Workpad JSON → compact `serde_json::to_string`, so `"state":"claimed"` with no colon-space) was not propagated to `slice45_e2e.sh`'s grep assertions, which still used the pretty form `"state": "claimed"` (colon-space) and therefore never matched. Fixed all four JSON-field assertions to whitespace-agnostic `grep -Eq '"<key>":[[:space:]]*"<val>"'` (matches compact and pretty). Plan corrected above; behavior of the implementation is unchanged.

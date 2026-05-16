@@ -37,7 +37,8 @@ Field typing decisions and their rationale:
 - **`status`** is a typed enum `StageStatus { Success, Pending, Blocked, Failed }` (`#[serde(rename_all="lowercase")]`). State transitions derive **only** from this field plus the reason code — never from a provider, never from natural-language scanning.
 - **The pending/blocked Reason Code is NOT carried in `workpad_update`.** The PRD types `workpad_update` as a generic `{}`. Threading a typed reason code through a free-form generic object is exactly the kind of structural ambiguity adversarial review punishes (two sources of truth; a producer could disagree with itself). **Decision:** the reason code is carried in the dedicated, typed top-level `error` field, which we model as `Option<StageError>` where `StageError { code: ReasonCode, message: String }`. Contract: when `status` is `pending` or `blocked`, `error` MUST be present and `error.code` MUST be a member of that status's canonical Reason Code set; when `status` is `success`, `error` MUST be `null`; when `status` is `failed`, `error` MUST be present (any code; the canonical `failed` code this slice introduces is `invalid_stage_output`). The gate enforces this — a `pending` with `error: null`, or a reason code from the wrong set, is a schema/contract violation → `Failed`/`invalid_stage_output`. `workpad_update` stays a `serde_json::Value` (the PRD's generic `{}`) and is treated as opaque advisory data merged into the human Workpad summary only; it never drives a transition.
 - **`evidence`** is `Vec<String>` (typed: a list of short evidence strings/paths). **`follow_up_requests`** is `Vec<FollowUpRequest>` with the workflow-extensibility shape `{ kind: "blocking"|"non_blocking", title, body, labels: [], blocks_current_job: bool }`. #46 only **parses** these; it does **not** create GitHub issues (that is #43). If any follow-up has `kind == "blocking"` OR `blocks_current_job == true`, the Plan Gate forces `Blocked`/`blocking_dependency_unresolved` even if `status == "success"` — a blocking follow-up is unresolved-dependency by definition.
-- **Absent or schema-invalid `plan.json`** (file missing, not UTF-8, not JSON, unknown top-level field, wrong `stage`, contract violation above) → the gate returns `Failed { code: invalid_stage_output }`. `invalid_stage_output` is a **#46-introduced reason code** (documented in CONTEXT.md and the module). This is the fail-closed default: no artifact ⇒ no transition forward.
+- **All 8 PRD fields are required-present (no `#[serde(default)]`).** A `plan.json` that omits any of the eight fields is schema-invalid. `error: Option<StageError>` is a *required field whose value may be JSON `null`* — a `success` output MUST carry `"error": null`, not an absent key. `evidence` and `follow_up_requests` are required-present (`[]` when empty); `workpad_update` is required-present (`{}` when empty). Unknown top-level fields are rejected (`deny_unknown_fields`). Absent any of the 8 ⇒ schema-invalid ⇒ `Failed(invalid_stage_output)`.
+- **Absent or schema-invalid `plan.json`** (file missing, not UTF-8, not JSON, unknown top-level field, missing any of the 8 required fields, wrong `stage`, contract violation above) → the gate returns `Failed { code: invalid_stage_output }`. `invalid_stage_output` is a **#46-introduced reason code** (documented in CONTEXT.md and the module). This is the fail-closed default: no artifact ⇒ no transition forward.
 - **Natural-language sentinels are FALLBACK-ONLY diagnostics.** If `plan.json` is absent/unparseable, the runner *may* scan `.overmind/logs/plan.log` for a documented sentinel (`OVERMIND_STAGE_BLOCKED:` / `OVERMIND_STAGE_PENDING:`) purely to enrich the `invalid_stage_output` `message` so a human sees *why* the structured artifact never appeared. Sentinels **never** produce `success`/`pending`/`blocked` — the outcome of a missing/invalid artifact is always `Failed`/`invalid_stage_output`. This is asserted by a dedicated test.
 
 Reason Code canonical sets (from PRD #40), modeled as one `ReasonCode` enum with `#[serde(rename_all="snake_case")]` and a `kind()` classifier:
@@ -92,6 +93,8 @@ We are already in an isolated worktree (`.claude/worktrees/issue-46-stage-runner
 Run: `cargo test --workspace 2>&1 | tail -5`
 Expected: all tests PASS — **324 passed, 1 ignored, 0 failed** (the regression baseline this slice must preserve).
 
+Baseline = 324 passed / 1 ignored is the *code* test count; it is unaffected by the plan-doc commit `02bea9c` (docs only). All per-task cumulative counts below are relative to this 324.
+
 ---
 
 ## Task 1: Domain language + module scaffolding
@@ -106,7 +109,7 @@ Land the docs and compile-only scaffolding so later tasks have stable module pat
 
 - [ ] **Step 1: Extend `CONTEXT.md` with the #46 domain language**
 
-In `CONTEXT.md`, the `## Relationships` heading is currently at line 75 and the `**Workpad State**:` block (ending with its `_Avoid_:` line) is immediately above it. Insert the following **between** the `**Workpad State**:` `_Avoid_:` line and the blank line before `## Relationships` (i.e. append these four term blocks to the end of the term list, before `## Relationships`):
+In `CONTEXT.md`, insert the following **between** the `**Workpad State**:` block's `_Avoid_:` line and the `## Relationships` heading (i.e. append these four term blocks to the end of the term list, immediately before `## Relationships`):
 
 ```markdown
 **Stage Output**:
@@ -292,7 +295,7 @@ mod stage_tests {
     }
 
     #[test]
-    fn rejects_non_json_and_non_utf8_friendly_message() {
+    fn rejects_non_json_with_friendly_message() {
         let err = parse_stage_output("not json at all").expect_err("not json");
         assert!(!err.is_empty());
         let err2 = parse_stage_output("{").expect_err("truncated json");
@@ -393,18 +396,44 @@ mod stage_tests {
     }
 
     #[test]
-    fn follow_up_default_labels_and_blocking_kind() {
+    fn follow_up_with_empty_labels_and_blocking_kind() {
+        // `labels` is a required field (no serde default); an empty
+        // follow-up carries `"labels": []` explicitly.
         let s = r#"{"stage":"plan","status":"blocked","summary":"s",
             "evidence":[],"next_action":"n",
             "follow_up_requests":[{"kind":"blocking","title":"dep",
-              "body":"ship #99 first","blocks_current_job":true}],
+              "body":"ship #99 first","labels":[],"blocks_current_job":true}],
             "workpad_update":{},
             "error":{"code":"blocking_dependency_unresolved","message":"dep"}}"#;
         let o = parse_stage_output(s).expect("valid");
         let f = &o.follow_up_requests[0];
         assert_eq!(f.kind, FollowUpKind::Blocking);
         assert!(f.blocks_current_job);
-        assert!(f.labels.is_empty(), "labels default to empty when omitted");
+        assert!(f.labels.is_empty(), "explicit empty labels parse as empty");
+    }
+
+    #[test]
+    fn missing_a_required_field_is_a_parse_error() {
+        // Omitting any of the 8 fields (here `error`) is schema-invalid
+        // — no serde default fills it.
+        let s = r#"{"stage":"plan","status":"success","summary":"s",
+            "evidence":[],"next_action":"n","follow_up_requests":[],
+            "workpad_update":{}}"#;
+        let err = parse_stage_output(s).expect_err("missing error field");
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn follow_up_missing_labels_is_a_parse_error() {
+        // `labels` is required-present on every FollowUpRequest.
+        let s = r#"{"stage":"plan","status":"blocked","summary":"s",
+            "evidence":[],"next_action":"n",
+            "follow_up_requests":[{"kind":"blocking","title":"dep",
+              "body":"ship #99 first","blocks_current_job":true}],
+            "workpad_update":{},
+            "error":{"code":"blocking_dependency_unresolved","message":"dep"}}"#;
+        let err = parse_stage_output(s).expect_err("follow-up missing labels");
+        assert!(!err.is_empty());
     }
 }
 ```
@@ -554,28 +583,28 @@ pub struct FollowUpRequest {
     pub kind: FollowUpKind,
     pub title: String,
     pub body: String,
-    #[serde(default)]
     pub labels: Vec<String>,
     pub blocks_current_job: bool,
 }
 
 /// The canonical Stage Output: exactly the eight PRD #40 fields, no
-/// more (`deny_unknown_fields`). `workpad_update` is the PRD's generic
-/// `{}` kept opaque (advisory only — never drives a transition).
+/// more and no fewer (`deny_unknown_fields`; every field is
+/// required-present — no `#[serde(default)]`). `error` is a required
+/// field whose value may be JSON `null` (a `success` output carries
+/// `"error": null`, not an absent key). `evidence`/`follow_up_requests`
+/// are required-present (`[]` when empty); `workpad_update` is the PRD's
+/// generic `{}` kept opaque (required-present, advisory only — never
+/// drives a transition).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageOutput {
     pub stage: StageId,
     pub status: StageStatus,
     pub summary: String,
-    #[serde(default)]
     pub evidence: Vec<String>,
     pub next_action: String,
-    #[serde(default)]
     pub follow_up_requests: Vec<FollowUpRequest>,
-    #[serde(default)]
     pub workpad_update: serde_json::Value,
-    #[serde(default)]
     pub error: Option<StageError>,
 }
 
@@ -591,12 +620,12 @@ pub fn parse_stage_output(text: &str) -> Result<StageOutput, String> {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib stage::stage_tests 2>&1 | tail -20`
-Expected: PASS — all 8 `stage_tests` green.
+Expected: PASS — all 10 `stage_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **324 + 8 = 332 passed, 1 ignored** (purely additive).
+Expected: all tests PASS — **324 + 10 = 334 passed, 1 ignored** (purely additive).
 
 - [ ] **Step 6: Commit**
 
@@ -814,10 +843,17 @@ Expected: FAIL — `GateOutcome`/`gate_plan` not defined.
 
 - [ ] **Step 3: Implement the pure gate**
 
-Insert into `crates/master/src/plan_gate.rs`, immediately after the module doc-comment (before `#[cfg(test)] mod gate_tests`):
+Insert into `crates/master/src/plan_gate.rs`, immediately after the module doc-comment (before `#[cfg(test)] mod gate_tests`).
+
+**This is the SINGLE canonical module-scope `use crate::stage::...` line for the whole file.** It lists every `crate::stage` name `plan_gate.rs` module-scope code uses across Tasks 3, 4, and 5. Tasks 4 and 5 MUST NOT add a second `use crate::stage::{...}` line (that is `E0252` — a duplicate import collision). `FollowUpKind` is intentionally NOT imported here: `gate_plan` references it via the fully-qualified path `crate::stage::FollowUpKind::Blocking`, which needs no `use`.
+
+To keep this single canonical line valid before Tasks 4/5 land their consumers (`parse_stage_output`/`StageError` are used only by Task 4's runner code), attach an `#[allow(unused_imports)]` to it. This keeps the Task 3 Step 4/5 checkpoints free of unused-import warnings; the allow is harmless once Tasks 4/5 land (clippy is first gated `-D warnings` in Task 6, by which point every name is used — the allow simply makes the intent explicit and order-independent):
 
 ```rust
-use crate::stage::{ReasonCode, ReasonKind, StageId, StageOutput, StageStatus};
+#[allow(unused_imports)] // parse_stage_output/StageError are consumed by Task 4's runner code in this same module.
+use crate::stage::{
+    parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus,
+};
 
 /// The Plan Gate decision. Derived ONLY from the Stage Output's
 /// `status` + Reason Code (and the blocking-follow-up override) and the
@@ -927,7 +963,7 @@ Expected: PASS — all 12 `gate_tests` green.
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **332 + 12 = 344 passed, 1 ignored**.
+Expected: all tests PASS — **334 + 12 = 346 passed, 1 ignored**.
 
 - [ ] **Step 6: Commit**
 
@@ -1063,13 +1099,23 @@ mod runner_tests {
             )
             .await
             .expect("runner ok");
+        // The outcome is fail-closed — NOT pending — even though the
+        // log carried an OVERMIND_STAGE_PENDING sentinel.
         assert_eq!(out.status, StageStatus::Failed);
         let e = out.error.unwrap();
         assert_eq!(e.code, ReasonCode::InvalidStageOutput);
-        // The sentinel text is surfaced in the message for the human.
+        // The message went through the fixed fallback framing, pinning
+        // the sentinel-fallback path (not an incidental substring).
         assert!(
-            e.message.contains("scope unclear") || e.message.contains("OVERMIND_STAGE_PENDING"),
-            "sentinel enriched the diagnostic message: {}",
+            e.message.contains("log sentinel:"),
+            "message used the fixed sentinel-hint framing: {}",
+            e.message
+        );
+        // The sentinel text itself is also surfaced for the human.
+        assert!(
+            e.message.contains("scope unclear")
+                || e.message.contains("OVERMIND_STAGE_PENDING"),
+            "sentinel text enriched the diagnostic message: {}",
             e.message
         );
     }
@@ -1115,6 +1161,24 @@ mod runner_tests {
     }
 
     #[tokio::test]
+    async fn non_utf8_artifact_is_invalid_stage_output() {
+        // AC3 edge: a plan.json that is not valid UTF-8 fails the
+        // runner's read_to_string and yields failed/invalid_stage_output
+        // (never a forward transition).
+        let dir = tempfile::tempdir().unwrap();
+        let stages = dir.path().join(".overmind/stages");
+        std::fs::create_dir_all(&stages).unwrap();
+        std::fs::write(stages.join("plan.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok (the gate fails closed, not the runner)");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
     async fn fake_runner_returns_injected_output() {
         let injected = crate::stage::StageOutput {
             stage: StageId::Plan,
@@ -1143,10 +1207,11 @@ Expected: FAIL — `StageRunner`/`LocalStageRunner`/`FakeStageRunner`/`run_stage
 
 - [ ] **Step 3: Implement the runner seam + production + fake**
 
-Append to `crates/master/src/plan_gate.rs` (after `gate_plan`, before the test modules):
+Append to `crates/master/src/plan_gate.rs` (after `gate_plan`, before the test modules).
+
+**Import note:** the `crate::stage` import was established as the single canonical line in Task 3 Step 3 (`use crate::stage::{parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus};`). Do **not** add a second `use crate::stage::...` line here — that is `E0252`. This task's code uses `parse_stage_output`, `StageError`, `StageOutput`, `StageStatus` (all already imported) plus `crate::stage::StageId`/`crate::stage::ReasonCode` via fully-qualified paths in the `invalid_stage_output` helper. Only add the disjoint `use crate::workflow::{...}` and the std/anyhow imports this task needs, so the exact new import block this task adds is **exactly** these three lines and nothing more:
 
 ```rust
-use crate::stage::{parse_stage_output, StageError, StageOutput, StageStatus};
 use crate::workflow::{RenderedStage, Runner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -1166,6 +1231,11 @@ const SENTINELS: [&str; 3] = [
     "OVERMIND_STAGE_PENDING:",
     "OVERMIND_STAGE_FAILED:",
 ];
+
+/// The fixed framing prefix the fallback sentinel hint is wrapped in.
+/// A test pins this exact string so the fallback-diagnostic path is
+/// asserted, not an incidental substring of the sentinel text.
+const SENTINEL_HINT_FRAMING: &str = "log sentinel: ";
 
 /// The provider-agnostic Stage Runner seam. Executes one rendered Stage
 /// Spec and yields a `StageOutput`. `Err` is reserved for genuine
@@ -1220,7 +1290,7 @@ fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
     let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     let hint = || match sentinel_hint(&log) {
-        Some(s) => format!(" (log sentinel: {s})"),
+        Some(s) => format!(" ({SENTINEL_HINT_FRAMING}{s})"),
         None => String::new(),
     };
     let text = match std::fs::read_to_string(&artifact) {
@@ -1356,12 +1426,12 @@ impl StageRunner for FakeStageRunner {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib plan_gate::runner_tests 2>&1 | tail -20`
-Expected: PASS — all 7 `runner_tests` green.
+Expected: PASS — all 8 `runner_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **344 + 7 = 351 passed, 1 ignored**.
+Expected: all tests PASS — **346 + 8 = 354 passed, 1 ignored**.
 
 - [ ] **Step 6: Commit**
 
@@ -1470,9 +1540,21 @@ mod orchestration_tests {
     }
 
     async fn run(fx: &Fx, runner: &dyn StageRunner) -> GateOutcome {
-        run_plan_stage(46, &fx.repo_path, runner, &fx.store, &fx.state)
-            .await
-            .expect("infra ok")
+        // The slug/branch are what the CLI handler resolves via `gh`
+        // before the runtime; the fake workflow's templates do not
+        // reference {{ repo }}, but we still thread real values so the
+        // call site matches the production signature exactly.
+        run_plan_stage(
+            46,
+            &fx.repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            runner,
+            &fx.store,
+            &fx.state,
+        )
+        .await
+        .expect("infra ok")
     }
 
     async fn workpad_json(fx: &Fx) -> serde_json::Value {
@@ -1578,7 +1660,16 @@ mod orchestration_tests {
         let store = FakeWorkpadStore::new();
         let runner = FakeStageRunner::new(injected(StageStatus::Success, None));
         // Issue 999 was never claimed → a clear Err, no Workpad, no row.
-        let res = run_plan_stage(999, &repo_path, &runner, &store, &state).await;
+        let res = run_plan_stage(
+            999,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
         assert!(res.is_err(), "planning an unclaimed issue must fail loudly");
         assert!(store.find(999).await.unwrap().is_none());
     }
@@ -1592,7 +1683,9 @@ Expected: FAIL — `run_plan_stage` not defined.
 
 - [ ] **Step 3: Implement the orchestration**
 
-Append to `crates/master/src/plan_gate.rs` (after the `FakeStageRunner` impl, before the test modules):
+Append to `crates/master/src/plan_gate.rs` (after the `FakeStageRunner` impl, before the test modules).
+
+**Import note:** the `crate::stage` import was established as the single canonical line in Task 3 Step 3. Do **not** add a second `use crate::stage::...` line here — that is `E0252`. `run_plan_stage`'s module-scope code uses only the already-imported `crate::stage` names plus `crate::state::JobRow` via the fully-qualified path; only add the disjoint `use crate::state::...` / `use crate::workflow::...` / `use crate::workpad::...` imports this task needs. The exact new import block this task adds is **exactly** these three `use` items and nothing more:
 
 ```rust
 use crate::state::StateStore;
@@ -1691,20 +1784,31 @@ async fn write_workpad(
 /// 1. Find the claimed `JobRow` (no row → a clear `Err`; the caller
 ///    maps it to a "no claimed job" exit, never a silent proceed).
 /// 2. Re-load + re-render the Workflow Manifest with `RenderVars`
-///    rebuilt from the row (workflow problems are infra `Err` here —
-///    #45's claim gate already validated the manifest; a regression is
-///    not a Plan-stage outcome).
+///    rebuilt faithfully from the durable `JobRow` plus the resolved
+///    repo slug + default branch the caller passes in (so the plan
+///    stage renders identically to claim time — a `{{ repo }}` template
+///    re-renders to the SAME real slug, never to an empty string).
+///    Workflow problems are infra `Err` here — #45's claim gate already
+///    validated the manifest; a regression is not a Plan-stage outcome.
 /// 3. Transition the Workpad + jobs row to `planning`.
 /// 4. Run the `plan` `RenderedStage` via the injected `StageRunner`.
 /// 5. Apply `gate_plan`; transition the Workpad + jobs row to the
 ///    outcome (`planning`/proceed stays planning; else pending/blocked/
 ///    failed) with the Reason Code.
 ///
+/// `repo` is the GitHub slug the caller already resolved (`gh`
+/// before the runtime, mirroring `run_claim_issue`); `default_branch`
+/// is `repo_default_branch(repo_path)`. They are NOT persisted on the
+/// `JobRow`, so the caller (the `plan-issue` handler) threads them in.
+///
 /// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
 /// (no claimed job, workflow regression, gh/sqlite/io).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_plan_stage(
     issue_number: u64,
     repo_path: &Path,
+    repo: &str,
+    default_branch: &str,
     runner: &dyn StageRunner,
     store: &dyn WorkpadStore,
     state: &StateStore,
@@ -1736,14 +1840,15 @@ pub async fn run_plan_stage(
         }
     };
     let branch_name = format!("overmind/issue-{issue_number}");
+    // Rebuild RenderVars from the durable JobRow + the caller-resolved
+    // slug/branch so the plan stage renders identically to claim time.
+    // A `{{ repo }}` plan template that #45's claim render expanded to
+    // the real slug MUST expand to that SAME slug here — an empty
+    // string would silently corrupt the rendered command, not fail.
     let vars = RenderVars {
         issue_number,
-        repo: String::new(), // repo slug is not needed to render the
-        // Phase 2a templates here; the claim gate already proved the
-        // manifest renders. Kept empty to avoid a second `gh repo view`
-        // (the slug is not persisted on the JobRow). Any template that
-        // referenced {{ repo }} would have failed at claim time.
-        default_branch: String::new(),
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
         job_id: job.job_id.clone(),
         attempt_id: job.attempt_id.clone(),
         workflow_hash: job.workflow_hash.clone(),
@@ -1783,12 +1888,16 @@ pub async fn run_plan_stage(
         .set_job_state(&job.job_id, job_state, "plan", &now())
         .await
         .with_context(|| format!("transitioning job to {job_state}"))?;
+    // `offending` carries the real diagnostic — the runner's
+    // `error.message` (which includes the fallback sentinel hint when
+    // the artifact was absent/unparseable), NOT the opaque summary.
     let reason = outcome.reason().map(|code| {
-        (
-            code,
-            format!("plan.json ({})", output.summary),
-            human_action(&outcome),
-        )
+        let offending = output
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| output.summary.clone());
+        (code, offending, human_action(&outcome))
     });
     write_workpad(store, &job, wp_state, "plan", reason).await?;
 
@@ -1804,7 +1913,7 @@ Expected: PASS — all 6 `orchestration_tests` green.
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **351 + 6 = 357 passed, 1 ignored**.
+Expected: all tests PASS — **354 + 6 = 360 passed, 1 ignored**.
 
 - [ ] **Step 6: Commit**
 
@@ -1896,6 +2005,14 @@ fn run_plan_issue(
             return ExitCode::from(1);
         }
     };
+    // Reuse the slug the store already resolved (no second `gh repo
+    // view`) and resolve the default branch synchronously BEFORE the
+    // runtime — both shell out to `gh` (blocking), mirroring
+    // run_claim_issue. These reconstruct RenderVars faithfully so the
+    // plan stage renders identically to claim time (a `{{ repo }}`
+    // template re-renders to the SAME real slug, never to empty).
+    let repo_slug = store.slug().to_string();
+    let default_branch = repo_default_branch(repo_path);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1916,9 +2033,10 @@ fn run_plan_issue(
             }
         };
         // No claimed job is an operator error (config-class): exit 2
-        // with a clear message, never a silent proceed.
-        let claimed = match state.find_job_by_issue(issue_number as i64).await {
-            Ok(Some(j)) => j,
+        // with a clear message, never a silent proceed. Presence-only
+        // check — run_plan_stage re-reads the row itself.
+        match state.find_job_by_issue(issue_number as i64).await {
+            Ok(Some(_)) => { /* proceed */ }
             Ok(None) => {
                 let _ = writeln!(
                     io::stderr(),
@@ -1930,12 +2048,13 @@ fn run_plan_issue(
                 let _ = writeln!(io::stderr(), "error: looking up claimed job: {e:#}");
                 return ExitCode::from(1);
             }
-        };
-        let _ = claimed; // presence checked above; run_plan_stage re-reads it.
+        }
         let runner = overmind::plan_gate::LocalStageRunner::new(repo_path.clone());
         match overmind::plan_gate::run_plan_stage(
             issue_number,
             &repo_path,
+            &repo_slug,
+            &default_branch,
             &runner,
             &store,
             &state,
@@ -1970,10 +2089,10 @@ fn run_plan_issue(
 - [ ] **Step 4: Build + format + clippy + full suite**
 
 Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -20`
-Expected: `fmt` produces no diff (or commit the sweep with the standard footer in a follow-up step); clippy is clean. The likeliest finding is the unused `let _ = claimed;` binding pattern — if clippy flags it, replace the `let claimed = match ...` block with a presence-only check: `match state.find_job_by_issue(issue_number as i64).await { Ok(Some(_)) => {}, Ok(None) => { ...exit 2... }, Err(e) => { ...exit 1... } }` and drop the `let _ = claimed;` line. Re-run until clean.
+Expected: `fmt` produces no diff (or commit the sweep with the standard footer in a follow-up step); clippy is clean. The no-claimed-job check is already the presence-only form (`Ok(Some(_)) => { /* proceed */ }`), so there is no unused-binding finding. `run_plan_stage`'s 7 parameters carry `#[allow(clippy::too_many_arguments)]`; no other finding is expected here.
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — still **357 passed, 1 ignored** (the CLI handler adds no unit tests; behavior is covered by Task 5's orchestration tests and Task 7's e2e).
+Expected: all tests PASS — still **360 passed, 1 ignored** (the CLI handler adds no unit tests; behavior is covered by Task 5's orchestration tests and Task 7's e2e).
 
 - [ ] **Step 5: Commit**
 
@@ -2001,19 +2120,20 @@ Add the opt-in end-to-end smoke (the slice's own functional smoke evidence: a pl
 
 **Files:**
 - Create: `scripts/test/slice46_e2e.sh`
-- Modify: `.git/worktrees/issue-46-stage-runner-plan-gate/info/exclude` (worktree-local; NOT tracked — done via a step, not `git add`)
+- Modify: `.git/worktrees/issue-46-stage-runner-plan-gate/info/exclude` — the **per-worktree** exclude (resolved at runtime via `git rev-parse --git-common-dir` + the worktree name; NOT the shared `.git/info/exclude`, NOT the tracked `.gitignore`). Worktree-local, NOT tracked — done via a step, not `git add`; isolation verified with `git check-ignore`.
 
 - [ ] **Step 1: Git-exclude the `.overmind/` artifact dir (worktree-local)**
 
-The `.overmind/` tree is generated runtime state (#46 writes `plan.json` + `plan.log`; the fuller tree is #47). Exclude it from this worktree without touching the tracked `.gitignore`. Run:
+The `.overmind/` tree is generated runtime state (#46 writes `plan.json` + `plan.log`; the fuller tree is #47). Exclude it from **this worktree only** by writing the genuinely per-worktree `info/exclude` (`<git-common-dir>/worktrees/<this-worktree>/info/exclude`). This does NOT touch the shared `.git/info/exclude`, does NOT touch the primary checkout, and does NOT touch the tracked `.gitignore`. Run exactly:
 
 ```bash
-mkdir -p "$(git rev-parse --git-path info)"
-printf '%s\n' '.overmind/' >> "$(git rev-parse --git-path info/exclude)"
-git check-ignore -q .overmind/ && echo "EXCLUDED: .overmind/ is git-ignored in this worktree"
+WT_EXCLUDE="$(git rev-parse --git-common-dir)/worktrees/$(basename "$(git rev-parse --git-dir)")/info/exclude"
+mkdir -p "$(dirname "$WT_EXCLUDE")"
+grep -qxF '.overmind/' "$WT_EXCLUDE" 2>/dev/null || printf '.overmind/\n' >> "$WT_EXCLUDE"
+git check-ignore -q .overmind/ && echo "worktree-local exclude OK"
 ```
 
-Expected: prints `EXCLUDED: .overmind/ is git-ignored in this worktree` (so e2e-generated artifacts never show up in `git status`). This is intentionally not a tracked file change — the durable `.gitignore` decision is part of #47's artifact-tree expansion.
+Expected: prints `worktree-local exclude OK` — `git check-ignore` confirms `.overmind/` is now ignored in **this worktree** (so e2e-generated artifacts never show up in `git status`). The `grep -qxF` guard makes the append idempotent (re-running the step does not duplicate the line). This writes the **per-worktree** `info/exclude` verified isolated via `git check-ignore`; it intentionally does NOT modify the shared `.git/info/exclude`, the primary checkout, or the tracked `.gitignore`. The tracked-`.gitignore` / durable-artifact decision remains #47's artifact-tree expansion.
 
 - [ ] **Step 2: Create the opt-in e2e smoke**
 
@@ -2198,7 +2318,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (if it does, the diff is the new files only — re-run is clean after fmt rewrites them; commit any sweep with the standard footer); clippy is clean.
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS — **357 passed, 1 ignored** including the new `stage::stage_tests` (8), `plan_gate::gate_tests` (12), `plan_gate::runner_tests` (7), `plan_gate::orchestration_tests` (6), plus the full pre-existing #45 suite (regression preserved at the 324 baseline).
+Expected: all tests PASS — **360 passed, 1 ignored** including the new `stage::stage_tests` (10), `plan_gate::gate_tests` (12), `plan_gate::runner_tests` (8), `plan_gate::orchestration_tests` (6), plus the full pre-existing #45 suite (regression preserved at the 324 baseline).
 
 - [ ] **Step 4: Run the opt-in functional smoke**
 
@@ -2219,7 +2339,9 @@ plannable issue -> Workpad planning/proceed; an ambiguous issue ->
 pending/ambiguous_requirements; an oversized/policy issue ->
 blocked/repo_policy_denied; an unclaimed issue -> exit 2. Fake `gh`
 persists+serves the single Workpad (no GitHub access). The `.overmind/`
-artifact dir is git-excluded via the worktree-local info/exclude (the
+artifact dir is git-excluded via the genuinely per-worktree
+info/exclude (verified isolated with git check-ignore; the shared
+.git/info/exclude and the tracked .gitignore are untouched — the
 durable .gitignore is #47's artifact-tree expansion).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
@@ -2230,7 +2352,7 @@ EOF
 - [ ] **Step 6: Final regression confirmation**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **357 passed, 1 ignored, 0 failed** (the 324 baseline preserved + 33 new tests).
+Expected: all tests PASS — **360 passed, 1 ignored, 0 failed** (the 324 baseline preserved + 36 new tests).
 
 - [ ] **Step 7: Self-review pass**
 
@@ -2292,7 +2414,7 @@ code, fail closed).
 ## Verification
 - `cargo fmt --all` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — all pass (33 new tests; the 324-test
+- `cargo test --workspace` — all pass (36 new tests; the 324-test
   pre-existing #45 suite green)
 - Functional smoke: `OVERMIND_E2E=1 bash scripts/test/slice46_e2e.sh`
   — `[slice46_e2e] ALL OK` (plannable → `planning`/proceed; ambiguous
@@ -2314,11 +2436,11 @@ EOF
 
 **1. Spec/AC coverage (Issue #46):**
 - AC1 "Stage runner executes a stage spec and interprets the standard verdict/output contract WITHOUT provider-specific branches" → `StageRunner` trait + `LocalStageRunner` (Task 4): the only `match runner` is shell-vs-agent for *how the artifact is obtained*, never to decide the outcome; `gate_plan` (Task 3) takes only a `StageOutput` and never sees the `Runner`. `runner_tests` exercises both a `Runner::Shell` and a `Runner::Claude` stage producing the same `StageOutput` types.
-- AC2 "Plan stage writes a schema-valid `plan.json` with the 8 fields" → `stage::StageOutput` with exactly `stage,status,summary,evidence,next_action,follow_up_requests,workpad_update,error` and `deny_unknown_fields` (Task 2); the e2e `.overmind-plan.sh` writes that exact shape (Task 7).
-- AC3 "Master schema-validates `plan.json` BEFORE advancing state" → `read_artifact`→`parse_stage_output` runs inside `run_stage`, and `run_plan_stage` only calls `set_job_state(...outcome...)` *after* `gate_plan` (Task 4/5). `absent_artifact_is_failed_invalid_stage_output` proves no forward transition without a valid artifact.
+- AC2 "Plan stage writes a schema-valid `plan.json` with the 8 fields" → `stage::StageOutput` with exactly `stage,status,summary,evidence,next_action,follow_up_requests,workpad_update,error`, `deny_unknown_fields`, **and every one of the 8 required-present (no `#[serde(default)]`; `error` nullable, `evidence`/`follow_up_requests` present as `[]`, `workpad_update` present as `{}`)** (Task 2); `stage_tests::missing_a_required_field_is_a_parse_error` / `follow_up_missing_labels_is_a_parse_error` pin completeness; every `plan.json` fixture in Tasks 2/3/4/5/7 carries all 8 fields (success fixtures use `"error": null`, `"evidence": []`, `"follow_up_requests": []`, `"workpad_update": {}`); the e2e `.overmind-plan.sh` writes that exact shape (Task 7).
+- AC3 "Master schema-validates `plan.json` BEFORE advancing state" → `read_artifact`→`parse_stage_output` runs inside `run_stage`, and `run_plan_stage` only calls `set_job_state(...outcome...)` *after* `gate_plan` (Task 4/5). `absent_artifact_is_failed_invalid_stage_output` proves no forward transition without a valid artifact; `runner_tests::non_utf8_artifact_is_invalid_stage_output` covers the `read_to_string` non-UTF-8 edge (writes `[0xff,0xfe,0x00]` → `Failed`/`invalid_stage_output`).
 - AC4 "Plan `success` advances toward Execute; ambiguity/unsafe → `pending`/`blocked` with a reason code (not free text)" → `gate_plan` `Proceed`/`Pending(ReasonCode)`/`Blocked(ReasonCode)` (Task 3); `ReasonCode` is a closed enum, never free text; `orchestration_tests::plannable_issue_proceeds` / `ambiguous_issue_is_pending_with_the_reason_code` / `oversized_policy_issue_is_blocked_with_the_reason_code` (Task 5).
 - AC5 "All listed stop conditions → correct `pending`/`blocked` reason code" → the stop-condition→`ReasonCode` table in the contract section maps every spec stop condition to a canonical code; `gate_tests::pending_with_a_pending_code_is_pending_with_that_code` / `blocked_with_a_blocked_code_is_blocked_with_that_code` iterate all five pending + all seven blocked codes (Task 3); blocking-dependency stop condition covered by `success_with_blocking_follow_up_is_blocked_dependency` (Task 3) and `blocking_follow_up_forces_blocked_even_on_success` (Task 5).
-- AC6 "Natural-language sentinels are FALLBACK only; transitions derive from structured output" → `sentinel_hint` only enriches the `invalid_stage_output` message; `nl_sentinel_in_log_only_enriches_message_never_changes_outcome` asserts a "pending" sentinel with no artifact still yields `failed`/`invalid_stage_output`, not `pending` (Task 4).
+- AC6 "Natural-language sentinels are FALLBACK only; transitions derive from structured output" → `sentinel_hint` only enriches the `invalid_stage_output` message, wrapped in the fixed `SENTINEL_HINT_FRAMING` (`"log sentinel: "`) constant; `nl_sentinel_in_log_only_enriches_message_never_changes_outcome` asserts a "pending" sentinel with no artifact still yields `failed`/`invalid_stage_output` (NOT `pending`) AND that `error.message` contains the exact `"log sentinel:"` framing — pinning the fallback path, not an incidental substring (Task 4).
 - AC7 "Workpad transitions to `planning` and reflects the gate outcome" → `run_plan_stage` writes `WorkpadState::Planning` before running the stage, then the outcome state; `plannable_issue_proceeds_and_workpad_is_planning` asserts `v["state"]=="planning"` and the pending/blocked/failed tests assert the outcome state + reason in the Workpad JSON (Task 5); e2e Cases 1–3 assert it on the persisted Workpad file (Task 7).
 - AC8 "Slice carries its own functional smoke (a plannable issue advances; an ambiguous/oversized issue → right pending/blocked reason)" → `scripts/test/slice46_e2e.sh` Cases 1–4 with a real `LocalStageRunner` shell stage (Task 7) + `orchestration_tests` (Task 5).
 - "Stage-runner is a SEAM; container/agent spawn is #47" → `StageRunner` trait + the documented `Runner::Claude|Codex|Gemini => read the already-present artifact` boundary in `LocalStageRunner` (Task 4 doc-comment + module doc + CONTEXT.md "Stage Runner").
@@ -2329,7 +2451,26 @@ EOF
 **2. Placeholder scan:** No "TBD"/"handle errors"/"similar to"/"add error handling"/"write tests for the above". Every code step contains complete, compilable code; every run step has an exact command and expected output; every task ends in a `git add <exact files> && git commit` with the required `Co-Authored-By` footer; the final task carries Step 9 (push + `gh pr create --base main` with a full body), controller-gated.
 
 **3. Type consistency:** Defined and used consistently across tasks —
-`stage.rs`: `StageId{Plan,Execute,Verify}` (lowercase serde), `StageStatus{Success,Pending,Blocked,Failed}` (lowercase serde), `ReasonKind{Pending,Blocked,Failed}`, `ReasonCode` (12 PRD + `InvalidStageOutput`; snake_case serde; `kind()->ReasonKind`, `as_str()->&'static str`), `StageError{code:ReasonCode,message:String}` (`deny_unknown_fields`), `FollowUpKind{Blocking,NonBlocking}` (snake_case), `FollowUpRequest{kind:FollowUpKind,title:String,body:String,labels:Vec<String> #[serde(default)],blocks_current_job:bool}` (`deny_unknown_fields`), `StageOutput{stage:StageId,status:StageStatus,summary:String,evidence:Vec<String>,next_action:String,follow_up_requests:Vec<FollowUpRequest>,workpad_update:serde_json::Value,error:Option<StageError>}` (`deny_unknown_fields`), `parse_stage_output(&str)->Result<StageOutput,String>`, `INVALID_STAGE_OUTPUT:&str`.
-`plan_gate.rs`: `GateOutcome{Proceed,Pending(ReasonCode),Blocked(ReasonCode),Failed(ReasonCode)}` with `workpad_state()->&'static str` and `reason()->Option<&'static str>`; `gate_plan(&StageOutput)->GateOutcome`; `#[async_trait] StageRunner{ async fn run_stage(&self,&str,&RenderedStage)->Result<StageOutput> }`; `LocalStageRunner::new(PathBuf)`; `#[cfg(test)] FakeStageRunner::new(StageOutput)`; `run_plan_stage(u64,&Path,&dyn StageRunner,&dyn WorkpadStore,&StateStore)->Result<GateOutcome>`. These build on the verbatim #45 API confirmed in-tree: `workflow::{load(&Path)->Result<LoadedWorkflow,WorkflowError>, render(&LoadedWorkflow,&RenderVars)->Result<RenderedWorkflow,WorkflowError>}`, `RenderedStage{id:String,runner:Runner,rendered:Option<String>,skills:Vec<String>}`, `Runner{Claude,Codex,Gemini,Shell}`, `RenderVars{issue_number:u64,repo:String,default_branch:String,job_id:String,attempt_id:String,workflow_hash:String,branch_name:String}`, `WorkflowError::{reason_code(),detail()}` + `Io{path,source}`, `workpad::{WorkpadState,WorkpadClaim,BlockedInfo,WORKPAD_HEADING,render_workpad_body,extract_json_block,WorkpadStore,FakeWorkpadStore}` (`WorkpadClaim.issue_number:u64`, `blocked:Option<BlockedInfo>`), `state::{StateStore,JobRow(issue_number:i64),claim_job,find_job_by_issue(i64),set_job_state(&str,&str,&str,&str)}`. `issue_number` is `u64` at the API/Workpad layer and `as i64` at the single `find_job_by_issue` call (matching #45's `claim.rs`/rusqlite affinity convention). `main.rs` `PlanIssue{issue_number:u64,repo_path:PathBuf}` matches `run_plan_issue(&Path,u64,&Path)` and `run_plan_stage`'s signature.
+`stage.rs`: `StageId{Plan,Execute,Verify}` (lowercase serde), `StageStatus{Success,Pending,Blocked,Failed}` (lowercase serde), `ReasonKind{Pending,Blocked,Failed}`, `ReasonCode` (12 PRD + `InvalidStageOutput`; snake_case serde; `kind()->ReasonKind`, `as_str()->&'static str`), `StageError{code:ReasonCode,message:String}` (`deny_unknown_fields`), `FollowUpKind{Blocking,NonBlocking}` (snake_case), `FollowUpRequest{kind:FollowUpKind,title:String,body:String,labels:Vec<String>,blocks_current_job:bool}` (`deny_unknown_fields`; **every field required-present — no `#[serde(default)]` on `labels`**), `StageOutput{stage:StageId,status:StageStatus,summary:String,evidence:Vec<String>,next_action:String,follow_up_requests:Vec<FollowUpRequest>,workpad_update:serde_json::Value,error:Option<StageError>}` (`deny_unknown_fields`; **all 8 fields required-present — no `#[serde(default)]`; `error` is a required field whose value may be JSON `null`**), `parse_stage_output(&str)->Result<StageOutput,String>`, `INVALID_STAGE_OUTPUT:&str`. The schema-completeness of the all-required contract is pinned by `stage_tests::missing_a_required_field_is_a_parse_error` and `follow_up_missing_labels_is_a_parse_error` (Task 2).
+`plan_gate.rs`: a single canonical module-scope `use crate::stage::{parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus};` (established in Task 3 Step 3 with `#[allow(unused_imports)]`; Tasks 4 & 5 add **no** second `use crate::stage::...` line — no `E0252`); `GateOutcome{Proceed,Pending(ReasonCode),Blocked(ReasonCode),Failed(ReasonCode)}` with `workpad_state()->&'static str` and `reason()->Option<&'static str>`; `gate_plan(&StageOutput)->GateOutcome`; `SENTINEL_HINT_FRAMING:&str` (the fixed `"log sentinel: "` framing the fallback hint is wrapped in, pinned by `runner_tests::nl_sentinel_in_log_only_enriches_message_never_changes_outcome`); `#[async_trait] StageRunner{ async fn run_stage(&self,&str,&RenderedStage)->Result<StageOutput> }`; `LocalStageRunner::new(PathBuf)`; `#[cfg(test)] FakeStageRunner::new(StageOutput)`; `#[allow(clippy::too_many_arguments)] run_plan_stage(issue_number:u64, repo_path:&Path, repo:&str, default_branch:&str, &dyn StageRunner, &dyn WorkpadStore, &StateStore)->Result<GateOutcome>`. These build on the verbatim #45 API confirmed in-tree: `workflow::{load(&Path)->Result<LoadedWorkflow,WorkflowError>, render(&LoadedWorkflow,&RenderVars)->Result<RenderedWorkflow,WorkflowError>}`, `RenderedStage{id:String,runner:Runner,rendered:Option<String>,skills:Vec<String>}`, `Runner{Claude,Codex,Gemini,Shell}`, `RenderVars{issue_number:u64,repo:String,default_branch:String,job_id:String,attempt_id:String,workflow_hash:String,branch_name:String}` (rebuilt faithfully — `repo`/`default_branch` threaded from the caller-resolved slug/branch, never empty), `WorkflowError::{reason_code(),detail()}` + `Io{path,source}`, `workpad::{WorkpadState,WorkpadClaim,BlockedInfo,WORKPAD_HEADING,render_workpad_body,extract_json_block,WorkpadStore,FakeWorkpadStore}` (`WorkpadClaim.issue_number:u64`, `blocked:Option<BlockedInfo>`), `state::{StateStore,JobRow(issue_number:i64),claim_job,find_job_by_issue(i64),set_job_state(&str,&str,&str,&str)}`, plus `main.rs`'s in-tree `GhWorkpadStore::slug()->&str` and `fn repo_default_branch(&Path)->String` (confirmed at `crates/master/src/main.rs` line 603, reused by the `plan-issue` handler exactly as `run_claim_issue` does). `issue_number` is `u64` at the API/Workpad layer and `as i64` at the single `find_job_by_issue` call (matching #45's `claim.rs`/rusqlite affinity convention). `main.rs` `PlanIssue{issue_number:u64,repo_path:PathBuf}` matches `run_plan_issue(&Path,u64,&Path)`, which resolves the slug/default-branch gh-before-runtime and threads them into `run_plan_stage`'s 7-arg signature.
 
-**4. YAGNI / scope-boundary audit:** No agent/container spawn (only shell subprocess + artifact read; `Runner::Claude|Codex|Gemini` arm explicitly only reads). No Execute/Verify gate. No `gh issue create`. No multi-stage loop. No new migration / no `heartbeat_db.rs` edit. No new workspace dependency (serde/serde_json/async-trait/tempfile/uuid/chrono/rusqlite/anyhow all already in `crates/master/Cargo.toml`). `.overmind/` kept minimal (only `stages/plan.json` + `logs/plan.log`) and excluded via the worktree-local `info/exclude`, not a tracked `.gitignore` (the durable artifact-tree decision is #47).
+**4. YAGNI / scope-boundary audit:** No agent/container spawn (only shell subprocess + artifact read; `Runner::Claude|Codex|Gemini` arm explicitly only reads). No Execute/Verify gate. No `gh issue create`. No multi-stage loop. No new migration / no `heartbeat_db.rs` edit. No new workspace dependency (serde/serde_json/async-trait/tempfile/uuid/chrono/rusqlite/anyhow all already in `crates/master/Cargo.toml`). `.overmind/` kept minimal (only `stages/plan.json` + `logs/plan.log`) and excluded via the **genuinely per-worktree** `info/exclude` (`<git-common-dir>/worktrees/<this-worktree>/info/exclude`, resolved at runtime and verified isolated with `git check-ignore`) — the step does **not** modify the shared `.git/info/exclude`, the primary checkout, or the tracked `.gitignore` (the durable tracked-`.gitignore`/artifact-tree decision is #47's).
+
+**5. Per-task cumulative test-count consistency (post-revision):** baseline **324**; Task 1 = 324 (scaffolding only); Task 2 `stage_tests` = **10** → **334**; Task 3 `gate_tests` = **12** → **346**; Task 4 `runner_tests` = **8** → **354**; Task 5 `orchestration_tests` = **6** → **360**; Tasks 6 & 7 add no unit tests → final **360 passed, 1 ignored** (= 324 + **36** new). Every per-task Step 4/5 line and the Task 7 totals were re-derived from this sequence after the m1/m2 test additions.
+
+---
+
+## Plan review fixes (2026-05-17)
+
+Adversarial-review findings applied (resolutions taken as given, not re-decided):
+
+- **B1 (BLOCKER) — duplicate `use crate::stage::{...}` collision (Task 3 Step 3 vs Task 4 Step 3, `E0252`).** Task 3 Step 3 now establishes the *single canonical* module-scope import for the whole file: `use crate::stage::{parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus};`, carrying `#[allow(unused_imports)]` so the Task 3 checkpoint is warning-free before Tasks 4/5 land their consumers. Task 4 Step 3 and Task 5 Step 3 now carry an explicit instruction note ("do not add a second `use crate::stage::...` line — `E0252`") and spell out the exact disjoint import block each task adds (`use crate::workflow::...` / std / anyhow for Task 4; `use crate::state::...` / `use crate::workflow::...` / `use crate::workpad::...` for Task 5). `FollowUpKind` stays referenced via the fully-qualified path (no import needed).
+- **M1 (MAJOR) — `.overmind/` exclude mis-targeted the SHARED `.git/info/exclude`.** Task 7 Step 1 now writes the genuinely per-worktree exclude resolved as `"$(git rev-parse --git-common-dir)/worktrees/$(basename "$(git rev-parse --git-dir)")/info/exclude"` (verified `/home/cisco/overmind/.git/worktrees/issue-46-stage-runner-plan-gate/info/exclude`), idempotent via `grep -qxF`, verified isolated with `git check-ignore -q .overmind/` (prints `worktree-local exclude OK`). File map entry, Task 7 commit body, and Self-Review §4 prose now state truthfully it does NOT touch the shared `.git/info/exclude`, the primary checkout, or the tracked `.gitignore`; the durable-artifact decision remains #47's.
+- **M2 (MAJOR) — empty `RenderVars.repo`/`default_branch` in `run_plan_stage` was unsound** (silent `{{ repo }}` corruption). `run_plan_stage` now takes `repo:&str` + `default_branch:&str` and threads them (plus the real `job_id`/`attempt_id`/`workflow_hash`/`branch_name` from the `JobRow`) into `RenderVars`. The `plan-issue` handler resolves them gh-before-runtime: `repo` = `store.slug().to_string()`, `default_branch` = `repo_default_branch(repo_path)` (confirmed present at `crates/master/src/main.rs:603`, reused exactly as `run_claim_issue`). The false "would have failed at claim time" comment is deleted and replaced with a correct one ("rebuild RenderVars from the durable JobRow + the resolved slug/branch so the plan stage renders identically to claim time"). Orchestration-test call sites and the signature note in Self-Review §3 updated; `#[allow(clippy::too_many_arguments)]` added.
+- **m1 (MINOR) — `#[serde(default)]` on 4/8 fields contradicted AC2.** Every `#[serde(default)]` removed from `StageOutput` (and from `FollowUpRequest.labels`); `deny_unknown_fields` kept. `error: Option<StageError>` stays required (value may be JSON `null`); `evidence`/`follow_up_requests` required-present as `[]`; `workpad_update` required-present as `{}`. Contract-section prose and Self-Review §3 updated. Two new Task 2 tests pin completeness (`missing_a_required_field_is_a_parse_error`, `follow_up_missing_labels_is_a_parse_error`) and the prior `follow_up_default_labels_and_blocking_kind` test was rewritten to `follow_up_with_empty_labels_and_blocking_kind` (explicit `"labels":[]`). All `plan.json`/`StageOutput` fixtures across Tasks 2/3/4/5/7 audited — every fixture already carried all 8 fields (success fixtures use `"error": null`/`[]`/`{}`); no fixture was missing a field.
+- **m2 (MINOR) — false "non_utf8" coverage.** Task 2 test `rejects_non_json_and_non_utf8_friendly_message` renamed to `rejects_non_json_with_friendly_message` (non-utf8 wording dropped). New Task 4 `runner_tests` case `non_utf8_artifact_is_invalid_stage_output` writes `[0xff,0xfe,0x00]` to `.overmind/stages/plan.json` and asserts `Failed`/`invalid_stage_output` (covers the AC3 `read_to_string` non-UTF-8 edge). Task 4 expected count bumped 7→8 and all downstream cumulative counts bumped accordingly.
+- **m3 (MINOR) — NL-sentinel fallback test weakly tautological.** Added a fixed framing constant `SENTINEL_HINT_FRAMING = "log sentinel: "`; `read_artifact`'s `hint()` now wraps the sentinel in it. `nl_sentinel_in_log_only_enriches_message_never_changes_outcome` now asserts `error.message` contains the exact `"log sentinel:"` framing AND the outcome is `Failed(invalid_stage_output)` (NOT pending) — pinning the fallback path, not an incidental substring.
+- **m4 (MINOR) — baseline arithmetic clarity.** `## Setup` gained the sentence clarifying 324/1 is the *code* count, unaffected by the docs-only plan commit `02bea9c`, and that all cumulative counts are relative to 324. Every per-task cumulative line re-verified after the m1/m2 additions; final = **360** (Self-Review §5 added).
+- **n1 (NIT) — `BlockedInfo.offending`.** `run_plan_stage` now sets `offending` from the runner's `output.error.message` (the real diagnostic, incl. the sentinel hint), falling back to `output.summary` only when `error` is absent — replacing `format!("plan.json ({})", output.summary)`.
+- **n2 (NIT) — presence-only no-claimed-job check.** The `plan-issue` handler's pre-flight is now the committed presence-only form `match state.find_job_by_issue(issue as i64).await { Ok(Some(_)) => { /* proceed */ } Ok(None) => { /* exit 2 */ } Err(e) => { /* exit 1 */ } }` (no `let claimed`/`let _ = claimed;`); Task 6 Step 4's clippy note updated to match.
+- **n3 (NIT) — CONTEXT.md insertion anchor.** Raw line numbers dropped from Task 1 Step 1; the anchor is now purely textual ("insert between the `**Workpad State**:` block's `_Avoid_:` line and the `## Relationships` heading").

@@ -1883,6 +1883,21 @@ mod claim_tests {
     }
 
     #[tokio::test]
+    async fn unreadable_workflow_is_infra_err_not_blocked() {
+        // A directory named OVERMIND_WORKFLOW.md makes std::fs::read
+        // fail with a non-NotFound io error → WorkflowError::Io → an
+        // infra Err, NOT a blocked Workpad. Portable (no chmod; safe
+        // even when tests run as root).
+        let fx = fixture(None).await;
+        std::fs::create_dir(fx.repo_path.join("OVERMIND_WORKFLOW.md")).unwrap();
+        let out = claim_issue(&req(&fx.repo_path), &fx.store, &fx.state).await;
+        assert!(out.is_err(), "Io is infrastructure, not a blocked outcome");
+        // No Workpad written and no Lane Claim on the infra-error path.
+        assert!(fx.store.find(45).await.unwrap().is_none());
+        assert!(fx.state.find_job_by_issue(45).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn re_run_updates_the_single_workpad_not_a_duplicate() {
         // First run blocks (no workflow), then the workflow is added and
         // a second run claims — the same single Workpad is updated.
@@ -1949,7 +1964,9 @@ pub enum ClaimOutcome {
 pub type ClaimError = anyhow::Error;
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    // Millis to match the crate's other RFC3339 producers
+    // (protocol.rs / submit.rs) so durable timestamps are uniform.
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// `OVERMIND_WORKFLOW.md@<7-hex>` — stable, human-scannable workflow ref.
@@ -2105,7 +2122,7 @@ pub async fn claim_issue(
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib claim::claim_tests 2>&1 | tail -20`
-Expected: PASS — all 4 `claim_tests` green.
+Expected: PASS — all 5 `claim_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
@@ -2446,7 +2463,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (or commit the sweep with the standard footer); clippy is clean. The likeliest finding is an unused import — remove it and re-run until clean.
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS, including the new `workflow::load_tests` (8), `workflow::render_tests` (5), `workpad::workpad_tests` (5), `claim::claim_tests` (4), and `tests/jobs_state.rs` (4), plus the full pre-existing suite (regression preserved).
+Expected: all tests PASS, including the new `workflow::load_tests` (8), `workflow::render_tests` (5), `workpad::workpad_tests` (5), `claim::claim_tests` (5), and `tests/jobs_state.rs` (4), plus the full pre-existing suite (regression preserved).
 
 - [ ] **Step 7: Run the opt-in functional smoke**
 
@@ -2504,7 +2521,7 @@ Phase 2a input gate + Lane Claim boundary:
 ## Verification
 - `cargo fmt --all` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — all pass (26 new tests; pre-existing suite green)
+- `cargo test --workspace` — all pass (27 new tests; pre-existing suite green)
 - Functional smoke: `OVERMIND_E2E=1 bash scripts/test/slice45_e2e.sh`
   — `[slice45_e2e] ALL OK` (valid → `claimed`; missing →
   `blocked`/`invalid_workflow`, no claim)
@@ -2557,3 +2574,11 @@ All review-confirmed correct (codebase anchors/line numbers, serde `flatten`+`Op
 ## Execution-discovered plan defect (Task 6, 2026-05-17)
 
 During subagent-driven execution of Task 6, the implementer found a test/impl inconsistency the adversarial review and spec self-review both missed: `block_invalid_workflow` used `err.offending_field()`, but Task 6's own test `invalid_template_blocks_and_claims_nothing` asserts the Workpad body contains `not_a_var`. For `WorkflowError::Template`, `offending_field()` returns only the field path (`stages[0].plan.prompt_template`); the offending placeholder name lives in `detail()`. Resolved by `offending: err.detail()` — strictly more informative (file/field **and** specific cause), AC-compliant ("record the invalid file/field"), and keeps both blocked tests green without weakening them. Plan corrected above to match; one-symbol change.
+
+## Task 6 code-quality review fixes (2026-05-17)
+
+`APPROVE` with 3 Minors, all applied to plan + code:
+- **Minor 1:** `now()` switched `SecondsFormat::Secs` → `Millis` to match the crate's other RFC3339 producers (`protocol.rs`/`submit.rs`) so durable `jobs` timestamps are uniform (parser-compatible either way; consistency only).
+- **Minor 2:** restored the explanatory comment above `offending: err.detail()` (the single most surprising line — it documents the execution-discovered defect rationale for future readers).
+- **Minor 3:** added `unreadable_workflow_is_infra_err_not_blocked` — the previously-untested half of #45's load-failure dichotomy (`WorkflowError::Io` → infra `Err`, no Workpad, no claim). `claim_tests` is now 5; 27 new tests total.
+Out-of-scope items the reviewer raised (partial-state if `claim_job` fails after Workpad=`claimed`; `upsert_workpad` TOCTOU) confirmed correctly deferred to #42/#51 per the PRD — no #45 change.

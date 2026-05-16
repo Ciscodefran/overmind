@@ -1,12 +1,13 @@
 //! Slice 7: worker-side heartbeat publisher.
 //!
 //! `build_heartbeat_payload` and `select_disk_mount` are pure and
-//! covered by `crates/worker/tests/heartbeat_publisher.rs`. The lapin
-//! glue in `HeartbeatTask::run` is exercised end-to-end by
-//! `scripts/test/slice7_e2e.sh`.
+//! covered by `crates/worker/tests/heartbeat_publisher.rs`. AMQP
+//! publish is behind `HeartbeatPublisher` (see `job_transport.rs`);
+//! the full task is exercised end-to-end by `scripts/test/slice7_e2e.sh`.
 
 use anyhow::Result;
-use overmind::amqp::{declare_state_exchange, publish_heartbeat, AmqpClient};
+use overmind::amqp::AmqpClient;
+use overmind::job_transport::HeartbeatPublisher;
 use overmind::protocol::{Heartbeat, HostMetrics, LaneState, LaneStatus};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,8 +67,7 @@ pub fn build_heartbeat_payload(
 /// shutdown, publishes one terminal heartbeat with all lanes forced
 /// to `Idle` (best-effort) and exits within ~1 s.
 pub struct HeartbeatTask {
-    worker_id: String,
-    channel: lapin::Channel,
+    publisher: HeartbeatPublisher,
     interval: Duration,
     lanes_rx: watch::Receiver<Vec<LaneState>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -82,11 +82,9 @@ impl HeartbeatTask {
         lanes_rx: watch::Receiver<Vec<LaneState>>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
-        let channel = client.open_channel_no_confirms().await?;
-        declare_state_exchange(&channel).await?;
+        let publisher = HeartbeatPublisher::open(client, worker_id).await?;
         Ok(Self {
-            worker_id: worker_id.to_string(),
-            channel,
+            publisher,
             interval,
             lanes_rx,
             shutdown_rx,
@@ -118,7 +116,7 @@ impl HeartbeatTask {
                             disks.refresh();
                             let hb = build_heartbeat_payload(&idle_lanes, &sys, &disks, &self.disk_target);
                             if let Ok(bytes) = serde_json::to_vec(&hb) {
-                                let _ = publish_heartbeat(&self.channel, &self.worker_id, &bytes).await;
+                                let _ = self.publisher.publish(&bytes).await;
                             }
                             return;
                         }
@@ -146,7 +144,7 @@ impl HeartbeatTask {
                             continue;
                         }
                     };
-                    match publish_heartbeat(&self.channel, &self.worker_id, &payload).await {
+                    match self.publisher.publish(&payload).await {
                         Ok(()) => { consecutive_failures = 0; }
                         Err(e) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);

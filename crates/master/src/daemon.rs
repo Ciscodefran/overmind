@@ -103,7 +103,7 @@ pub fn run(cfg: MasterConfig) -> DaemonOutcome {
                 return DaemonOutcome::Failed;
             }
         };
-        let ingestor_channel = match client.open_channel_no_confirms().await {
+        let hb_ingest = match crate::job_transport::HeartbeatIngestChannel::open(&client).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("opening ingestor channel: {e:#}");
@@ -133,11 +133,7 @@ pub fn run(cfg: MasterConfig) -> DaemonOutcome {
             let _ = shutdown_tx_for_bridge.send(true);
         });
 
-        let ingestor_handle = tokio::spawn(crate::heartbeat::run_ingestor(
-            ingestor_channel,
-            store.clone(),
-            shutdown_rx.clone(),
-        ));
+        let ingestor_handle = tokio::spawn(hb_ingest.run(store.clone(), shutdown_rx.clone()));
         let reaper_handle = tokio::spawn(crate::heartbeat::run_reaper(
             store.clone(),
             Duration::from_secs(hb_cfg.reaper_interval_seconds),

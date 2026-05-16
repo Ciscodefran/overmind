@@ -323,18 +323,19 @@ async fn mark_stale_flips_in_both_directions() {
 
 #[test]
 fn parse_worker_id_accepts_canonical_form() {
-    let id = overmind::heartbeat::parse_worker_id_from_routing_key("worker.worker-01.state");
+    let id = overmind::job_transport::parse_worker_id_from_routing_key("worker.worker-01.state");
     assert_eq!(id.as_deref(), Some("worker-01"));
 }
 
 #[test]
 fn parse_worker_id_accepts_dashed_and_numeric_ids() {
     assert_eq!(
-        overmind::heartbeat::parse_worker_id_from_routing_key("worker.w-42.state").as_deref(),
+        overmind::job_transport::parse_worker_id_from_routing_key("worker.w-42.state").as_deref(),
         Some("w-42")
     );
     assert_eq!(
-        overmind::heartbeat::parse_worker_id_from_routing_key("worker.0xdeadbeef.state").as_deref(),
+        overmind::job_transport::parse_worker_id_from_routing_key("worker.0xdeadbeef.state")
+            .as_deref(),
         Some("0xdeadbeef")
     );
 }
@@ -343,11 +344,11 @@ fn parse_worker_id_accepts_dashed_and_numeric_ids() {
 fn parse_worker_id_rejects_wrong_arity() {
     // Empty-id segment must be rejected (defence against worker..state
     // routing-key typos).
-    assert!(overmind::heartbeat::parse_worker_id_from_routing_key("worker..state").is_none());
+    assert!(overmind::job_transport::parse_worker_id_from_routing_key("worker..state").is_none());
     // Genuinely wrong shapes
-    assert!(overmind::heartbeat::parse_worker_id_from_routing_key("worker.x").is_none());
-    assert!(overmind::heartbeat::parse_worker_id_from_routing_key("x.y.z").is_none());
-    assert!(overmind::heartbeat::parse_worker_id_from_routing_key("worker.x.foo").is_none());
+    assert!(overmind::job_transport::parse_worker_id_from_routing_key("worker.x").is_none());
+    assert!(overmind::job_transport::parse_worker_id_from_routing_key("x.y.z").is_none());
+    assert!(overmind::job_transport::parse_worker_id_from_routing_key("worker.x.foo").is_none());
 }
 
 #[tokio::test(start_paused = true)]

@@ -8,8 +8,9 @@
 //! (Issue #29). See `CONTEXT.md` ("Job Transport").
 
 use crate::amqp::{
-    channel_has_unroutable_returns, declare_reply_queue, declare_worker_queue,
-    publish_job_mandatory, publish_reply, worker_queue_name, AmqpClient,
+    channel_has_unroutable_returns, declare_reply_queue, declare_state_exchange,
+    declare_worker_queue, publish_heartbeat, publish_job_mandatory, publish_reply,
+    worker_queue_name, AmqpClient,
 };
 use crate::protocol::{Job, JobResult};
 use anyhow::{anyhow, Context, Result};
@@ -307,5 +308,36 @@ impl ReplyHandle {
             );
         }
         let _ = self.delivery.ack(BasicAckOptions::default()).await;
+    }
+}
+
+/// Worker side: heartbeat publish channel. Owns the confirmless lapin
+/// channel and the idempotent state-exchange declare. The worker
+/// heartbeat task builds + serializes the `Heartbeat` and hands the
+/// bytes here; routing key (`worker.{id}.state`), exchange, transient
+/// properties, and `basic_publish` all live behind this seam (in the
+/// unchanged `amqp::publish_heartbeat`). Serialization stays in the
+/// task so its serialize-vs-publish error policy is unchanged.
+pub struct HeartbeatPublisher {
+    channel: lapin::Channel,
+    worker_id: String,
+}
+
+impl HeartbeatPublisher {
+    /// Open the publish channel (no publisher confirms — heartbeats are
+    /// best-effort) and declare the state exchange idempotently.
+    pub async fn open(client: &AmqpClient, worker_id: &str) -> Result<Self> {
+        let channel = client.open_channel_no_confirms().await?;
+        declare_state_exchange(&channel).await?;
+        Ok(Self {
+            channel,
+            worker_id: worker_id.to_string(),
+        })
+    }
+
+    /// Publish one already-serialized heartbeat payload. Transient,
+    /// best-effort; the caller owns retry/logging policy.
+    pub async fn publish(&self, payload: &[u8]) -> Result<()> {
+        publish_heartbeat(&self.channel, &self.worker_id, payload).await
     }
 }

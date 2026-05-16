@@ -337,6 +337,7 @@ pub async fn run_nfs_assertion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::pending;
     use std::io;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
@@ -524,8 +525,6 @@ mod tests {
     }
 
     // preflight_tests (verbatim from execution.rs mod preflight_tests)
-    use std::future::pending;
-
     #[tokio::test]
     async fn preflight_marker_missing_returns_marker_missing() {
         let result = preflight_nfs("/test/marker.txt", Duration::from_secs(1), || async {

@@ -1,13 +1,9 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use clap::{CommandFactory, Parser, Subcommand};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-static STOP: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -404,10 +400,10 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
     eprintln!("[overmind master] starting (version {VERSION})");
 
     // Slice 6 didn't load the config here. Slice 7 needs database_url
-    // + rabbitmq_url + heartbeat.*, so we now load + validate up-front
-    // and fail with exit 2 on a bad config (matches every other CLI verb).
-    // This happens BEFORE init_tracing / signal handlers / tokio runtime
-    // so a config error short-circuits cheaply.
+    // + rabbitmq_url + heartbeat.*, so we load + validate up-front and
+    // fail with exit 2 on a bad config (matches every other CLI verb).
+    // This happens BEFORE init_tracing / the daemon runtime so a config
+    // error short-circuits cheaply — CLI-shell responsibility.
     let cfg = match overmind::config::load_from_path(config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -415,148 +411,13 @@ fn run_master(config_path: &std::path::Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let hb_cfg = cfg.heartbeat_settings();
 
     init_tracing();
-    install_signal_handlers();
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("[overmind master] tokio runtime build failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    rt.block_on(async move {
-        let docker = match bollard::Docker::connect_with_unix_defaults() {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::error!("docker engine unreachable on startup: {e:#}");
-                return ExitCode::from(1);
-            }
-        };
-        if let Err(e) = overmind::registry::ensure_running(&docker).await {
-            tracing::error!("ensuring overmind-registry: {e:#}");
-            return ExitCode::from(1);
-        }
-
-        let client = match overmind::amqp::AmqpClient::connect(&cfg.master.rabbitmq_url).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("connecting to broker: {e:#}");
-                overmind::registry::stop_and_remove(&docker).await;
-                return ExitCode::from(1);
-            }
-        };
-        let ingestor_channel = match client.open_channel_no_confirms().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("opening ingestor channel: {e:#}");
-                overmind::registry::stop_and_remove(&docker).await;
-                return ExitCode::from(1);
-            }
-        };
-
-        let store = match overmind::state::StateStore::open(&cfg.master.database_url).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("opening state DB: {e:#}");
-                overmind::registry::stop_and_remove(&docker).await;
-                return ExitCode::from(1);
-            }
-        };
-
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-        // Bridge the C-signal-driven STOP atomic onto the watch channel
-        // so async tasks can observe shutdown via `changed().await`.
-        let shutdown_tx_for_bridge = shutdown_tx.clone();
-        tokio::spawn(async move {
-            while !STOP.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let _ = shutdown_tx_for_bridge.send(true);
-        });
-
-        let ingestor_handle = tokio::spawn(overmind::heartbeat::run_ingestor(
-            ingestor_channel,
-            store.clone(),
-            shutdown_rx.clone(),
-        ));
-        let reaper_handle = tokio::spawn(overmind::heartbeat::run_reaper(
-            store.clone(),
-            Duration::from_secs(hb_cfg.reaper_interval_seconds),
-            hb_cfg.stale_threshold_seconds,
-            shutdown_rx.clone(),
-        ));
-
-        eprintln!(
-            "[overmind master] heartbeat ingestor + reaper started (interval={}s, threshold={}s); idling until SIGTERM",
-            hb_cfg.reaper_interval_seconds, hb_cfg.stale_threshold_seconds
-        );
-        let _ = io::stderr().flush();
-
-        // Idle until SIGTERM OR the ingestor exits prematurely. If the
-        // ingestor returns before shutdown is signaled (broker disconnect,
-        // consumer stream None/Err) the daemon would otherwise keep
-        // running with no observability into worker liveness — every
-        // worker would silently go stale forever. Exit non-zero so
-        // systemd's `Restart=on-failure` (already set in
-        // overmind.service) restarts the whole master and re-runs the
-        // AMQP+state bootstrap path.
-        let mut ingestor_failed = false;
-        loop {
-            if STOP.load(Ordering::Relaxed) {
-                break;
-            }
-            if ingestor_handle.is_finished() {
-                tracing::error!(
-                    "heartbeat ingestor exited unexpectedly (broker disconnect?); failing daemon for systemd restart"
-                );
-                ingestor_failed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-        }
-        let _ = shutdown_tx.send(true);
-
-        eprintln!("[overmind master] received shutdown signal, awaiting tasks");
-        let _ = tokio::time::timeout(Duration::from_secs(5), ingestor_handle).await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), reaper_handle).await;
-
-        eprintln!("[overmind master] stopping overmind-registry");
-        overmind::registry::stop_and_remove(&docker).await;
-        if ingestor_failed {
-            eprintln!("[overmind master] exiting non-zero (ingestor failure) — systemd will restart");
-            let _ = io::stderr().flush();
-            ExitCode::from(1)
-        } else {
-            eprintln!("[overmind master] clean exit");
-            let _ = io::stderr().flush();
-            ExitCode::SUCCESS
-        }
-    })
-}
-
-extern "C" fn handle_signal(_sig: libc::c_int) {
-    STOP.store(true, Ordering::Relaxed);
-}
-
-fn install_signal_handlers() {
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            handle_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            handle_signal as *const () as libc::sighandler_t,
-        );
-    }
+    // The daemon lifecycle (registry / AMQP / heartbeat / shutdown /
+    // cleanup / failure policy) lives in `overmind::daemon`. The CLI
+    // shell only maps the daemon result to a process exit code.
+    ExitCode::from(overmind::daemon::run(cfg).code())
 }
 
 fn run_bootstrap_worker(

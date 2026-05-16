@@ -72,6 +72,22 @@ _Avoid_: job claim, lease, lane lock
 The lifecycle state shown on the **Overmind Workpad** and stored with the **Lane Claim**: one of `claimed`, `planning`, `executing`, `verifying`, `pr_opened`, `pending`, `blocked`, `failed`.
 _Avoid_: job status, phase, stage
 
+**Stage Output**:
+The single, schema-validated structured artifact a stage produces at `.overmind/stages/<stage>.json`. Exactly the eight fields `stage`, `status`, `summary`, `evidence`, `next_action`, `follow_up_requests`, `workpad_update`, `error`; unknown top-level fields are rejected. State transitions derive only from `status` and the typed `error.code` **Reason Code**, never from a provider or from prose.
+_Avoid_: agent reply, stdout, result blob, plan.json contents
+
+**Stage Runner**:
+The provider-agnostic seam that executes one rendered **Stage Spec** and returns its **Stage Output**. The production runner runs a `shell` stage as a local subprocess and reads the agent-written artifact for agent runners; the agent/container spawn itself is a later slice. The runner never branches on the runner provider; it only produces a **Stage Output**.
+_Avoid_: agent driver, container runtime, claude/codex spawner
+
+**Plan Gate**:
+The decision the master applies to the Plan **Stage Output**: `success` (and no blocking follow-up) advances toward Execute; an ambiguity/choice stop condition becomes `pending` with a **Reason Code**; an unsafe/unsatisfiable stop condition or a blocking follow-up becomes `blocked` with a **Reason Code**; an absent or schema-invalid artifact becomes `failed`/`invalid_stage_output`. The gate validates by stage id `plan` and the Reason Code contract, never by provider.
+_Avoid_: plan check, verdict parser, plan reviewer
+
+**Reason Code**:
+The typed, closed-set machine cause carried in a **Stage Output**'s `error.code` whenever `status` is not `success`. `pending` and `blocked` each have a fixed canonical set (per PRD #40); `failed` uses `invalid_stage_output`. It is never free text and never inferred from prose; the **Plan Gate** rejects a code outside the set for the given status.
+_Avoid_: error string, status message, free-text reason
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -89,6 +105,9 @@ _Avoid_: job status, phase, stage
 - The master loads exactly one repository-owned **Workflow Manifest** and must validate, render, and snapshot it before any **Lane Claim**; a missing, schema-invalid, shape-invalid, or unrenderable Manifest yields a `blocked` **Overmind Workpad** with reason `invalid_workflow` and no **Lane Claim**.
 - A **Workflow Manifest** declares exactly the fixed Phase 2a **Stage Specs** `plan -> execute -> verify`; the master validates by stage id and runner contract, never by provider, so review/runner providers stay interchangeable.
 - Each GitHub issue has exactly one **Overmind Workpad**; the master creates it or finds the existing one and records the **Lane Claim** and **Workpad State** there and in durable state.
+- The master runs the Plan **Stage Spec** through a provider-agnostic **Stage Runner** and applies the **Plan Gate** to its **Stage Output**; the gate transitions the **Overmind Workpad** to `planning` and then to the gate outcome (`planning`→proceed, `pending`, `blocked`, or `failed`), deriving the transition only from `status` + the **Reason Code**, never from the runner provider or natural-language prose.
+- An absent or schema-invalid Plan **Stage Output** is `failed`/`invalid_stage_output` (fail closed — no forward transition); natural-language sentinels are a fallback diagnostic only and never produce a `success`/`pending`/`blocked` transition.
+- #46 only parses `follow_up_requests`; a `blocking` follow-up (or `blocks_current_job: true`) forces the **Plan Gate** to `blocked`/`blocking_dependency_unresolved`. Creating the follow-up issue is a later slice (#43).
 
 ## Example Dialogue
 

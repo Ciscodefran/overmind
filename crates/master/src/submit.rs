@@ -1,17 +1,11 @@
 //! Master-side `submit-test-job` flow — spec §6.
 
-use crate::amqp::{
-    channel_has_unroutable_returns, declare_reply_queue, publish_job_mandatory, AmqpClient,
-};
 use crate::config::MasterConfig;
 use crate::protocol::{Job, JobResult, JobStatus};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use chrono::{SecondsFormat, Utc};
-use futures_util::StreamExt;
-use lapin::options::{BasicAckOptions, BasicConsumeOptions};
-use lapin::types::FieldTable;
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Default command run inside the busybox container when the operator
@@ -106,13 +100,6 @@ pub fn select_cmd(
     } else {
         effective_cmd(test_cmd_env)
     }
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Master-side flow. Returns the ExitCode that `main()` should
@@ -248,25 +235,6 @@ pub async fn submit_test_job_inner_raw(
     )
     .map_err(|e| anyhow!(e))?;
 
-    let client = AmqpClient::connect(amqp_url).await?;
-    // `open_channel` enables publisher confirms — required for the
-    // mandatory-returns detection we do after publishing.
-    let channel = client.open_channel().await?;
-
-    let reply_queue = declare_reply_queue(&channel, &job_id).await?;
-
-    // Start consuming the reply queue *before* publishing so we cannot
-    // miss a fast reply.
-    let mut reply_consumer = channel
-        .basic_consume(
-            &reply_queue,
-            &format!("submit-{job_id}"),
-            BasicConsumeOptions::default(),
-            FieldTable::default(),
-        )
-        .await
-        .with_context(|| format!("consuming reply queue {reply_queue}"))?;
-
     let submitted_at = crate::protocol::now_rfc3339();
     let deadline_at = Utc::now()
         .checked_add_signed(chrono::Duration::from_std(SUBMIT_TIMEOUT)?)
@@ -283,81 +251,8 @@ pub async fn submit_test_job_inner_raw(
         timeout_ms: SUBMIT_TIMEOUT.as_millis() as u64,
         assert_nfs,
     };
-    let payload = serde_json::to_vec(&job).context("serializing job payload")?;
 
-    let deadline = Instant::now() + SUBMIT_TIMEOUT;
-
-    publish_job_mandatory(
-        &channel,
-        worker_id,
-        &payload,
-        &job_id,
-        &reply_queue,
-        SUBMIT_TIMEOUT.as_millis() as u64,
-        now_unix_secs(),
-    )
-    .await?;
-
-    // Drain publisher confirms once. Because confirms were enabled on
-    // the channel and this is the only publish in flight, a non-empty
-    // returns list means the broker bounced the message as unroutable.
-    if channel_has_unroutable_returns(&channel).await? {
-        return Err(anyhow!("unroutable: no queue for {worker_id}"));
-    }
-    tracing::info!("job {job_id} dispatched to {worker_id}");
-
-    let result = loop {
-        tokio::select! {
-            biased;
-            maybe_delivery = reply_consumer.next() => {
-                let delivery = match maybe_delivery {
-                    Some(Ok(d)) => d,
-                    Some(Err(e)) => {
-                        return Err(anyhow!("reply consumer error: {e}"));
-                    }
-                    None => {
-                        return Err(anyhow!("reply consumer stream ended unexpectedly"));
-                    }
-                };
-                let correlation_ok = delivery
-                    .properties
-                    .correlation_id()
-                    .as_ref()
-                    .map(|s| s.as_str() == job_id)
-                    .unwrap_or(false);
-                if !correlation_ok {
-                    tracing::warn!(
-                        "ignoring reply with mismatched correlation-id (expected {job_id}, got {:?})",
-                        delivery.properties.correlation_id()
-                    );
-                    if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
-                        tracing::warn!("ack failed for wrong-correlation delivery: {e}");
-                    }
-                    continue;
-                }
-                if let Err(e) = delivery.ack(BasicAckOptions::default()).await {
-                    tracing::warn!("ack failed for matched delivery {job_id}: {e}");
-                }
-                match serde_json::from_slice::<JobResult>(&delivery.data) {
-                    Ok(r) => break r,
-                    Err(e) => {
-                        return Err(anyhow!("job {job_id} got unparseable reply: {e}"));
-                    }
-                }
-            }
-            _ = tokio::time::sleep_until(deadline.into()) => {
-                return Err(anyhow!(
-                    "timed out after {}s waiting for worker-{worker_id}",
-                    SUBMIT_TIMEOUT.as_secs()
-                ));
-            }
-        }
-    };
-
-    drop(reply_consumer);
-    drop(channel);
-    drop(client);
-    Ok(result)
+    crate::job_transport::submit_and_await(amqp_url, worker_id, &job, SUBMIT_TIMEOUT).await
 }
 
 /// Slice 2/5 interpretation layer: maps a parsed [`JobResult`] to the

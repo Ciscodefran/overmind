@@ -1261,6 +1261,12 @@ impl GhWorkpadStore {
         Self { repo: repo.into() }
     }
 
+    /// The already-resolved `owner/name`. Lets the caller reuse the
+    /// slug instead of re-running `gh repo view` a second time.
+    pub fn slug(&self) -> &str {
+        &self.repo
+    }
+
     fn gh_json(args: &[String]) -> Result<Vec<u8>> {
         let out = std::process::Command::new("gh")
             .args(args)
@@ -2229,7 +2235,9 @@ fn run_claim_issue(
             return ExitCode::from(1);
         }
     };
-    let repo_slug = store_repo_slug(repo_path);
+    // Reuse the slug the store already resolved (no second `gh repo
+    // view`); `from_repo_path` already hard-failed if it was bad.
+    let repo_slug = store.slug().to_string();
     let default_branch = repo_default_branch(repo_path);
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2274,20 +2282,6 @@ fn run_claim_issue(
             }
         }
     })
-}
-
-/// `owner/name` from `gh repo view`; empty string on failure (the claim
-/// still runs — repo_slug only feeds template rendering, and a bad slug
-/// surfaces as a normal claim/Workpad outcome, not a crash).
-fn store_repo_slug(repo_path: &std::path::Path) -> String {
-    std::process::Command::new("gh")
-        .args(["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"])
-        .current_dir(repo_path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
 }
 
 /// Default branch from `gh repo view`; falls back to "main".
@@ -2586,3 +2580,7 @@ Out-of-scope items the reviewer raised (partial-state if `claim_job` fails after
 ## Execution-discovered plan defect (Task 7 e2e, 2026-05-17)
 
 Task 7 execution found that the M2 fix (canonical Workpad JSON → compact `serde_json::to_string`, so `"state":"claimed"` with no colon-space) was not propagated to `slice45_e2e.sh`'s grep assertions, which still used the pretty form `"state": "claimed"` (colon-space) and therefore never matched. Fixed all four JSON-field assertions to whitespace-agnostic `grep -Eq '"<key>":[[:space:]]*"<val>"'` (matches compact and pretty). Plan corrected above; behavior of the implementation is unchanged.
+
+## Task 7 code-quality review fixes (2026-05-17)
+
+`APPROVE` with 2 Minors. Applied: **Minor 1** — `GhWorkpadStore` now exposes `slug()`; `run_claim_issue` reuses it instead of a second redundant `gh repo view` (the old `store_repo_slug` helper + its dead `""`-fallback/misleading doc-comment are removed; `from_repo_path` already hard-fails on a bad slug). **Minor 2** (benign `repo_default_branch` → `"main"` silent default) — explicitly out of #45 single-account scope per the reviewer (only feeds a rendered prompt string; `branch_name` is derived independently); left as documented plan behavior, a note for #46. (Supersedes the `store_repo_slug` mention in the M3 entry above.)

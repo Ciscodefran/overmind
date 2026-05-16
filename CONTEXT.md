@@ -40,6 +40,10 @@ _Avoid_: config getter, schema lookup, find_worker check
 The Master boundary that owns the `overmind master` lifecycle — registry startup, AMQP connection, heartbeat ingestor/reaper startup, shutdown handling, failure policy, and cleanup — independently of CLI argument dispatch.
 _Avoid_: CLI, run_master, main
 
+**NFS Assertion Execution**:
+The Worker behavior, behind a single interface within the Worker Execution Module, that runs an `assert_nfs` **Worker Job** — marker preflight, the in-flight NFS watchdog, container-id watching, the outer timeout with abandoned-container cleanup, stdout capture, and NFS-specific **Job Result** mapping.
+_Avoid_: NFS handler, consume-loop NFS logic, inline assertion branch
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -51,6 +55,7 @@ _Avoid_: CLI, run_master, main
 - A **Job Result** is master-visible wire protocol; a **Lane Transition** is worker-local heartbeat state.
 - Command paths obtain config decisions through a **Config Capability Query**; the config module owns the invariant, callers own only the operator-facing wording and exit code.
 - The CLI shell parses arguments, presents config-load failures, and maps the **Master Daemon Runtime** result to a process exit code; it does not own daemon lifecycle.
+- **Worker Job Execution** delegates an `assert_nfs` **Worker Job** to **NFS Assertion Execution** and emits the surrounding Working/Idle **Lane Transitions** itself; the **Worker AMQP Consume Loop** never owns NFS orchestration.
 
 ## Example Dialogue
 

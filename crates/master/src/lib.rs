@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod config;
 pub mod daemon;
 pub mod heartbeat;
+pub mod job_transport;
 pub mod nfs;
 pub mod protocol;
 pub mod registry;

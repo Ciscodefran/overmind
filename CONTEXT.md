@@ -44,6 +44,10 @@ _Avoid_: CLI, run_master, main
 The Worker behavior, behind a single interface within the Worker Execution Module, that runs an `assert_nfs` **Worker Job** — marker preflight, the in-flight NFS watchdog, container-id watching, the outer timeout with abandoned-container cleanup, stdout capture, and NFS-specific **Job Result** mapping.
 _Avoid_: NFS handler, consume-loop NFS logic, inline assertion branch
 
+**Job Transport**:
+The AMQP control-plane seam for the tracer **Worker Job** path — submitting a **Worker Job** and awaiting its correlated **Job Result** (master), and consuming Worker Jobs and publishing Job replies (worker) — owning channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check. Heartbeat transport is separate.
+_Avoid_: lapin wrapper, AMQP client, channel helper
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -56,6 +60,7 @@ _Avoid_: NFS handler, consume-loop NFS logic, inline assertion branch
 - Command paths obtain config decisions through a **Config Capability Query**; the config module owns the invariant, callers own only the operator-facing wording and exit code.
 - The CLI shell parses arguments, presents config-load failures, and maps the **Master Daemon Runtime** result to a process exit code; it does not own daemon lifecycle.
 - **Worker Job Execution** delegates an `assert_nfs` **Worker Job** to **NFS Assertion Execution** and emits the surrounding Working/Idle **Lane Transitions** itself; the **Worker AMQP Consume Loop** never owns NFS orchestration.
+- Master submit and the **Worker AMQP Consume Loop** exchange **Worker Jobs** and **Job Results** through **Job Transport**; lapin channels, consumers, reply queues, delivery metadata, ACK policy, and the mandatory-return check live only there (heartbeat transport is a separate follow-up).
 
 ## Example Dialogue
 

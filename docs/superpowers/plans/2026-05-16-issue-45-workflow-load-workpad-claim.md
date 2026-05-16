@@ -2002,7 +2002,12 @@ async fn block_invalid_workflow(
         updated_at: now(),
         blocked: Some(BlockedInfo {
             reason: err.reason_code().to_string(),
-            offending: err.offending_field(),
+            // `detail()` (not `offending_field()`): for Template errors
+            // only `detail()` carries the offending placeholder (e.g.
+            // `not_a_var`); for Missing/Schema/Shape it still names the
+            // file. The Workpad's `offending` must be actionable, so it
+            // gets the file/field *and* the specific cause.
+            offending: err.detail(),
             human_action: err.human_action(),
         }),
     };
@@ -2548,3 +2553,7 @@ Adversarial plan review returned `REVISE (1 blocker, 4 majors)`. All findings ap
 - Test-count expectations updated: `render_tests` 5, `workpad_tests` 5; 26 new tests total.
 
 All review-confirmed correct (codebase anchors/line numbers, serde `flatten`+`Option` round-trip, `Runner` lowercase deserialize, `gh api` POST/PATCH/`--paginate --jq` semantics, migration `execute_batch` multi-statement, exit-code scheme, YAGNI cut vs the PRD durable-state list) — kept as-is.
+
+## Execution-discovered plan defect (Task 6, 2026-05-17)
+
+During subagent-driven execution of Task 6, the implementer found a test/impl inconsistency the adversarial review and spec self-review both missed: `block_invalid_workflow` used `err.offending_field()`, but Task 6's own test `invalid_template_blocks_and_claims_nothing` asserts the Workpad body contains `not_a_var`. For `WorkflowError::Template`, `offending_field()` returns only the field path (`stages[0].plan.prompt_template`); the offending placeholder name lives in `detail()`. Resolved by `offending: err.detail()` — strictly more informative (file/field **and** specific cause), AC-compliant ("record the invalid file/field"), and keeps both blocked tests green without weakening them. Plan corrected above to match; one-symbol change.

@@ -69,6 +69,15 @@ pub struct WorkpadClaim {
     pub lane: String,
     pub stage: String,
     pub updated_at: String,
+    /// AC2 (#51): the last recorded heartbeat, threaded from the
+    /// re-read `JobRow.last_heartbeat_at`. `serde(default,
+    /// skip_serializing_if)` means NO migration (the value is already
+    /// the #47 v3 `jobs.last_heartbeat_at` TEXT column) and
+    /// already-persisted Workpad bodies (written before #51) still
+    /// parse (the field defaults to `None`). It is `None` at claim time
+    /// (no heartbeat yet) and `Some` once a stage/lane persisted one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", flatten)]
     pub blocked: Option<BlockedInfo>,
 }
@@ -80,8 +89,38 @@ fn de_state<'de, D: serde::Deserializer<'de>>(de: D) -> Result<WorkpadState, D::
     WorkpadState::deserialize(de)
 }
 
+/// AC2 (#51), PURE: can the job keep waiting (no human needed *yet*)?
+/// Active states + `Pending` can keep waiting; `Blocked`/`Failed` →
+/// false (needs a human); `PrOpened` → false (done, nothing to wait
+/// for). Closed-enum exhaustive — NO new `WorkpadState`.
+pub fn continue_waiting_for(state: WorkpadState) -> bool {
+    match state {
+        WorkpadState::Claimed
+        | WorkpadState::Planning
+        | WorkpadState::Executing
+        | WorkpadState::Verifying
+        | WorkpadState::Pending => true,
+        WorkpadState::PrOpened | WorkpadState::Blocked | WorkpadState::Failed => false,
+    }
+}
+
+/// AC2 (#51), PURE: does this state need human intervention?
+/// `Blocked`/`Failed`/`Pending` → true; every active state + `PrOpened`
+/// → false. Closed-enum exhaustive — NO new `WorkpadState`.
+pub fn human_intervention_for(state: WorkpadState) -> bool {
+    match state {
+        WorkpadState::Blocked | WorkpadState::Failed | WorkpadState::Pending => true,
+        WorkpadState::Claimed
+        | WorkpadState::Planning
+        | WorkpadState::Executing
+        | WorkpadState::Verifying
+        | WorkpadState::PrOpened => false,
+    }
+}
+
 /// Render the canonical Workpad comment body: the exact heading, a one
-/// line human summary, then the fenced ```json machine source of truth.
+/// line human summary, the AC2 (#51) Workpad Liveness Exposure status
+/// block, then the fenced ```json machine source of truth.
 pub fn render_workpad_body(c: &WorkpadClaim) -> String {
     // Compact (single-line) on purpose: a pretty-printed value that
     // itself contains a newline + ```` ``` ```` (e.g. a human_action
@@ -107,7 +146,53 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
             c.workflow_ref
         ),
     };
-    format!("{WORKPAD_HEADING}\n\n{summary}\n\n```json\n{json}\n```\n")
+    // Fence-safe: the summary likewise embeds BlockedInfo.reason/
+    // offending/human_action as plain (NOT JSON-encoded) text BEFORE
+    // the ```json fence and renders EARLIER than the AC2 block, so a
+    // `\n` + ```` ```json ```` here would let `extract_json_block`
+    // latch a false fence first. Same newline->space flattening as the
+    // AC2 running value; behavior-preserving for every current static
+    // human_action (none contain newlines).
+    let summary = summary.replace('\n', " ");
+    // AC2 (#51) Workpad Liveness Exposure: a deterministic, e2e- and
+    // unit-greppable status block exposing the five AC2 items WHEN THE
+    // WORKPAD IS OBSERVED. Phase-2a stages run synchronously (no
+    // mid-stage live heartbeating — that is the Phase-2c long-running
+    // container model, EXCLUDED); this block exposes status between/
+    // after stage writes and for over-budget/pending/blocked states.
+    // The three derived items are render-time TEXT (NOT new typed JSON
+    // fields — the parsed WorkpadClaim contract stays minimal).
+    let last_heartbeat = c.last_heartbeat_at.as_deref().unwrap_or("n/a");
+    let running = match &c.blocked {
+        // pending/blocked carry the wait condition / human action in
+        // the existing BlockedInfo (no new field).
+        Some(b) => format!("{} — {}", b.reason, b.human_action),
+        None => format!("stage {} running", c.stage),
+    };
+    // Fence-safe + D4 single-line: the running value is embedded as
+    // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n` +
+    // ```` ```json ```` inside reason/human_action would let
+    // `extract_json_block` latch a FALSE fence and corrupt the
+    // machine-parsed Workpad contract (#42 reconcile / slice51 e2e).
+    // Collapsing every newline to a space keeps this AC2 label
+    // deterministic and single-line-greppable (D4) and is
+    // behavior-preserving for all current static human_action values
+    // (none contain newlines).
+    let running = running.replace('\n', " ");
+    let liveness = format!(
+        "**Workpad Liveness (AC2):**\n\
+         - current stage: `{}`\n\
+         - last heartbeat: `{}`\n\
+         - running command / wait condition: {}\n\
+         - continue waiting: `{}`\n\
+         - human intervention needed: `{}`",
+        c.stage,
+        last_heartbeat,
+        running,
+        continue_waiting_for(c.state),
+        human_intervention_for(c.state),
+    );
+    format!("{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n")
 }
 
 /// Extract the contents of the first fenced ```json block (test/parsing
@@ -368,6 +453,7 @@ mod workpad_tests {
             lane: "lane-0".into(),
             stage: "plan".into(),
             updated_at: "2026-05-16T00:00:00Z".into(),
+            last_heartbeat_at: None,
             blocked: None,
         }
     }
@@ -467,5 +553,177 @@ mod workpad_tests {
         assert_eq!(after.body, "## Overmind Workpad\nsecond");
         // Still exactly one Workpad for the issue.
         assert_eq!(store.comment_count(45), 1);
+    }
+
+    #[test]
+    fn continue_waiting_for_is_exhaustive_over_the_closed_8() {
+        // Active + Pending can keep waiting; Blocked/Failed/PrOpened
+        // cannot. Closed 8-variant set — NO new WorkpadState.
+        assert!(continue_waiting_for(WorkpadState::Claimed));
+        assert!(continue_waiting_for(WorkpadState::Planning));
+        assert!(continue_waiting_for(WorkpadState::Executing));
+        assert!(continue_waiting_for(WorkpadState::Verifying));
+        assert!(continue_waiting_for(WorkpadState::Pending));
+        assert!(!continue_waiting_for(WorkpadState::Blocked));
+        assert!(!continue_waiting_for(WorkpadState::Failed));
+        assert!(!continue_waiting_for(WorkpadState::PrOpened));
+    }
+
+    #[test]
+    fn human_intervention_for_is_exhaustive_over_the_closed_8() {
+        assert!(human_intervention_for(WorkpadState::Blocked));
+        assert!(human_intervention_for(WorkpadState::Failed));
+        // Pending = waiting for a human decision: can keep waiting AND human input required.
+        assert!(human_intervention_for(WorkpadState::Pending));
+        assert!(!human_intervention_for(WorkpadState::Claimed));
+        assert!(!human_intervention_for(WorkpadState::Planning));
+        assert!(!human_intervention_for(WorkpadState::Executing));
+        assert!(!human_intervention_for(WorkpadState::Verifying));
+        assert!(!human_intervention_for(WorkpadState::PrOpened));
+    }
+
+    #[test]
+    fn ac2_block_surfaces_all_five_items_on_a_progressing_path() {
+        let mut c = claim();
+        c.state = WorkpadState::Executing;
+        c.stage = "execute".into();
+        c.last_heartbeat_at = Some("2026-05-18T00:05:00.000Z".into());
+        let body = render_workpad_body(&c);
+        // The five AC2 items, deterministic + greppable.
+        assert!(body.contains("**Workpad Liveness (AC2):**"));
+        assert!(body.contains("- current stage: `execute`"));
+        assert!(body.contains("- last heartbeat: `2026-05-18T00:05:00.000Z`"));
+        assert!(body.contains("- running command / wait condition: stage execute running"));
+        assert!(body.contains("- continue waiting: `true`"));
+        assert!(body.contains("- human intervention needed: `false`"));
+        // The JSON machine block still parses + carries the new field.
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&body).unwrap()).unwrap();
+        assert_eq!(v["last_heartbeat_at"], "2026-05-18T00:05:00.000Z");
+    }
+
+    #[test]
+    fn ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition() {
+        let mut c = claim();
+        c.state = WorkpadState::Blocked;
+        c.stage = "-".into();
+        c.last_heartbeat_at = None;
+        c.blocked = Some(BlockedInfo {
+            reason: "blocking_dependency_unresolved".into(),
+            offending: "verify.json".into(),
+            human_action: "Resolve the dependency, then re-run.".into(),
+        });
+        let body = render_workpad_body(&c);
+        assert!(body.contains("- last heartbeat: `n/a`"));
+        assert!(body.contains(
+            "- running command / wait condition: blocking_dependency_unresolved — Resolve the dependency, then re-run."
+        ));
+        assert!(body.contains("- continue waiting: `false`"));
+        assert!(body.contains("- human intervention needed: `true`"));
+    }
+
+    #[test]
+    fn last_heartbeat_at_serde_defaults_when_absent_in_an_old_body() {
+        // A pre-#51 Workpad JSON (no last_heartbeat_at key) still parses
+        // — serde(default) → None — so reconciliation/parsers do not
+        // break on already-persisted bodies (NO migration).
+        let old = r#"{"job_id":"j","attempt_id":"j-1","issue_number":45,
+            "state":"claimed","workflow_ref":"w@h","workflow_hash":"h",
+            "account":"a","lane":"0","stage":"plan",
+            "updated_at":"2026-05-16T00:00:00Z"}"#;
+        let parsed: WorkpadClaim = serde_json::from_str(old).expect("old body still parses");
+        assert_eq!(parsed.last_heartbeat_at, None);
+        assert!(parsed.blocked.is_none());
+    }
+
+    #[test]
+    fn last_heartbeat_at_is_skipped_when_none_and_present_when_some() {
+        // skip_serializing_if = Option::is_none: absent in JSON when
+        // None, present when Some (round-trips).
+        let mut c = claim();
+        let body_none = render_workpad_body(&c);
+        let j_none = extract_json_block(&body_none).unwrap();
+        assert!(
+            !j_none.contains("last_heartbeat_at"),
+            "None must be skipped in the serialized JSON"
+        );
+        c.last_heartbeat_at = Some("2026-05-18T01:02:03.000Z".into());
+        let body_some = render_workpad_body(&c);
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&body_some).unwrap()).unwrap();
+        assert_eq!(v["last_heartbeat_at"], "2026-05-18T01:02:03.000Z");
+    }
+
+    #[test]
+    fn ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence() {
+        // Regression ([MAJ] Task-4 review): the AC2 running-command /
+        // wait-condition value embeds BlockedInfo.reason/human_action as
+        // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n`
+        // + ```` ```json ```` in human_action would let
+        // extract_json_block latch that FALSE fence and return the
+        // INJECTED object instead of the real WorkpadClaim — corrupting
+        // the machine-parsed Workpad contract (#42 reconcile / slice51
+        // e2e). The fix collapses newlines to spaces so the only
+        // `\n```json` is the true fence. Mirrors
+        // json_block_survives_a_fenced_snippet_in_a_string_value.
+        let mut c = claim();
+        c.state = WorkpadState::Blocked;
+        c.stage = "-".into();
+        c.blocked = Some(BlockedInfo {
+            reason: "invalid_workflow".into(),
+            offending: "OVERMIND_WORKFLOW.md".into(),
+            human_action: "Fix it:\n```json\n{\"injected\":true}\n```\nthen retry.".into(),
+        });
+        let body = render_workpad_body(&c);
+        // (a) extract_json_block returns the REAL WorkpadClaim JSON, not
+        // the injected fenced object.
+        let json = extract_json_block(&body).expect("json block present");
+        let v: serde_json::Value =
+            serde_json::from_str(&json).expect("still valid json despite the fence");
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "invalid_workflow");
+        assert!(
+            v.get("injected").is_none(),
+            "the injected fenced object must NOT be what extract_json_block returns"
+        );
+        // (b) the AC2 running line is genuinely single-line: the
+        // `\n```json\n` in human_action got flattened to spaces, so no
+        // false ```json OPENER (the exact `\`\`\`json\n` literal
+        // extract_json_block searches for) appears before the real
+        // fence. A bare, newline-less "```json " substring is harmless
+        // (and is exactly the expected flattened content), so we assert
+        // against the opener extract_json_block actually matches, not
+        // the bare substring.
+        let real_fence = body.find("```json\n").expect("real json fence present");
+        assert!(
+            !body[..real_fence].contains("```json\n"),
+            "no false ```json\\n opener may precede the real machine block"
+        );
+        // The five AC2 labels are each still on their own single line.
+        for label in [
+            "- current stage: `",
+            "- last heartbeat: `",
+            "- running command / wait condition: ",
+            "- continue waiting: `",
+            "- human intervention needed: `",
+        ] {
+            let at = body
+                .find(label)
+                .unwrap_or_else(|| panic!("label {label:?} present"));
+            let line_end = body[at..].find('\n').map(|n| at + n).unwrap_or(body.len());
+            // The line for each AC2 label contains no embedded newline
+            // (single-line-greppable per D4).
+            assert!(
+                !body[at..line_end].contains('\n'),
+                "AC2 label {label:?} must stay on a single line"
+            );
+        }
+        // The running value specifically flattened the fence to spaces.
+        assert!(
+            body.contains(
+                "- running command / wait condition: invalid_workflow — Fix it: ```json {\"injected\":true} ``` then retry."
+            ),
+            "running value must be the newline-flattened single line"
+        );
     }
 }

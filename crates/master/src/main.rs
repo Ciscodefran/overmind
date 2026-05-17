@@ -679,6 +679,61 @@ fn run_claim_issue(
                 return ExitCode::from(1);
             }
         };
+        // Duplicate-dispatch guard (#51, D1/D2/D6/D7): a READ-ONLY
+        // pre-dispatch go/no-go check BEFORE the new Lane Claim. The
+        // allow/deny is binary on whether the issue was ever claimed
+        // (NOT a jobs.state equality — the #50 T3/T5 footgun). A
+        // non-Allow verdict is the operator-precondition family: a loud
+        // specific stderr line + exit 2 + NO claim_job (no new lane).
+        // The guard NEVER writes/corrects the Workpad (that is #42) and
+        // implements NO recovery (that is Phase 2c). There is no
+        // --force/auto-retry (Phase-2a "no stale-job auto-restart").
+        // ActiveOvermindPrExists is referenced only for the
+        // RejectActivePr operator label (no new ReasonCode).
+        match overmind::dispatch_guard::guard_dispatch(issue_number, &state).await {
+            Ok(overmind::dispatch_guard::DispatchVerdict::Allow) => {}
+            Ok(overmind::dispatch_guard::DispatchVerdict::RejectActivePr { number, url }) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: not starting a new lane: issue {issue_number} already has an active PR \
+                     (#{number} {url}) [{}]",
+                    overmind::stage::ReasonCode::ActiveOvermindPrExists.as_str()
+                );
+                return ExitCode::from(2);
+            }
+            Ok(overmind::dispatch_guard::DispatchVerdict::RejectActiveJob { state: s }) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: not starting a new lane: issue {issue_number} already has an active job \
+                     (state: {s})"
+                );
+                return ExitCode::from(2);
+            }
+            Ok(overmind::dispatch_guard::DispatchVerdict::RejectWorkpadOccupied { state: s }) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: not starting a new lane: issue {issue_number} already has an occupied \
+                     Workpad (state: {s})"
+                );
+                return ExitCode::from(2);
+            }
+            Ok(overmind::dispatch_guard::DispatchVerdict::SurfaceAmbiguous { state: s }) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: not starting a new lane: issue {issue_number} has an ambiguous prior \
+                     attempt (state: {s}); surface it as failed/pending instead of starting another \
+                     lane"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: claim-issue infrastructure failure: dispatch guard: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        }
         let req = overmind::claim::ClaimRequest {
             repo_path: repo_path.to_path_buf(),
             repo_slug,

@@ -497,6 +497,7 @@ async fn write_workpad(
         lane: job.lane.clone(),
         stage: stage.to_string(),
         updated_at: now(),
+        last_heartbeat_at: job.last_heartbeat_at.clone(),
         blocked: reason.map(|(code, offending, action)| BlockedInfo {
             reason: code.to_string(),
             offending,

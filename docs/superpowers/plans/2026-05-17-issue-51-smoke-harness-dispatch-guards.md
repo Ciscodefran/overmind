@@ -958,6 +958,14 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
             c.workflow_ref
         ),
     };
+    // Fence-safe: the summary likewise embeds BlockedInfo.reason/
+    // offending/human_action as plain (NOT JSON-encoded) text BEFORE
+    // the ```json fence and renders EARLIER than the AC2 block, so a
+    // `\n` + ```` ```json ```` here would let `extract_json_block`
+    // latch a false fence first. Same newline->space flattening as the
+    // AC2 running value; behavior-preserving for every current static
+    // human_action (none contain newlines).
+    let summary = summary.replace('\n', " ");
     // AC2 (#51) Workpad Liveness Exposure: a deterministic, e2e- and
     // unit-greppable status block exposing the five AC2 items WHEN THE
     // WORKPAD IS OBSERVED. Phase-2a stages run synchronously (no
@@ -973,6 +981,16 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
         Some(b) => format!("{} — {}", b.reason, b.human_action),
         None => format!("stage {} running", c.stage),
     };
+    // Fence-safe + D4 single-line: the running value is embedded as
+    // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n` +
+    // ```` ```json ```` inside reason/human_action would let
+    // `extract_json_block` latch a FALSE fence and corrupt the
+    // machine-parsed Workpad contract (#42 reconcile / slice51 e2e).
+    // Collapsing every newline to a space keeps this AC2 label
+    // deterministic and single-line-greppable (D4) and is
+    // behavior-preserving for all current static human_action values
+    // (none contain newlines).
+    let running = running.replace('\n', " ");
     let liveness = format!(
         "**Workpad Liveness (AC2):**\n\
          - current stage: `{}`\n\
@@ -1084,6 +1102,7 @@ Then add these AC2 tests at the END of `mod workpad_tests` (after the existing `
     fn human_intervention_for_is_exhaustive_over_the_closed_8() {
         assert!(human_intervention_for(WorkpadState::Blocked));
         assert!(human_intervention_for(WorkpadState::Failed));
+        // Pending = waiting for a human decision: can keep waiting AND human input required.
         assert!(human_intervention_for(WorkpadState::Pending));
         assert!(!human_intervention_for(WorkpadState::Claimed));
         assert!(!human_intervention_for(WorkpadState::Planning));
@@ -1163,12 +1182,85 @@ Then add these AC2 tests at the END of `mod workpad_tests` (after the existing `
             serde_json::from_str(&extract_json_block(&body_some).unwrap()).unwrap();
         assert_eq!(v["last_heartbeat_at"], "2026-05-18T01:02:03.000Z");
     }
+
+    #[test]
+    fn ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence() {
+        // Regression ([MAJ] Task-4 review): the AC2 running-command /
+        // wait-condition value embeds BlockedInfo.reason/human_action as
+        // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n`
+        // + ```` ```json ```` in human_action would let
+        // extract_json_block latch that FALSE fence and return the
+        // INJECTED object instead of the real WorkpadClaim — corrupting
+        // the machine-parsed Workpad contract (#42 reconcile / slice51
+        // e2e). The fix collapses newlines to spaces so the only
+        // `\n```json` is the true fence. Mirrors
+        // json_block_survives_a_fenced_snippet_in_a_string_value.
+        let mut c = claim();
+        c.state = WorkpadState::Blocked;
+        c.stage = "-".into();
+        c.blocked = Some(BlockedInfo {
+            reason: "invalid_workflow".into(),
+            offending: "OVERMIND_WORKFLOW.md".into(),
+            human_action: "Fix it:\n```json\n{\"injected\":true}\n```\nthen retry.".into(),
+        });
+        let body = render_workpad_body(&c);
+        // (a) extract_json_block returns the REAL WorkpadClaim JSON, not
+        // the injected fenced object.
+        let json = extract_json_block(&body).expect("json block present");
+        let v: serde_json::Value =
+            serde_json::from_str(&json).expect("still valid json despite the fence");
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "invalid_workflow");
+        assert!(
+            v.get("injected").is_none(),
+            "the injected fenced object must NOT be what extract_json_block returns"
+        );
+        // (b) the AC2 running line is genuinely single-line: the
+        // `\n```json\n` in human_action got flattened to spaces, so no
+        // false ```json OPENER (the exact `\`\`\`json\n` literal
+        // extract_json_block searches for) appears before the real
+        // fence. A bare, newline-less "```json " substring is harmless
+        // (and is exactly the expected flattened content), so we assert
+        // against the opener extract_json_block actually matches, not
+        // the bare substring.
+        let real_fence = body.find("```json\n").expect("real json fence present");
+        assert!(
+            !body[..real_fence].contains("```json\n"),
+            "no false ```json\\n opener may precede the real machine block"
+        );
+        // The five AC2 labels are each still on their own single line.
+        for label in [
+            "- current stage: `",
+            "- last heartbeat: `",
+            "- running command / wait condition: ",
+            "- continue waiting: `",
+            "- human intervention needed: `",
+        ] {
+            let at = body
+                .find(label)
+                .unwrap_or_else(|| panic!("label {label:?} present"));
+            let line_end = body[at..].find('\n').map(|n| at + n).unwrap_or(body.len());
+            // The line for each AC2 label contains no embedded newline
+            // (single-line-greppable per D4).
+            assert!(
+                !body[at..line_end].contains('\n'),
+                "AC2 label {label:?} must stay on a single line"
+            );
+        }
+        // The running value specifically flattened the fence to spaces.
+        assert!(
+            body.contains(
+                "- running command / wait condition: invalid_workflow — Fix it: ```json {\"injected\":true} ``` then retry."
+            ),
+            "running value must be the newline-flattened single line"
+        );
+    }
 ```
 
 - [ ] **Step 5: Run the workpad tests (the existing ones + the new AC2 ones) to verify they pass**
 
 Run: `cargo test -p overmind workpad_tests 2>&1 | tail -12`
-Expected: PASS — the existing `workpad_tests` STILL green (incl. `state_round_trips_as_snake_case`'s `assert_eq!(all.len(), 8)`, `body_starts_with_exact_heading_and_has_canonical_json`, `blocked_body_carries_reason_offending_and_human_action`, `json_block_survives_a_fenced_snippet_in_a_string_value`, `fake_store_is_find_or_create_idempotent`) PLUS the 6 new AC2 tests (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`). The closed `WorkpadState` 8-variant set is unchanged (`assert_eq!(all.len(), 8)` green).
+Expected: PASS — the existing `workpad_tests` STILL green (incl. `state_round_trips_as_snake_case`'s `assert_eq!(all.len(), 8)`, `body_starts_with_exact_heading_and_has_canonical_json`, `blocked_body_carries_reason_offending_and_human_action`, `json_block_survives_a_fenced_snippet_in_a_string_value`, `fake_store_is_find_or_create_idempotent`) PLUS the 7 new AC2 tests (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`, `ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence`). The closed `WorkpadState` 8-variant set is unchanged (`assert_eq!(all.len(), 8)` green).
 
 - [ ] **Step 6: Run the touched-crate suites (claim/plan_gate/pr_lifecycle) to prove the threading compiled clean + their tests are green**
 
@@ -1184,7 +1276,7 @@ Expected: PASS — the `plan_gate` gate/runner/orchestration suites green (the `
 - [ ] **Step 7: Prove the merged suites + `heartbeat_db` are UNCHANGED-green + count**
 
 Run: `cargo test --workspace > /tmp/t51.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t51.txt | tail -1; grep '^test result:' /tmp/t51.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
-Expected: a line reporting `478 passed, 1 ignored` — the 453 baseline + 19 `dispatch_guard_tests` (Tasks 2/3: 12 + 7) + EXACTLY 6 net-new `workpad_tests` (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`). The `fn claim()` fixture line + the 5 in-tree `WorkpadClaim { … }` constructors (incl. BOTH `claim.rs` builds — `block_invalid_workflow` state-Blocked and `claim_issue` state-Claimed) (`claim.rs` × 2, `plan_gate::write_workpad`, `pr_lifecycle::write_pr_workpad`, the `workpad_tests` fixture) gain the one new field — those are EDITS, not new tests, and do not change any existing test's pass/fail. 453 + 19 + 6 = **478** (see Self-Review §5 for the exact arithmetic, which is canonical). `heartbeat_db` `version == 3` unchanged; `state.rs` `MIGRATIONS` byte-UNCHANGED; the closed `WorkpadState`(8)/`ReasonCode` UNCHANGED.
+Expected: a line reporting `479 passed, 1 ignored` — the 453 baseline + 19 `dispatch_guard_tests` (Tasks 2/3: 12 + 7) + EXACTLY 7 net-new `workpad_tests` (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`, `ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence`). The `fn claim()` fixture line + the 5 in-tree `WorkpadClaim { … }` constructors (incl. BOTH `claim.rs` builds — `block_invalid_workflow` state-Blocked and `claim_issue` state-Claimed) (`claim.rs` × 2, `plan_gate::write_workpad`, `pr_lifecycle::write_pr_workpad`, the `workpad_tests` fixture) gain the one new field — those are EDITS, not new tests, and do not change any existing test's pass/fail. 453 + 19 + 7 = **479** (see Self-Review §5 for the exact arithmetic, which is canonical). `heartbeat_db` `version == 3` unchanged; `state.rs` `MIGRATIONS` byte-UNCHANGED; the closed `WorkpadState`(8)/`ReasonCode` UNCHANGED.
 
 - [ ] **Step 8: Commit**
 
@@ -1212,7 +1304,7 @@ plan_gate.rs/pr_lifecycle.rs/claim.rs changed (gate logic / gate_* /
 run_*_stage / run_*_via_container / GateOutcome / open_pr /
 compose_pr_body byte-UNCHANGED). Closed WorkpadState(8) + ReasonCode
 UNCHANGED; state.rs MIGRATIONS byte-UNCHANGED; heartbeat_db version==3
-unchanged (workspace 478 passed, 1 ignored).
+unchanged (workspace 479 passed, 1 ignored).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 EOF
@@ -1325,7 +1417,7 @@ Expected: PASS — the 19 Tasks-2/3 `dispatch_guard_tests` STILL green PLUS the 
 - [ ] **Step 3: Prove the merged suites + `heartbeat_db` are UNCHANGED-green + count**
 
 Run: `cargo test --workspace > /tmp/t51.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t51.txt | tail -1; grep '^test result:' /tmp/t51.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
-Expected: a line reporting `479 passed, 1 ignored` — the 478 (Setup 453 + 19 dispatch_guard Tasks 2/3 + 6 workpad Task 4) + 1 new AC5 test = 479. `heartbeat_db` `version == 3` unchanged; `state.rs` `MIGRATIONS` byte-UNCHANGED; NO new struct/table/`reconciliation` type (D3 — assert+document, the default lock).
+Expected: a line reporting `480 passed, 1 ignored` — the 479 (Setup 453 + 19 dispatch_guard Tasks 2/3 + 7 workpad Task 4) + 1 new AC5 test = 480. `heartbeat_db` `version == 3` unchanged; `state.rs` `MIGRATIONS` byte-UNCHANGED; NO new struct/table/`reconciliation` type (D3 — assert+document, the default lock).
 
 - [ ] **Step 4: Commit**
 
@@ -1350,7 +1442,7 @@ test uses only the existing StateStore/JobRow/RuntimeFields APIs.
 Co-located with the duplicate-dispatch tests since find_job_by_issue
 is the single shared read (state.rs already names it the dup-dispatch
 seed for #51 + the reconciliation seed for #42). heartbeat_db
-version==3 unchanged (workspace 479 passed, 1 ignored).
+version==3 unchanged (workspace 480 passed, 1 ignored).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 EOF
@@ -1739,7 +1831,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff after the per-task fmt runs (if it rewrote anything it is whitespace-only — commit it in this task's commit); clippy is clean across the whole workspace with `-D warnings` (the closed-enum `match` in `continue_waiting_for`/`human_intervention_for` is exhaustive — no `_` arm, no `clippy::match_like_matches_macro` since the arms map to distinct booleans; `classify_dispatch` is total). This is the hard fmt/clippy gate (mirrors #48/#49/#50 final task).
 
 Run: `cargo test --workspace > /tmp/t51.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t51.txt | tail -1; grep '^test result:' /tmp/t51.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
-Expected: a line reporting `479 passed, 1 ignored` — the 453 baseline + 12 Task-2 + 7 Task-3 + 6 Task-4 + 1 Task-5 = 26 net-new (the full pre-existing #45+#46+#47+#48+#49+#50 suite regression-preserved at the 453 baseline; arithmetic in Self-Review §5, which is canonical). The opt-in `slice51_e2e.sh` is `OVERMIND_E2E=1`-gated and is NOT a `cargo test` item (count stays 479).
+Expected: a line reporting `480 passed, 1 ignored` — the 453 baseline + 12 Task-2 + 7 Task-3 + 7 Task-4 + 1 Task-5 = 27 net-new (the full pre-existing #45+#46+#47+#48+#49+#50 suite regression-preserved at the 453 baseline; arithmetic in Self-Review §5, which is canonical). The opt-in `slice51_e2e.sh` is `OVERMIND_E2E=1`-gated and is NOT a `cargo test` item (count stays 480).
 
 - [ ] **Step 3: Run the opt-in full-chain functional smoke**
 
@@ -1773,7 +1865,7 @@ a prepared-Ubuntu-host property the deterministic offline harness does
 NOT reproduce. Fake `gh` persists+serves the Workpad and stubs pr
 create/list/issue view (no GitHub access); git push targets an offline
 bare remote. No cargo-test count change (e2e is OVERMIND_E2E-gated;
-workspace stays 479 passed, 1 ignored).
+workspace stays 480 passed, 1 ignored).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 EOF
@@ -1783,7 +1875,7 @@ EOF
 - [ ] **Step 5: Final regression confirmation**
 
 Run: `cargo test --workspace > /tmp/t51.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t51.txt | tail -1; grep '^test result:' /tmp/t51.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
-Expected: a line reporting `479 passed, 1 ignored` (the 453 baseline preserved + 26 new tests; arithmetic in Self-Review §5, which is canonical).
+Expected: a line reporting `480 passed, 1 ignored` (the 453 baseline preserved + 27 new tests; arithmetic in Self-Review §5, which is canonical).
 
 - [ ] **Step 6: Self-review pass**
 
@@ -1969,8 +2061,8 @@ silently re-decided):**
 ## Verification
 - `cargo fmt --all --check` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — `cargo test: 479 passed, 1 ignored` (26
-  new tests: 12 Task-2 + 7 Task-3 + 6 Task-4 + 1 Task-5; the
+- `cargo test --workspace` — `cargo test: 480 passed, 1 ignored` (27
+  new tests: 12 Task-2 + 7 Task-3 + 7 Task-4 + 1 Task-5; the
   453-test pre-existing #45+#46+#47+#48+#49+#50 suite green UNCHANGED;
   gate logic / `gate_*` / `run_*_stage` / `run_*_via_container` /
   `GateOutcome` / `open_pr` / `compose_pr_body` byte-UNCHANGED except
@@ -2014,11 +2106,11 @@ EOF
 - **AC4** "An ambiguous prior attempt is surfaced as `failed`/`pending` instead of starting another lane." → `classify_dispatch` (Task 2): any `state` not matching the active/occupied sets (incl. `failed`/unknown) → `SurfaceAmbiguous{state}`; the `run_claim_issue` wiring (Task 3) prints "has an ambiguous prior attempt (state: {s}); surface it as failed/pending instead of starting another lane" + exit 2 + NO `claim_job`. Tests: `failed_without_pr_is_surface_ambiguous`, `unknown_state_without_pr_is_surface_ambiguous_total_no_panic` (Task 2), `guard_dispatch_surfaces_a_failed_prior_attempt` (Task 3); the slice51 e2e `AC4 ambiguous failed prior attempt -> SurfaceAmbiguous, exit 2, NO new lane` (Task 6).
 - **AC5** "Minimal reconciliation state exists to support Phase 2c recovery without implementing the excluded 2c behaviors." → the CONTEXT.md "Reconciliation State" term + the matching Relationships bullet (Task 1) document the existing durable `JobRow` as the Phase-2c-recovery seed (Phase 2a only WRITES it, never auto-recovers; dead-container/stale-job/lease/replay/orphan + Workpad-vs-DB reconciliation are Phase-2c/#42, OUT); the assertion half (Task 5) pins a post-pipeline `JobRow` carrying every reconciliation-critical field. NO migration (`schema_version` stays 3), NO new struct/table, NO `reconciliation` type (D3 — assert+document, the default lock; a typed record is NOT silently added — it is flagged in the Locked-decision notes if ever reconsidered, but this plan keeps the default lock). Tests: `ac5_post_pipeline_jobrow_is_the_phase2c_reconciliation_seed` (Task 5); the slice51 e2e `AC5 post-pipeline JobRow carries the reconciliation-critical fields` (Task 6).
 - **AC6** "The acceptance PR's `Smoke Test` section shows the actual end-to-end issue → reviewable-PR result." → the #51 slice PR (the standard plan PR, controller-opened at Task 6 Step 8) carries a Verification block reporting `OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh` → `[slice51_e2e] ALL OK` (the end-to-end chain result) + the harness asserting the #50-composed product-PR body's `## Smoke Test` section is present with its minimum fields. The offline-vs-prepared-host framing is stated explicitly (HITL framing 2; the Locked-decision notes concern 2). Tests: the slice51 e2e `AC6 composed PR body has the ## Smoke Test section + minimum fields` (Task 6); the PR Verification block (Task 6 Step 8).
-- **AC7** "Proves the complete Phase 2a issue-to-reviewable-PR path and preserves the Phase 2 umbrella invariants from #39." → the slice51 e2e drives the COMPLETE merged Phase-2a chain (`claim → run-lane → execute → verify → open-pr`) end-to-end (AC1/AC7) and the workspace regression suite (453 baseline preserved, byte-UNCHANGED gate/PR family except the ≤3 one-line additive populations) proves the #39 umbrella invariants + the merged #45–#50 contracts are preserved. Tests: the slice51 e2e full-chain + the `cargo test --workspace` 479-green regression net (Task 6 Steps 2/3/5).
+- **AC7** "Proves the complete Phase 2a issue-to-reviewable-PR path and preserves the Phase 2 umbrella invariants from #39." → the slice51 e2e drives the COMPLETE merged Phase-2a chain (`claim → run-lane → execute → verify → open-pr`) end-to-end (AC1/AC7) and the workspace regression suite (453 baseline preserved, byte-UNCHANGED gate/PR family except the ≤3 one-line additive populations) proves the #39 umbrella invariants + the merged #45–#50 contracts are preserved. Tests: the slice51 e2e full-chain + the `cargo test --workspace` 480-green regression net (Task 6 Steps 2/3/5).
 - **The `DispatchVerdict` variants + the binary-on-`None` rule (T3/T5-footgun-proof):** `DispatchVerdict { Allow, RejectActivePr{number,url}, RejectActiveJob{state}, RejectWorkpadOccupied{state}, SurfaceAmbiguous{state} }` (Debug/Clone/PartialEq/Eq, Task 2). The allow/deny is BINARY on `find_job_by_issue` `None` vs `Some` — `classify_dispatch` returns `Allow` IFF `None`; ANY `Some(row)` is a reject/surface verdict; the variant is chosen for the message ONLY by the D2 priority. This STRUCTURALLY avoids the #50 T3/T5 defect class (no precondition gates on a single expected `jobs.state`). Pinned by `none_is_the_only_allow_path`, `any_some_row_is_never_allow`, `allow_is_exactly_iff_none` (Task 2) + `guard_dispatch_allows_a_never_claimed_issue` (Task 3).
 - **Scope boundary** "no migration — `heartbeat_db` `version==3`; closed `WorkpadState`(8)/`ReasonCode` UNCHANGED; gate logic/`gate_*`/`run_*_stage`/`run_*_via_container`/`GateOutcome`/state machine UNCHANGED except the ≤3 one-line additive `last_heartbeat_at` populations; no #42 reconciliation; no Phase-2c" → `state.rs` `MIGRATIONS` byte-UNCHANGED (`heartbeat_db` `version==3` re-run green every task); the closed `WorkpadState` 8-variant enum + `assert_eq!(all.len(), 8)` UNCHANGED; the `ReasonCode` set UNCHANGED (`ActiveOvermindPrExists` referenced only as the `RejectActivePr` operator label — no new code); the ONLY struct change is the single additive `WorkpadClaim.last_heartbeat_at: Option<String>`; `plan_gate.rs`/`pr_lifecycle.rs`/`claim.rs` are touched ONLY by the ≤3 one-line additive `last_heartbeat_at` Workpad-claim populations (gate logic / `gate_*` / `run_*_stage` / `run_*_via_container` / `GateOutcome` / `workpad_state()` / `open_pr` / `compose_pr_body` byte-UNCHANGED); `guard_dispatch` is READ-ONLY (one `find_job_by_issue` read; no Workpad write/correction — that is #42; no recovery — that is Phase-2c); no `--force`/auto-retry. Clean seam left for #42 (Workpad-vs-DB reconciliation via `extract_json_block`) and Phase-2c (the durable `JobRow` recovery seed).
 
-**2. Placeholder scan:** No "TBD"/"handle errors"/"similar to Task N"/"add error handling"/"write tests for the above"/"etc." in any code or step. Every code step contains complete, compilable Rust/bash; every test helper (`job_row`, `claimed_store`) is transcribed in full, not referenced by name only; every run step has an exact command + expected output; every task ends in a `git add <exact files> && git commit` with the required `Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>` footer; Task 6 Step 8 is the controller-gated push + `gh pr create --base main` with a full body containing `Closes #51`, parent #40, blocked-by #45–#50 (merged), the per-area summary, the D1–D8 + AC2/AC6 framings, a Verification block (`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test: 479 passed, 1 ignored` / `OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh` → `[slice51_e2e] ALL OK`), an `## Execution-discovered plan defects` line (none at authoring), a Domain-language line, and the `🤖 Generated with [Claude Code](https://claude.com/claude-code)` footer. The Task-2 `guard_dispatch` stub is an explicit transient TDD seam (`unimplemented!("guard_dispatch is implemented in Task 3")`, replaced wholesale in Task 3 Step 1, with a test-ownership note in both tasks) — it is NOT a plan placeholder (the final code has no stub; no test calls it in Task 2).
+**2. Placeholder scan:** No "TBD"/"handle errors"/"similar to Task N"/"add error handling"/"write tests for the above"/"etc." in any code or step. Every code step contains complete, compilable Rust/bash; every test helper (`job_row`, `claimed_store`) is transcribed in full, not referenced by name only; every run step has an exact command + expected output; every task ends in a `git add <exact files> && git commit` with the required `Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>` footer; Task 6 Step 8 is the controller-gated push + `gh pr create --base main` with a full body containing `Closes #51`, parent #40, blocked-by #45–#50 (merged), the per-area summary, the D1–D8 + AC2/AC6 framings, a Verification block (`cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo test: 480 passed, 1 ignored` / `OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh` → `[slice51_e2e] ALL OK`), an `## Execution-discovered plan defects` line (none at authoring), a Domain-language line, and the `🤖 Generated with [Claude Code](https://claude.com/claude-code)` footer. The Task-2 `guard_dispatch` stub is an explicit transient TDD seam (`unimplemented!("guard_dispatch is implemented in Task 3")`, replaced wholesale in Task 3 Step 1, with a test-ownership note in both tasks) — it is NOT a plan placeholder (the final code has no stub; no test calls it in Task 2).
 
 **3. Type/signature consistency vs the verified #45/#46/#47/#48/#49/#50 in-tree APIs:** Verified against the actual source in this worktree at plan-authoring time:
 - `dispatch_guard.rs` (new): `pub fn classify_dispatch(existing: Option<&JobRow>) -> DispatchVerdict` — PURE (no I/O; input pre-read). `pub async fn guard_dispatch(issue_number: u64, state: &StateStore) -> Result<DispatchVerdict>` — ONE `state.find_job_by_issue(issue_number as i64)` read then `classify_dispatch(existing.as_ref())`. `pub enum DispatchVerdict { Allow, RejectActivePr { number: String, url: String }, RejectActiveJob { state: String }, RejectWorkpadOccupied { state: String }, SurfaceAmbiguous { state: String } }` derive `Debug, Clone, PartialEq, Eq`.
@@ -2038,11 +2130,11 @@ EOF
 - **Task 1** = 453 (docs only, no tests).
 - **Task 2** net-new = **12** `classify_dispatch` tests — count the `#[test]` attributes in the Task-2 `dispatch_guard_tests` block literally: `none_is_the_only_allow_path`(1), `pr_number_some_is_reject_active_pr_regardless_of_state`(2), `pr_number_without_url_is_still_reject_active_pr`(3), `each_active_state_without_pr_is_reject_active_job`(4), `pending_blocked_pr_opened_without_pr_is_reject_workpad_occupied`(5), `failed_without_pr_is_surface_ambiguous`(6), `unknown_state_without_pr_is_surface_ambiguous_total_no_panic`(7), `pr_number_priority_beats_an_active_state`(8), `pr_number_priority_beats_pending_blocked`(9), `any_some_row_is_never_allow`(10), `allow_is_exactly_iff_none`(11), `verdict_derives_debug_clone_partialeq_eq`(12) = **12** net-new → 453 + 12 = **465**.
 - **Task 3** net-new = **7** `guard_dispatch` tests (`guard_dispatch_allows_a_never_claimed_issue`, `guard_dispatch_rejects_an_active_job`, `guard_dispatch_rejects_a_pending_workpad`, `guard_dispatch_rejects_a_blocked_workpad`, `guard_dispatch_surfaces_a_failed_prior_attempt`, `guard_dispatch_rejects_an_active_pr_via_pr_number`, `guard_dispatch_uses_the_most_recent_row_for_the_issue`) → 465 + 7 = **472**.
-- **Task 4** net-new = **6** `workpad_tests` (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`) → 472 + 6 = **478**. (The `fn claim()` fixture line + the 5 in-tree `WorkpadClaim { … }` constructors (incl. BOTH `claim.rs` builds — `block_invalid_workflow` state-Blocked and `claim_issue` state-Claimed) gain the one new field — EDITS, not new tests; existing assertions are unaffected since `last_heartbeat_at` is `skip_serializing_if = Option::is_none` so a `None` adds no JSON key, and the AC2 block is additive text the existing tests do not pin.)
-- **Task 5** net-new = **1** (`ac5_post_pipeline_jobrow_is_the_phase2c_reconciliation_seed`) → 478 + 1 = **479**.
-- **Task 6** = 479 (the opt-in `slice51_e2e.sh` is `OVERMIND_E2E=1`-gated, NOT a `cargo test` item).
+- **Task 4** net-new = **7** `workpad_tests` (`continue_waiting_for_is_exhaustive_over_the_closed_8`, `human_intervention_for_is_exhaustive_over_the_closed_8`, `ac2_block_surfaces_all_five_items_on_a_progressing_path`, `ac2_block_shows_na_when_no_heartbeat_and_blocked_wait_condition`, `last_heartbeat_at_serde_defaults_when_absent_in_an_old_body`, `last_heartbeat_at_is_skipped_when_none_and_present_when_some`, `ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence`) → 472 + 7 = **479**. (The `fn claim()` fixture line + the 5 in-tree `WorkpadClaim { … }` constructors (incl. BOTH `claim.rs` builds — `block_invalid_workflow` state-Blocked and `claim_issue` state-Claimed) gain the one new field — EDITS, not new tests; existing assertions are unaffected since `last_heartbeat_at` is `skip_serializing_if = Option::is_none` so a `None` adds no JSON key, and the AC2 block is additive text the existing tests do not pin.)
+- **Task 5** net-new = **1** (`ac5_post_pipeline_jobrow_is_the_phase2c_reconciliation_seed`) → 479 + 1 = **480**.
+- **Task 6** = 480 (the opt-in `slice51_e2e.sh` is `OVERMIND_E2E=1`-gated, NOT a `cargo test` item).
 
-**Final = 453 + 12 + 7 + 6 + 1 = 479 passed, 1 ignored** (12 Task-2 + 7 Task-3 + 6 Task-4 + 1 Task-5 = 26 net-new across the new `dispatch_guard_tests` + the existing `workpad_tests`; #51 adds NO Docker-opt-in test so the "1 ignored" is unchanged: the pre-existing #48/#49 self-skip, untouched). The per-task `cargo test --workspace` expecteds are internally consistent with every Step "Expected" line in Tasks 2–6: Task 1 → 453, Task 2 → 465, Task 3 → 472, Task 4 → 478, Task 5 → 479, Task 6 → 479.
+**Final = 453 + 12 + 7 + 7 + 1 = 480 passed, 1 ignored** (12 Task-2 + 7 Task-3 + 7 Task-4 + 1 Task-5 = 27 net-new across the new `dispatch_guard_tests` + the existing `workpad_tests`; #51 adds NO Docker-opt-in test so the "1 ignored" is unchanged: the pre-existing #48/#49 self-skip, untouched). The per-task `cargo test --workspace` expecteds are internally consistent with every Step "Expected" line in Tasks 2–6: Task 1 → 453, Task 2 → 465, Task 3 → 472, Task 4 → 479, Task 5 → 480, Task 6 → 480.
 
 ---
 
@@ -2057,3 +2149,7 @@ The plan's verbatim Task-2 `dispatch_guard.rs` code triggered `cargo clippy --wo
 ### Task 3 — the `Context` import re-add was missing from the Task-3 Step-1 instruction (staged-import evolution)
 
 Task 2 (correctly) clippy-synced `dispatch_guard.rs` to `use anyhow::Result;` (`Context` was unused in Task-2 scope). Task 3's `guard_dispatch` body uses `.context("dispatch guard: reading the prior Lane Claim")?`, which requires `anyhow::Context` in scope — but the plan's Task-3 Step-1 instruction only said "Replace the ENTIRE function" and did NOT instruct re-adding `Context` to the import, so the plan as authored would not compile at Task 3 (`error[E0599]: no method named 'context'`). This is the exact staged-import pattern from #50 (Task-2 removes the not-yet-used `Context`, Task-3 re-adds it when `.context(...)` is introduced). The implementer applied the minimal zero-behavior fix (`use anyhow::{Context, Result};`) and reported it; the committed plan's Task-3 Step 1 was synced to instruct the import re-add FIRST (before replacing the function), so plan==code holds. Caught by the Task-3 implementer + confirmed at the Task-3 spec review (commit 77f4890). Zero behavior/logic/spec change (guard_dispatch is still READ-ONLY: single `find_job_by_issue` read → `classify_dispatch`); no locked decision weakened; cumulative `472 passed, 1 ignored` unchanged.
+
+### Task 4 — AC2 running line + pre-existing summary line: latent `extract_json_block` false-fence risk ([MAJ]; plan==code synced; scope expansion controller-approved)
+
+The plan's Task-4 `render_workpad_body` embedded `BlockedInfo.reason`/`offending`/`human_action` as unescaped plain text BEFORE the ` ```json ` fence in BOTH (a) the new AC2 `running` line and (b) the pre-existing `summary` line (which renders EARLIER than the AC2 block). A `\n```json\n…\n```\n` in `human_action` would make `extract_json_block` latch a FALSE fence opening on the first ` ```json\n` it encounters — returning the injected fenced object instead of the real `WorkpadClaim` JSON, thereby corrupting the machine-parsed Workpad contract that the slice51 e2e and the #42 reconciliation seam depend on. This was not triggered by any current static `human_action` value (all are newline-free and fence-free), and the pre-existing `json_block_survives_a_fenced_snippet_in_a_string_value` test only exercised a ` ```yaml ` fence (which `extract_json_block`'s ` ```json\n ` opener never matches), so the risk was never caught. Resolution: collapse BOTH the `summary` and the AC2 `running` values to a single fence-safe line (`\n` → space) — behavior-preserving for all current static strings, also satisfies D4's deterministic-single-line-greppable requirement, and net-CLOSES the pre-existing latent risk; +1 regression test (`ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence` — injects a ` ```json ` fence + newlines into `human_action`, asserts `extract_json_block` still returns the REAL `WorkpadClaim` JSON with `state=="blocked"` and no injected object, and all five AC2 labels stay single-line); +1 clarifying comment (`// Pending = waiting for a human decision: can keep waiting AND human input required.` above the `Pending` assert in `human_intervention_for_is_exhaustive_over_the_closed_8`). The `summary`-line flattening is a deliberate, controller-approved minimal scope expansion beyond the literal AC2 block — same defect class, same file, zero struct/helper/JSON/enum/gate change — because the contract-soundness the slice51 e2e and the new AC2 test require is unsatisfiable without it. No residual #42 deferral for THIS specific risk (broader Workpad-vs-DB reconciliation remains #42 as before). Caught by the Task-4 code-quality review; committed `087e7e3`; no locked decision weakened (D4/D8 intact: still one `WorkpadClaim` field, no new `WorkpadState`/`ReasonCode`, no migration, gate logic byte-unchanged); cumulative re-synced to `480 passed, 1 ignored` (Task-4 +7, not +6).

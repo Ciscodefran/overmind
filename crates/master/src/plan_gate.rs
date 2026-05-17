@@ -397,9 +397,19 @@ fn now() -> String {
 
 /// A short human action line for the Workpad summary on a non-proceed
 /// outcome. Derived only from the typed reason code (never from prose).
-fn human_action(g: &GateOutcome) -> String {
+/// `stage` is the stage id string ("plan", "execute", …) used to
+/// parameterize the Failed arm's log reference. The Proceed arm for
+/// `stage=="plan"` is byte-identical to the original string (preserving
+/// the existing green `orchestration_tests`).
+fn human_action(g: &GateOutcome, stage: &str) -> String {
     match g {
-        GateOutcome::Proceed => "Plan accepted; advancing toward Execute.".into(),
+        GateOutcome::Proceed => {
+            if stage == "plan" {
+                "Plan accepted; advancing toward Execute.".to_string()
+            } else {
+                format!("{stage} stage accepted; advancing.")
+            }
+        }
         GateOutcome::Pending(c) => format!(
             "Human decision required (reason `{}`): resolve and re-run the plan stage.",
             c.as_str()
@@ -408,10 +418,19 @@ fn human_action(g: &GateOutcome) -> String {
             "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
             c.as_str()
         ),
-        GateOutcome::Failed(c) => format!(
-            "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
-            c.as_str()
-        ),
+        GateOutcome::Failed(c) => {
+            if stage == "plan" {
+                format!(
+                    "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "{stage} stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/{stage}.log.",
+                    c.as_str()
+                )
+            }
+        }
     }
 }
 
@@ -586,9 +605,156 @@ pub async fn run_plan_stage(
             .as_ref()
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
-        (code, offending, human_action(&outcome))
+        (code, offending, human_action(&outcome, "plan"))
     });
     write_workpad(store, &job, wp_state, "plan", reason).await?;
+
+    Ok(outcome)
+}
+
+/// Run the Execute stage for a previously-claimed issue whose lane
+/// worktree already exists, and apply the Execute Gate. Mirrors
+/// `run_plan_stage`'s 6 steps; the differences are all D4-mandated:
+///
+/// - The lane worktree MUST already exist: the durable `JobRow`'s
+///   `worktree_path` must be set by a prior `run-lane`. Absence is a
+///   loud `Err` (the caller maps it to a "run `run-lane` first" exit 2),
+///   never a silent proceed — mirrors `run_plan_stage` requiring a
+///   claimed job. `worktree_path` IS the `repo_path` analogue (the
+///   worktree holds the committed `OVERMIND_WORKFLOW.md`, exactly as
+///   `run-lane` ran the plan stage with the worktree as `repo_path`).
+/// - The `execute` `RenderedStage` is found by id (`.find(|s| s.id ==
+///   "execute")`) — the stage count is never hard-coded.
+/// - The Workpad + jobs row transition to `executing` BEFORE the runner.
+/// - `gate_execute` (= `gate_stage(StageId::Execute, …)`) decides the
+///   outcome from the artifact's `status` + Reason Code only.
+/// - `GateOutcome::workpad_state()` is plan-specific (`Proceed →
+///   "planning"`), so `Proceed` is mapped to `WorkpadState::Executing`
+///   / `"executing"` EXPLICITLY here; Pending/Blocked/Failed map to
+///   their own states. `workpad_state()` itself is NOT changed.
+///
+/// #48 produces DRAFT artifacts only — it runs NO `git commit`/`push`/
+/// `gh pr create`. Writing the pr drafts + `execute.json` is the stage
+/// command's / agent's job (D3); this function never writes them.
+///
+/// `repo`/`default_branch` are the caller-resolved gh values (mirrors
+/// `run_plan_stage`); they are threaded into `RenderVars` so a
+/// `{{ repo }}` execute template re-renders to the SAME real slug.
+///
+/// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
+/// (no claimed job, no lane worktree, workflow regression, gh/sqlite/
+/// io).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_execute_stage(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    runner: &dyn StageRunner,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // 1. The claimed Lane Claim must exist (set by #45's claim-issue).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+
+    // 1b. D4 precondition: the lane worktree must already exist (a prior
+    //     `run-lane` persisted it). Absence is a loud Err BEFORE any
+    //     state mutation — never a silent proceed.
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!(
+            "issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first"
+        )
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+
+    // 2. Re-load + re-render the manifest from the worktree (it holds
+    //    the committed OVERMIND_WORKFLOW.md). RenderVars are rebuilt
+    //    from the durable row + the caller-resolved slug/branch so the
+    //    execute stage renders identically to claim time.
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = match workflow::load(&workflow_path) {
+        Ok(l) => l,
+        Err(WorkflowError::Io { path, source }) => {
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "workflow regressed since claim ({}): {}",
+                e.reason_code(),
+                e.detail()
+            ))
+        }
+    };
+    let branch_name = format!("overmind/issue-{issue_number}");
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name,
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let execute_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "execute")
+        .with_context(|| "rendered workflow has no `execute` stage (invariant)")?;
+
+    // 3. Transition to executing (the stage is about to run).
+    state
+        .set_job_state(&job.job_id, "executing", "execute", &now())
+        .await
+        .context("advancing job to executing")?;
+    write_workpad(store, &job, WorkpadState::Executing, "execute", None).await?;
+
+    // 4. Run the execute stage via the provider-agnostic runner. For a
+    //    shell stage the command writes the pr drafts + execute.json;
+    //    for an agent runner the runner reads execute.json (the
+    //    LaneContainer spawn is wired in by the execute-issue handler /
+    //    Task 5 — the gate still decides from the artifact).
+    let output = runner
+        .run_stage("execute", execute_stage)
+        .await
+        .context("running the execute stage")?;
+
+    // 5. The gate decides — purely on status + Reason Code + the
+    //    blocking-follow-up override (never the provider/exit code).
+    let outcome = gate_execute(&output);
+    // D4: Proceed is execute-specific -> Executing (NOT the plan-gate's
+    // hard-coded "planning"); Pending/Blocked/Failed map to their own
+    // states. `GateOutcome::workpad_state()` is left unchanged.
+    let (wp_state, job_state) = match outcome {
+        GateOutcome::Proceed => (WorkpadState::Executing, "executing"),
+        GateOutcome::Pending(_) => (WorkpadState::Pending, "pending"),
+        GateOutcome::Blocked(_) => (WorkpadState::Blocked, "blocked"),
+        GateOutcome::Failed(_) => (WorkpadState::Failed, "failed"),
+    };
+    state
+        .set_job_state(&job.job_id, job_state, "execute", &now())
+        .await
+        .with_context(|| format!("transitioning job to {job_state}"))?;
+    let reason = outcome.reason().map(|code| {
+        let offending = output
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| output.summary.clone());
+        (code, offending, human_action(&outcome, "execute"))
+    });
+    write_workpad(store, &job, wp_state, "execute", reason).await?;
 
     Ok(outcome)
 }
@@ -1354,5 +1520,228 @@ mod orchestration_tests {
         .await;
         assert!(res.is_err(), "planning an unclaimed issue must fail loudly");
         assert!(store.find(999).await.unwrap().is_none());
+    }
+
+    /// A shell `execute` stage that modifies a tracked file AND writes
+    /// the three PR drafts + a schema-valid execute.json under
+    /// `.overmind/`. This is the provider-agnostic stand-in for what an
+    /// agent does in the container (D3/D5): the COMMAND owns writing the
+    /// artifacts; run_execute_stage/the runner never write them.
+    const EXEC_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages .overmind/pr && echo changed > tracked.txt && printf 'T' > .overmind/pr/title.md && printf 'B' > .overmind/pr/body.md && printf 'C' > .overmind/pr/commit_message.md && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"impl done\\\",\\\"evidence\\\":[\\\"changed-files: tracked.txt\\\",\\\"risk-notes: none\\\"],\\\"next_action\\\":\\\"open PR\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+
+    /// Seed a claimed job whose worktree_path is already set (what a
+    /// prior run-lane persists) plus a claimed Workpad, in `repo_path`
+    /// (which doubles as the lane worktree for the test). EXEC_WF is the
+    /// committed manifest. Returns (state, store, repo_path tempdir).
+    async fn exec_fixture() -> (StateStore, FakeWorkpadStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "orig\n").unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            // A prior run-lane persisted these (D4 precondition).
+            worktree_path: Some(repo_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-48".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(48, "## Overmind Workpad\nplanning")
+            .await
+            .unwrap();
+        (state, store, dir)
+    }
+
+    #[tokio::test]
+    async fn execute_stage_proceeds_and_workpad_is_executing() {
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        // Workpad is `executing` (NOT `planning` — Proceed maps to
+        // Executing explicitly in run_execute_stage's caller-side map).
+        let wp = store.find(48).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "executing");
+        assert_eq!(v["stage"], "execute");
+        assert!(v.get("reason").is_none(), "no reason on a clean proceed");
+        // Durable jobs row advanced to executing on the execute stage.
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "executing");
+        assert_eq!(row.stage, "execute");
+        // The execute stage modified a TRACKED file + wrote the 3 PR
+        // drafts + execute.json (the COMMAND's job, D3).
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tracked.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/title.md")).unwrap(),
+            "T"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/body.md")).unwrap(),
+            "B"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/commit_message.md")).unwrap(),
+            "C"
+        );
+        assert!(wt.join(".overmind/stages/execute.json").is_file());
+        // container_id stays None on the shell path (D5).
+        assert_eq!(row.container_id, None);
+    }
+
+    #[tokio::test]
+    async fn execute_stage_requires_a_prior_run_lane_worktree() {
+        // D4 precondition: a claimed job whose worktree_path is NULL
+        // (run-lane never ran) -> loud Err, no executing transition.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: None, // run-lane NOT run
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_execute_stage(
+            48,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "execute without a prior run-lane worktree must fail loudly"
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("run-lane") || msg.contains("worktree"),
+            "error must point at the missing lane worktree: {msg}"
+        );
+        // No executing transition happened (the precondition is checked
+        // BEFORE any state mutation).
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "planning", "no premature transition");
+    }
+
+    #[tokio::test]
+    async fn execute_stage_no_claimed_job_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_execute_stage(
+            777,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(res.is_err(), "executing an unclaimed issue must fail loudly");
+        assert!(store.find(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_stage_missing_execute_json_is_failed_no_pr_side_effects() {
+        // D3 negative: the execute command writes NOTHING (no
+        // execute.json, no pr drafts). The gate fails closed
+        // (Failed/invalid_stage_output); the Workpad/job are `failed`;
+        // NO pr drafts exist; #48 ran no git ops.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // Overwrite the manifest with an execute stage that does nothing.
+        let noop_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), noop_wf).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok (a missing artifact is a gate Failed, not an Err)");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        let wp = store.find(48).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["reason"], "invalid_stage_output");
+        // NO PR side-effects: the pr/ drafts were never written and no
+        // git commit/branch happened (#48 writes no git state).
+        assert!(!wt.join(".overmind/pr/title.md").exists());
+        assert!(!wt.join(".overmind/pr/body.md").exists());
+        assert!(!wt.join(".overmind/pr/commit_message.md").exists());
+        assert!(!wt.join(".overmind/stages/execute.json").exists());
     }
 }

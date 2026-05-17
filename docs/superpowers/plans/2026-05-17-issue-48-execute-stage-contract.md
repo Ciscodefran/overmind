@@ -2105,7 +2105,13 @@ EOF
 
 ## Execution-discovered plan defect
 
-_(Any divergence found while implementing a task is recorded here — mirroring the #45/#46/#47 plans — not silently changed.)_
+_(Any divergence found while implementing a task is recorded here — mirroring the #45/#46/#47 plans — not silently changed. Each item is detailed inline at its task; this is the consolidated index.)_
+
+- **Task 3 — `human_action` Pending arm not parameterized (incomplete F2).** The original Step 3a code parameterized only the Proceed/Failed arms, leaving the Pending arm hard-coding "re-run the **plan** stage"; reached via `run_execute_stage` (`gate_execute → Pending`) it emitted a misleading plan-flavoured operator message on the execute path — the exact class F2 targeted. Fixed in code commit `f6ed082` (Pending now `stage`-branched: plan path byte-identical → `orchestration_tests` stay green; non-plan says "re-run the `{stage}` stage"); plan synced in `7ecc842`. Detail: inline note at Task 3 Step 3a.
+- **Task 3 — Step 5 expected count internally inconsistent.** Step 5's "`17 passed`" was the pre-Task-3 count, contradicting Step 1 of the same task adding 4 `orchestration_tests`; corrected to "`21 passed`" (11 `runner_tests` + 10 `orchestration_tests`) with the preservation rationale spelled out (no behaviour impact — the preservation proof is the 11 runner + 6 pre-existing orchestration staying green). Plan synced in `7ecc842`.
+- **Task 5 — Step 3 doc-comment triggered clippy `doc_lazy_continuation` + a `last_heartbeat_at` prose inaccuracy.** (1) The original doc-comment's backtick-prefixed first paragraph reads as a malformed list item under the Step 5 `-D warnings` gate (same lint as #46 Task 3) — reworded to plain prose, claims preserved. (2) It listed `last_heartbeat_at` among the fields "carried forward unchanged", but the code (correctly, per the `set_job_runtime` full-overwrite contract) refreshes it to `Some(now())` and also carries `pr_number`/`pr_url`. Fixed in code commit `313187a` (on top of Task 5 `51742ae`); plan synced in `0035aa6`. Detail: inline note before Task 5 Step 4.
+
+All four were behaviour-neutral on every pre-existing path (proven by the unchanged-green #45/#46/#47 suite + the 16 new tests), are pinned by tests, and the committed plan now byte-matches the committed code.
 
 ---
 

@@ -116,11 +116,17 @@ use crate::workflow::{RenderedStage, Runner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// The relative artifact path a stage writes its Stage Output to. #46
-/// keeps the `.overmind/` tree minimal: just this file + the log it
-/// needs (the fuller artifact tree / durable-state expansion is #47).
-const STAGE_JSON_REL: &str = ".overmind/stages";
-const STAGE_LOG_REL: &str = ".overmind/logs";
+/// The artifact sub-dirs under the resolved artifact-root. #46 kept
+/// `.overmind/` hard-coded; #47 (D3) parameterizes the root so the
+/// workflow `artifact_dir` override is honored. The default root stays
+/// `.overmind` (see `LocalStageRunner::new`), so every #46 test is
+/// unchanged.
+const STAGES_SUBDIR: &str = "stages";
+const LOGS_SUBDIR: &str = "logs";
+/// The default Artifact Dir when the runner is built via `new` (the
+/// `.overmind` literal, matching #46 behaviour and the workflow
+/// `artifact_dir` default).
+const DEFAULT_ARTIFACT_DIR: &str = ".overmind";
 
 /// Documented natural-language sentinels. FALLBACK DIAGNOSTIC ONLY:
 /// scanned only when the structured artifact is absent/unparseable, and
@@ -178,14 +184,21 @@ fn sentinel_hint(log: &str) -> Option<String> {
     None
 }
 
-/// Read + parse `.overmind/stages/plan.json` under `workdir`. Absent,
-/// unreadable, or schema-invalid → `invalid_stage_output` (the log, if
-/// any, is scanned for a sentinel purely to enrich the message).
-fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
+/// Read + parse `<artifact_root>/stages/<stage>.json` under `workdir`.
+/// Absent, unreadable, or schema-invalid → `invalid_stage_output` (the
+/// log, if any, is scanned for a sentinel purely to enrich the
+/// message). `artifact_root` is relative to `workdir` (e.g. `.overmind`
+/// or the workflow override) — the single place the parameterized root
+/// is joined for reads.
+fn read_artifact(workdir: &Path, artifact_root: &str, stage_id: &str) -> StageOutput {
     let artifact = workdir
-        .join(STAGE_JSON_REL)
+        .join(artifact_root)
+        .join(STAGES_SUBDIR)
         .join(format!("{stage_id}.json"));
-    let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+    let log_path = workdir
+        .join(artifact_root)
+        .join(LOGS_SUBDIR)
+        .join(format!("{stage_id}.log"));
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     let hint = || match sentinel_hint(&log) {
         Some(s) => format!(" ({SENTINEL_HINT_FRAMING}{s})"),
@@ -222,11 +235,31 @@ fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
 /// artifact.
 pub struct LocalStageRunner {
     workdir: PathBuf,
+    /// The Artifact Dir relative to `workdir` (e.g. `.overmind` or the
+    /// workflow `artifact_dir` override). #47 D3: the lane builds this
+    /// from the resolved manifest dir; `new` keeps the `.overmind`
+    /// default so every #46 test stays green unchanged.
+    artifact_root: String,
 }
 
 impl LocalStageRunner {
+    /// #46-compatible constructor: defaults the Artifact Dir to
+    /// `.overmind` (behaviour unchanged from #46).
     pub fn new(workdir: PathBuf) -> Self {
-        Self { workdir }
+        Self {
+            workdir,
+            artifact_root: DEFAULT_ARTIFACT_DIR.to_string(),
+        }
+    }
+
+    /// #47 D3: build a runner rooted at a resolved Artifact Dir (the
+    /// workflow `artifact_dir` override, or `.overmind`). The lane uses
+    /// this with the worktree path + `manifest.artifact_dir_resolved()`.
+    pub fn with_artifact_dir(workdir: PathBuf, artifact_dir: &str) -> Self {
+        Self {
+            workdir,
+            artifact_root: artifact_dir.to_string(),
+        }
     }
 }
 
@@ -237,12 +270,14 @@ impl StageRunner for LocalStageRunner {
         let stage_id = stage_id.to_string();
         let runner = stage.runner;
         let rendered = stage.rendered.clone();
+        let artifact_root = self.artifact_root.clone();
         tokio::task::spawn_blocking(move || -> Result<StageOutput> {
             // Only the log dir is pre-created; a shell stage owns
-            // creating its own `.overmind/stages/` artifact dir.
-            std::fs::create_dir_all(workdir.join(STAGE_LOG_REL))
-                .with_context(|| format!("creating {STAGE_LOG_REL} under work dir"))?;
-            let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+            // creating its own artifact stages dir.
+            let log_dir = workdir.join(std::path::Path::new(&artifact_root).join(LOGS_SUBDIR));
+            std::fs::create_dir_all(&log_dir)
+                .with_context(|| "creating logs dir under work dir")?;
+            let log_path = log_dir.join(format!("{stage_id}.log"));
             match runner {
                 Runner::Shell => {
                     let cmd = rendered.unwrap_or_default();
@@ -261,7 +296,7 @@ impl StageRunner for LocalStageRunner {
                     log.extend_from_slice(&out.stderr);
                     std::fs::write(&log_path, &log)
                         .with_context(|| format!("writing {}", log_path.display()))?;
-                    let parsed = read_artifact(&workdir, &stage_id);
+                    let parsed = read_artifact(&workdir, &artifact_root, &stage_id);
                     // If the command failed AND no valid artifact, make
                     // the non-zero exit visible in the diagnostic (still
                     // invalid_stage_output — fallback enrichment only).
@@ -285,14 +320,15 @@ impl StageRunner for LocalStageRunner {
                 }
                 Runner::Claude | Runner::Codex | Runner::Gemini => {
                     // #46 boundary: the agent/container that produces the
-                    // artifact is #47. Here we only read the artifact it
-                    // is expected to have left. Ensure the log file
-                    // exists so read_artifact's sentinel scan is uniform.
+                    // artifact is #47's LaneContainer. Here we only read
+                    // the artifact it is expected to have left. Ensure
+                    // the log file exists so read_artifact's sentinel
+                    // scan is uniform.
                     if !log_path.exists() {
                         std::fs::write(&log_path, b"")
                             .with_context(|| format!("touching {}", log_path.display()))?;
                     }
-                    Ok(read_artifact(&workdir, &stage_id))
+                    Ok(read_artifact(&workdir, &artifact_root, &stage_id))
                 }
             }
         })
@@ -923,6 +959,56 @@ mod runner_tests {
             .await
             .expect("fake ok");
         assert_eq!(out, injected);
+    }
+
+    #[tokio::test]
+    async fn with_artifact_dir_uses_a_custom_root_for_stages_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().to_path_buf();
+        let json = r#"{"stage":"plan","status":"success","summary":"ok",
+            "evidence":[],"next_action":"go","follow_up_requests":[],
+            "workpad_update":{},"error":null}"#;
+        let cmd =
+            format!("mkdir -p .om-out/stages && printf '%s' '{json}' > .om-out/stages/plan.json");
+        let runner = LocalStageRunner::with_artifact_dir(workdir.clone(), ".om-out");
+        let out = runner
+            .run_stage("plan", &shell_stage(&cmd))
+            .await
+            .expect("runner ok");
+        assert_eq!(out.stage, StageId::Plan);
+        assert_eq!(out.status, StageStatus::Success);
+        assert!(
+            workdir.join(".om-out/stages/plan.json").is_file(),
+            "artifact under the custom root"
+        );
+        assert!(
+            workdir.join(".om-out/logs/plan.log").is_file(),
+            "log under the custom root"
+        );
+        assert!(
+            !workdir.join(".overmind").exists(),
+            "custom root must not touch the .overmind default"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_still_defaults_to_overmind_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().to_path_buf();
+        let json = r#"{"stage":"plan","status":"success","summary":"ok",
+            "evidence":[],"next_action":"go","follow_up_requests":[],
+            "workpad_update":{},"error":null}"#;
+        let cmd = format!(
+            "mkdir -p .overmind/stages && printf '%s' '{json}' > .overmind/stages/plan.json"
+        );
+        let runner = LocalStageRunner::new(workdir.clone());
+        let out = runner
+            .run_stage("plan", &shell_stage(&cmd))
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Success);
+        assert!(workdir.join(".overmind/stages/plan.json").is_file());
+        assert!(workdir.join(".overmind/logs/plan.log").is_file());
     }
 }
 

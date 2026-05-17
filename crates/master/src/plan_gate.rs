@@ -676,9 +676,7 @@ pub async fn run_execute_stage(
     //     `run-lane` persisted it). Absence is a loud Err BEFORE any
     //     state mutation — never a silent proceed.
     let persisted_worktree = job.worktree_path.clone().with_context(|| {
-        format!(
-            "issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first"
-        )
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
     })?;
     anyhow::ensure!(
         std::path::Path::new(&persisted_worktree).is_dir(),
@@ -766,6 +764,131 @@ pub async fn run_execute_stage(
     write_workpad(store, &job, wp_state, "execute", reason).await?;
 
     Ok(outcome)
+}
+
+/// Run the Execute stage choosing the runner from the stage's declared
+/// Runner (D5). A shell execute stage runs via #46's LocalStageRunner in
+/// the worktree (the command writes the pr drafts + execute.json —
+/// UNCHANGED #46 behaviour). An agent runner (claude/codex/gemini) spawns
+/// #47's real ubuntu:24.04 LaneContainer (run_in_ubuntu("execute",
+/// rendered_command)) which produces those artifacts; then the SAME
+/// LocalStageRunner agent arm only READS execute.json (the
+/// #46-documented boundary) and the gate decides the outcome from the
+/// artifact — NEVER from the provider or the container exit code.
+///
+/// On the agent path the resulting `container_id` is persisted via a
+/// FULL `set_job_runtime` rebuilt from the durable `JobRow` (the
+/// #47-persisted `worktree_path`/`branch_name`/`stage_output_path`/
+/// `last_heartbeat_at` are carried forward unchanged, only
+/// `container_id` is added — `set_job_runtime` is a full overwrite, so a
+/// partial would NULL the lane's fields; we rebuild the complete set).
+/// On the shell path no container is spawned and `container_id` stays
+/// whatever it was (NULL after #47).
+///
+/// This is the `execute-issue` handler's entry point. It does NOT run
+/// any git operation (D3: #48 is draft-only).
+pub async fn run_execute_via_container(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // Resolve the claimed job + the lane worktree precondition + the
+    // execute stage's declared runner up front (loud Err on absence —
+    // mirrors run_execute_stage; no premature state mutation).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = workflow::load(&workflow_path)
+        .map_err(|e| anyhow::anyhow!("loading workflow for execute: {}", e.detail()))?;
+    let artifact_dir = loaded.manifest.artifact_dir_resolved().to_string();
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name: format!("overmind/issue-{issue_number}"),
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let exec_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "execute")
+        .with_context(|| "rendered workflow has no `execute` stage (invariant)")?;
+
+    // D5: for an agent runner, spawn #47's LaneContainer to actually
+    // produce the artifacts inside ubuntu:24.04, persist the
+    // container_id FULL (rebuilt from the JobRow), THEN run the standard
+    // run_execute_stage whose agent arm only READS execute.json (the
+    // gate still decides from the artifact). For a shell runner there is
+    // no container — run_execute_stage runs the command directly.
+    if matches!(
+        exec_stage.runner,
+        Runner::Claude | Runner::Codex | Runner::Gemini
+    ) {
+        let command = exec_stage.rendered.clone().unwrap_or_default();
+        // `_stage_id` is for tracing only — NEVER a provider branch for
+        // the OUTCOME (D5). The container runs the agent's rendered
+        // command in the worktree-equivalent; in production the
+        // worktree is bind-mounted (Phase 2c) — Phase 2a proves the
+        // wiring + the durable container_id.
+        let lc = crate::lane::LaneContainer::connect()
+            .context("connecting to Docker for the execute LaneContainer")?;
+        let run = lc
+            .run_in_ubuntu("execute", &command)
+            .await
+            .context("spawning the execute LaneContainer")?;
+        // FULL set_job_runtime rebuilt from the durable JobRow: the #47
+        // fields are carried forward UNCHANGED, only container_id is
+        // added. A partial would NULL worktree_path/branch_name etc.
+        let rt = crate::state::RuntimeFields {
+            worktree_path: job.worktree_path.clone(),
+            container_id: Some(run.container_id.clone()),
+            stage_output_path: job.stage_output_path.clone(),
+            branch_name: job.branch_name.clone(),
+            pr_number: job.pr_number.clone(),
+            pr_url: job.pr_url.clone(),
+            last_heartbeat_at: Some(now()),
+        };
+        state
+            .set_job_runtime(&job.job_id, &rt)
+            .await
+            .context("persisting the execute container_id (full RuntimeFields)")?;
+    }
+
+    // Either way the SAME run_execute_stage applies (its shell arm runs
+    // the command; its agent arm only READS execute.json — the
+    // #46-documented LocalStageRunner boundary). The gate decides the
+    // outcome from execute.json, never the provider/exit code.
+    let runner = LocalStageRunner::with_artifact_dir(worktree_path.to_path_buf(), &artifact_dir);
+    run_execute_stage(
+        issue_number,
+        worktree_path,
+        repo,
+        default_branch,
+        &runner,
+        store,
+        state,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1711,7 +1834,10 @@ mod orchestration_tests {
             &state,
         )
         .await;
-        assert!(res.is_err(), "executing an unclaimed issue must fail loudly");
+        assert!(
+            res.is_err(),
+            "executing an unclaimed issue must fail loudly"
+        );
         assert!(store.find(777).await.unwrap().is_none());
     }
 
@@ -1837,8 +1963,7 @@ mod orchestration_tests {
         // Re-parse the persisted execute.json with the SAME public
         // parser the gate path uses (AC5 single validator) and assert
         // the changed-files/risk-notes evidence survived round-trip.
-        let txt =
-            std::fs::read_to_string(wt.join(".overmind/stages/execute.json")).unwrap();
+        let txt = std::fs::read_to_string(wt.join(".overmind/stages/execute.json")).unwrap();
         let parsed = crate::stage::parse_stage_output(&txt).expect("schema-valid");
         assert_eq!(parsed.stage, crate::stage::StageId::Execute);
         assert!(parsed
@@ -1903,8 +2028,7 @@ mod orchestration_tests {
             .create(48, "## Overmind Workpad\nplanning")
             .await
             .unwrap();
-        let runner =
-            LocalStageRunner::with_artifact_dir(lane.worktree_path.clone(), ".overmind");
+        let runner = LocalStageRunner::with_artifact_dir(lane.worktree_path.clone(), ".overmind");
         let g = run_execute_stage(
             48,
             &lane.worktree_path,
@@ -1947,5 +2071,90 @@ mod orchestration_tests {
             .worktree_path
             .join(".overmind/stages/execute.json")
             .is_file());
+    }
+
+    /// Mirrors #47's `lane_tests::docker_or_skip` / `docker.rs`'s
+    /// `OVERMIND_DOCKER_TESTS` env-gate convention (an early `return` is
+    /// a passing libtest skip): CI/local without Docker stays green; opt
+    /// in with OVERMIND_DOCKER_TESTS=1.
+    fn docker_or_skip() -> bool {
+        std::env::var("OVERMIND_DOCKER_TESTS").is_ok()
+    }
+
+    #[tokio::test]
+    async fn execute_via_lane_container_persists_container_id_when_docker_optin() {
+        if !docker_or_skip() {
+            eprintln!(
+                "execute_via_lane_container_persists_container_id_when_docker_optin: \
+                 skipped (set OVERMIND_DOCKER_TESTS=1 to run)"
+            );
+            return;
+        }
+        // The execute stage's agent command, run inside ubuntu:24.04 via
+        // #47's LaneContainer. Phase 2a: the ubuntu:24.04 lane container
+        // has auto_remove=true and NO host bind mount (that is Phase 2c).
+        // The agent command's execute.json never reaches the host worktree,
+        // so the gate Fails closed (invalid_stage_output). This test pins
+        // the container_id wiring + the honest fail-closed outcome — NOT
+        // a green pipeline.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // An "agent" runner stage whose rendered command an agent would
+        // run; here we run it via LaneContainer (the D5 seam). EXEC_WF's
+        // execute stage is `shell`; override with a `claude` runner +
+        // the same artifact-producing command so run_execute_via_container
+        // takes the agent arm.
+        let agent_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"mkdir -p .overmind/stages .overmind/pr && echo changed > tracked.txt && printf 'T' > .overmind/pr/title.md && printf 'B' > .overmind/pr/body.md && printf 'C' > .overmind/pr/commit_message.md && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"done\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}'\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), agent_wf).unwrap();
+        let g = run_execute_via_container(48, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("LaneContainer execute infra ok");
+        // Phase 2a: the ubuntu:24.04 lane container has auto_remove=true and NO host bind mount (that is Phase 2c). The agent command's execute.json never reaches the host worktree, so the gate Fails closed (invalid_stage_output). This test pins the container_id wiring + the honest fail-closed outcome — NOT a green pipeline.
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        // The container_id was persisted FULL (rebuilt from the JobRow:
+        // worktree_path/branch_name/stage_output_path preserved, NOT
+        // cleared to NULL — set_job_runtime is a full overwrite).
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert!(
+            row.container_id
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "container_id persisted from the LaneContainer run"
+        );
+        assert!(
+            row.worktree_path.is_some(),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
+        );
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref()),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
+        );
+        assert_eq!(row.branch_name.as_deref(), Some("overmind/issue-48"));
+    }
+
+    #[tokio::test]
+    async fn shell_execute_path_persists_no_container_id() {
+        // D5: the shell path is unaffected by the agent wiring —
+        // container_id stays None (re-pin of the Task-3 assertion at the
+        // run_execute_via_container boundary).
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let g = run_execute_via_container(48, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(
+            row.container_id, None,
+            "the shell execute path spawns no container"
+        );
+        // The rebuilt RuntimeFields preserved the #47-persisted fields.
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(row.stage_output_path.as_deref(), Some(".overmind/stages"));
     }
 }

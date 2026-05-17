@@ -4,7 +4,7 @@
 
 **Goal:** Add the **Execute Stage** to the single-account **Lane**. After `run-lane` (the merged #47) has created the worktree + the `.overmind/` Artifact Tree for a claimed issue, a new `execute-issue` CLI verb runs the `execute` stage **inside that same lane worktree**: the stage modifies tracked files and runs implementation-local checks when applicable, writes three **PR Draft Artifacts** under `.overmind/pr/` (`title.md`, `body.md`, `commit_message.md` — text drafts, NOT git operations) and a schema-valid `.overmind/stages/execute.json` (a `StageOutput` with `stage:"execute"`; changed-files / risk-notes carried in the existing `evidence[]` strings and the opaque `workpad_update` — NO schema change). The agent does **not** create the PR or commit/push (that is #50). The master schema-validates `execute.json` by reusing #46's `parse_stage_output` (via the reused `read_artifact`), and the reused, generalized **Execute Gate** decides the outcome purely from the artifact's `status` + Reason Code (never the provider or the container exit code). The Workpad + jobs row transition to `executing` before the runner and then to the gate outcome. A real `bollard` `ubuntu:24.04` container (#47's `LaneContainer`) is wired for agent runners (`Runner::Claude|Codex|Gemini`); the proven/CI path is a provider-agnostic **shell** `execute` stage and the slice's own opt-in functional smoke. No `StageOutput`/`StageId`/`ReasonCode`/`StageStatus` change; no migration; no new workspace dependency.
 
-**Architecture:** No new module. The gate family is generalized in place in `plan_gate.rs`: `gate_plan` becomes a thin wrapper over a new `gate_stage(expected: StageId, o: &StageOutput) -> GateOutcome` (only Rule 1 — the `o.stage != expected` id check — is parameterized; Rules 2–5 were already generic), and a new `gate_execute(o) = gate_stage(StageId::Execute, o)` is added. A new `run_execute_stage` (mirroring `run_plan_stage`'s 6 steps exactly, but finding the `execute` `RenderedStage` by id, transitioning to `executing`, mapping `Proceed → WorkpadState::Executing` explicitly in the caller, and requiring the lane worktree to already exist) also lives in `plan_gate.rs` — the established home for the gate family. The agent-runner path for `execute` spawns #47's `LaneContainer::run_in_ubuntu("execute", rendered_command)` and persists the resulting `container_id` via a FULL `set_job_runtime` rebuilt from the durable `JobRow` (set_job_runtime is a full overwrite); #46's `LocalStageRunner` still only READS `.overmind/stages/execute.json` after the container produced it — the gate still decides from the artifact, never the provider/exit code. A new `execute-issue` CLI verb mirrors the `plan-issue` gh-before-runtime handler and requires the persisted `worktree_path` from a prior `run-lane` (loud exit 2 if absent). `run-lane` and `run_plan_stage` are byte-unchanged except that `gate_plan` becomes a behavior-preserving wrapper (its body shrinks to `gate_stage(StageId::Plan, o)`).
+**Architecture:** No new module. The gate family is generalized in place in `plan_gate.rs`: `gate_plan` becomes a thin wrapper over a new `gate_stage(expected: StageId, o: &StageOutput) -> GateOutcome` (only Rule 1 — the `o.stage != expected` id check — is parameterized; Rules 2–5 were already generic), and a new `gate_execute(o) = gate_stage(StageId::Execute, o)` is added. A new `run_execute_stage` (mirroring `run_plan_stage`'s 6 steps exactly, but finding the `execute` `RenderedStage` by id, transitioning to `executing`, mapping `Proceed → WorkpadState::Executing` explicitly in the caller, and requiring the lane worktree to already exist) also lives in `plan_gate.rs` — the established home for the gate family. The agent-runner path for `execute` spawns #47's `LaneContainer::run_in_ubuntu("execute", rendered_command)` and persists the resulting `container_id` via a FULL `set_job_runtime` rebuilt from the durable `JobRow` (set_job_runtime is a full overwrite); #46's `LocalStageRunner` still only READS `.overmind/stages/execute.json` after the container produced it — the gate still decides from the artifact, never the provider/exit code. A new `execute-issue` CLI verb mirrors the `plan-issue` gh-before-runtime handler and requires the persisted `worktree_path` from a prior `run-lane` (loud exit 2 if absent). `run-lane` is byte-unchanged; `run_plan_stage` is unchanged except its single `human_action(&outcome)` call becomes `human_action(&outcome, "plan")`; the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings), proven by the existing green `orchestration_tests`. `gate_plan` becomes a behavior-preserving wrapper (its body shrinks to `gate_stage(StageId::Plan, o)`).
 
 **Tech Stack:** Rust 2021, tokio (current-thread on the master CLI; `spawn_blocking` for git/io), `serde` + `serde_json` (the reused `parse_stage_output`), `rusqlite` via the existing `StateStore` (NO migration — `schema_version` stays 3, existing columns only), `bollard` 0.17 (#47's `LaneContainer` `ubuntu:24.04` — already a master-crate workspace dependency), `futures-util` (bollard streaming — already present), `git` shelled via `std::process::Command` in `tokio::task::spawn_blocking` (mirrors `lane.rs`/`plan_gate.rs`), `chrono`/`uuid` (timestamps/ids), `tempfile` (test fixtures), `async-trait` (the `StageRunner` trait). The execute stage talks to the filesystem (the worktree + the `.overmind/` tree) and — only on the Docker-opt-in path — to `/var/run/docker.sock` via #47's `LaneContainer`. **No new workspace dependency** (everything listed is already in `crates/master/Cargo.toml`; dev-dep `regex` already present).
 
@@ -38,6 +38,8 @@ The execute stage: modifies files in the lane worktree, runs impl-local checks w
 
 For `Runner::Shell` the execute stage runs the command in the worktree (#46's `LocalStageRunner` Shell arm — UNCHANGED) which, in the smoke, modifies a tracked file + writes the three PR drafts + `execute.json` (provider-agnostic, mirrors #46/#47 smokes — no real agent in CI). For agent runners (`Runner::Claude|Codex|Gemini`) #48 WIRES `LaneContainer` (the #47 seam, `run_in_ubuntu("execute", rendered_command)`, the `_stage_id` param now used for tracing only — NEVER to branch on provider for the OUTCOME) to actually spawn the agent in `ubuntu:24.04`; the resulting `container_id` is persisted via `set_job_runtime` (FULL `RuntimeFields` — rebuilt from the durable `JobRow` plus the new `container_id`; `set_job_runtime` is a full overwrite — see `crates/master/src/state.rs:493`). #46's `LocalStageRunner` agent arm still only READS `.overmind/stages/execute.json` after the container produced it — the container spawn is the new #48 wiring, the gate still decides the outcome from the artifact (never the provider/exit code). The `LaneContainer`-execute integration is unit-tested behind `OVERMIND_DOCKER_TESTS=1` (mirror #47's `docker_or_skip()` convention — an early `return` is a passing libtest skip) so CI without Docker stays green; the default unit tests + the slice48 e2e prove the pipeline with a shell `execute` stage. Scope boundary: NO Verify (#49), NO PR create/commit/push (#50), NO duplicate-dispatch guard (#51); no hard-coded stage count (find `execute` by id like #47 finds `plan` via `.find(|s| s.id == ...)`); `execute.json` + the three `pr/*` drafts are the only new artifacts #48 writes.
 
+**Phase 2a wiring-only honest outcome (F1):** The agent-runner path is wiring-only in Phase 2a and always Fails closed. The `ubuntu:24.04` container has `auto_remove=true` and NO host bind mount (that is Phase 2c), so its `execute.json` never reaches the host worktree. #48's `execute_via_lane_container_persists_container_id_when_docker_optin` test therefore asserts `GateOutcome::Failed(ReasonCode::InvalidStageOutput)` — it proves the container_id wiring and the gate's fail-closed behavior, NOT a green agent pipeline. The proven green path is `Runner::Shell`. Test count unchanged (1 `passed` under the Docker opt-in, now correctly asserting fail-closed rather than the earlier incorrect `Proceed`).
+
 This contract is frozen for the slice.
 
 ---
@@ -48,11 +50,11 @@ This contract is frozen for the slice.
 - `scripts/test/slice48_e2e.sh` — opt-in (`OVERMIND_E2E=1`) end-to-end smoke (mirror `slice47_e2e.sh`): a claimed issue → `run-lane` (lane worktree) → `execute-issue` → the shell `execute` stage modifies a tracked file + writes `.overmind/pr/{title,body,commit_message}.md` + `.overmind/stages/execute.json` inside the worktree → Workpad `executing`/proceed + the tracked file shows in `git status` + the 3 PR drafts exist with content + `execute.json` schema-valid & gates Proceed + artifact dir still git-excluded + durable `container_id` (None on the shell path). Asserts the no-worktree precondition (exit 2) and no-claimed-job (exit 2).
 
 **Modify:**
-- `crates/master/src/plan_gate.rs` — `gate_stage(expected, o)` generalization + `gate_plan` becomes the wrapper + `gate_execute`; `run_execute_stage` (mirror `run_plan_stage`; `executing` transitions; `Proceed → Executing` explicit; worktree-exists precondition; agent-runner `LaneContainer` wiring + full `set_job_runtime` of `container_id`); new `gate_execute` tests + `run_execute_stage` orchestration tests + the Docker-opt-in execute integration test. `run_plan_stage` body byte-unchanged; the 12 #46 `gate_tests` + 11 `runner_tests` + 6 `orchestration_tests` re-run UNCHANGED.
+- `crates/master/src/plan_gate.rs` — `gate_stage(expected, o)` generalization + `gate_plan` becomes the wrapper + `gate_execute`; `run_execute_stage` (mirror `run_plan_stage`; `executing` transitions; `Proceed → Executing` explicit; worktree-exists precondition; agent-runner `LaneContainer` wiring + full `set_job_runtime` of `container_id`); new `gate_execute` tests + `run_execute_stage` orchestration tests + the Docker-opt-in execute integration test. `run_plan_stage` is unchanged except its single `human_action(&outcome)` call becomes `human_action(&outcome, "plan")`; the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings), proven by the green `orchestration_tests`; the 12 #46 `gate_tests` + 11 `runner_tests` + 6 `orchestration_tests` re-run UNCHANGED.
 - `crates/master/src/main.rs` — `ExecuteIssue` subcommand + `run_execute_issue` handler (gh-before-runtime; mirror `run_plan_issue`; worktree-exists precondition → exit 2).
 - `CONTEXT.md` — Phase 2a domain terms (Execute Stage, PR Draft Artifacts, Execute Gate) + relationships.
 
-**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point: **386 passed, 1 ignored, 0 failed** — confirmed by running it in this worktree; this includes the merged #45 + #46 + #47). #48 adds NO migration and NO `JobRow`/`StageOutput` shape change, so no existing constructor/fixture needs updating to compile. The `gate_plan → gate_stage` refactor is behaviour-preserving (the wrapper); the 12 existing `gate_tests` and 6 `orchestration_tests` that exercise `gate_plan`/`run_plan_stage` are re-run in Task 2/Task 3 and must be green UNCHANGED. `run_plan_stage` is a separate function from `run_execute_stage`; its body is byte-unchanged.
+**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point: **386 passed, 1 ignored, 0 failed** — confirmed by running it in this worktree; this includes the merged #45 + #46 + #47). #48 adds NO migration and NO `JobRow`/`StageOutput` shape change, so no existing constructor/fixture needs updating to compile. The `gate_plan → gate_stage` refactor is behaviour-preserving (the wrapper); the 12 existing `gate_tests` and 6 `orchestration_tests` that exercise `gate_plan`/`run_plan_stage` are re-run in Task 2/Task 3 and must be green UNCHANGED. `run_plan_stage` is a separate function from `run_execute_stage`; it is unchanged except its single `human_action(&outcome)` call becomes `human_action(&outcome, "plan")`; the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings), proven by the existing green `orchestration_tests`.
 
 ---
 
@@ -107,10 +109,10 @@ In `CONTEXT.md`, the `## Relationships` list currently ends at line 129 (`- A re
 - For agent runners (`claude`/`codex`/`gemini`) the **Execute Stage** spawns #47's real `ubuntu:24.04` **Lane** container (`LaneContainer::run_in_ubuntu`), persisting the resulting container id in the **Runtime Durable Record** (a full `set_job_runtime` rebuilt from the durable row); the gate still decides the outcome from `execute.json`, never from the provider or the container exit code. The default tests + the slice48 smoke prove the pipeline with a provider-agnostic shell `execute` stage (the container path is opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`, mirroring #47).
 ```
 
-- [ ] **Step 3: Full suite still green (docs-only)**
+- [ ] **Step 3: Confirm no code compilation broke (docs-only change)**
 
 Run: `cargo test -p overmind --test docs 2>&1 | tail -3`
-Expected: PASS — `brainstorming_phase_1_references_verify` still green (the `docs` integration test reads `Brainstorming.md`, not `CONTEXT.md`; this confirms the docs edit broke nothing). No code changed, so the full suite is unaffected; the cumulative count stays **386**.
+Expected: PASS — `brainstorming_phase_1_references_verify` still green (the `docs` integration test reads `Brainstorming.md`, not `CONTEXT.md`; it confirms no code or compile broke, NOT that the CONTEXT.md prose is validated — CONTEXT.md is untested by design, consistent with #46/#47). No code changed, so the full suite is unaffected; the cumulative count stays **386**.
 
 - [ ] **Step 4: Commit**
 
@@ -616,7 +618,72 @@ Insert the following test fns INSIDE `mod orchestration_tests`, immediately befo
 Run: `cargo test -p overmind --lib plan_gate::orchestration_tests::execute_stage_proceeds_and_workpad_is_executing 2>&1 | tail -20`
 Expected: FAIL — compile error: cannot find function `run_execute_stage` in this scope.
 
-- [ ] **Step 3: Add `run_execute_stage`**
+- [ ] **Step 3: Add `run_execute_stage`** (also parameterizes `human_action` and updates `run_plan_stage`'s call site — **F2**)
+
+**3a. Replace `human_action` with the stage-parameterized version.**
+
+In `crates/master/src/plan_gate.rs`, replace the existing `human_action` function (lines 378–395, `fn human_action(g: &GateOutcome) -> String { … }`) with:
+
+```rust
+/// A short human action line for the Workpad summary on a non-proceed
+/// outcome. Derived only from the typed reason code (never from prose).
+/// `stage` is the stage id string ("plan", "execute", …) used to
+/// parameterize the Failed arm's log reference. The Proceed arm for
+/// `stage=="plan"` is byte-identical to the original string (preserving
+/// the existing green `orchestration_tests`).
+fn human_action(g: &GateOutcome, stage: &str) -> String {
+    match g {
+        GateOutcome::Proceed => {
+            if stage == "plan" {
+                "Plan accepted; advancing toward Execute.".to_string()
+            } else {
+                format!("{stage} stage accepted; advancing.")
+            }
+        }
+        GateOutcome::Pending(c) => format!(
+            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+            c.as_str()
+        ),
+        GateOutcome::Blocked(c) => format!(
+            "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
+            c.as_str()
+        ),
+        GateOutcome::Failed(c) => {
+            if stage == "plan" {
+                format!(
+                    "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "{stage} stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/{stage}.log.",
+                    c.as_str()
+                )
+            }
+        }
+    }
+}
+```
+
+The `stage=="plan"` branches reproduce the exact original strings from the real `plan_gate.rs` (`"Plan accepted; advancing toward Execute."` and `"Plan stage produced no valid Stage Output (reason \`{}\`): inspect .overmind/logs/plan.log."`) so the existing green `orchestration_tests` stay byte-identical on the plan path.
+
+**3b. Update `run_plan_stage`'s `human_action` call site.**
+
+In `crates/master/src/plan_gate.rs`, in `run_plan_stage`'s body (around line 568), change:
+
+```rust
+        (code, offending, human_action(&outcome))
+```
+
+to:
+
+```rust
+        (code, offending, human_action(&outcome, "plan"))
+```
+
+This is the only change to `run_plan_stage`'s body. The plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings), proven by the existing green `orchestration_tests`.
+
+**3c. Add `run_execute_stage`.**
 
 In `crates/master/src/plan_gate.rs`, immediately AFTER `run_plan_stage`'s closing `}` (the function is `pub async fn run_plan_stage(...)` at line 476; its body's closing `}` is line **573**, line 574 is blank, line 575 is `#[cfg(test)]`, line 576 is `mod gate_tests {`) and BEFORE the line-575 `#[cfg(test)]` attribute (insert into the blank line 574 region — after `run_plan_stage`'s `}`, before `#[cfg(test)]`), insert:
 
@@ -761,7 +828,7 @@ pub async fn run_execute_stage(
             .as_ref()
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
-        (code, offending, human_action(&outcome))
+        (code, offending, human_action(&outcome, "execute"))
     });
     write_workpad(store, &job, wp_state, "execute", reason).await?;
 
@@ -769,17 +836,17 @@ pub async fn run_execute_stage(
 }
 ```
 
-(All symbols are already in scope in this module: `Path` via `use std::path::{Path, PathBuf};` at line 117; `Context`/`Result`/`anyhow` via line 116; `workflow`/`RenderVars`/`WorkflowError` via `use crate::workflow::{self, RenderVars, WorkflowError};` at line 365; `StateStore` via line 364; `WorkpadState`/`WorkpadStore`/`write_workpad`/`human_action`/`now` are in this module; `StageRunner`/`GateOutcome`/`gate_execute` are in this module. `human_action`'s `GateOutcome::Failed` arm text mentions `.overmind/logs/plan.log` — that wording is plan-flavoured but it is only a Workpad human-summary string, NOT a contract; #48 reuses it as-is to keep the diff focused and `run_plan_stage` byte-unchanged. This is flagged in the `## Locked-decision notes for review (D1–D5)` section for the adversarial reviewer.)
+(All symbols are already in scope in this module: `Path` via `use std::path::{Path, PathBuf};` at line 117; `Context`/`Result`/`anyhow` via line 116; `workflow`/`RenderVars`/`WorkflowError` via `use crate::workflow::{self, RenderVars, WorkflowError};` at line 365; `StateStore` via line 364; `WorkpadState`/`WorkpadStore`/`write_workpad`/`human_action`/`now` are in this module; `StageRunner`/`GateOutcome`/`gate_execute` are in this module.)
 
 - [ ] **Step 4: Run the new tests to verify they pass**
 
 Run: `cargo test -p overmind --lib plan_gate::orchestration_tests 2>&1 | tail -10`
 Expected: PASS — the **6 pre-existing #46 orchestration_tests UNCHANGED** + the **4 new** (`execute_stage_proceeds_and_workpad_is_executing`, `execute_stage_requires_a_prior_run_lane_worktree`, `execute_stage_no_claimed_job_is_an_error`, `execute_stage_missing_execute_json_is_failed_no_pr_side_effects`) = **10 orchestration_tests**.
 
-- [ ] **Step 5: Prove `run_plan_stage` did not regress**
+- [ ] **Step 5: Prove `run_plan_stage` behaviour is preserved**
 
-Run: `git diff HEAD~1 -- crates/master/src/plan_gate.rs | grep -nE '^[-+]' | grep -viE '^(\+\+\+|---)' | grep -iE 'fn run_plan_stage|run_plan_stage\(' || echo "run_plan_stage body untouched"`
-Expected: prints `run_plan_stage body untouched` — the only diff in this task is the *added* `run_execute_stage` function (and the Task-3 test fns); `run_plan_stage`'s signature and body are byte-unchanged (it is a separate function). Combined with Task 2's wrapper, the only change to the plan path across the whole slice is `gate_plan`'s body shrinking to `gate_stage(StageId::Plan, o)` — a behaviour-preserving wrapper, re-proven green in Task 2 Step 5.
+Run: `cargo test -p overmind --lib plan_gate::runner_tests plan_gate::orchestration_tests 2>&1 | tail -6`
+Expected: `17 passed` across the two modules (the existing **11 `runner_tests`** + **6 `orchestration_tests`** — all UNCHANGED-green). These tests exercise `run_plan_stage` end-to-end; their green state is the proof that `run_plan_stage`'s behaviour is preserved. The only intentional change to `run_plan_stage` is the one-line `human_action(&outcome, "plan")` arg (F2); the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings) — verified by these same green `orchestration_tests`. No grep of the diff is used as proof (a grep would miss semantic regressions; a passing test suite cannot).
 
 - [ ] **Step 6: Full suite still green**
 
@@ -800,9 +867,11 @@ id, transitions Workpad/job to `executing` before the runner, applies
 gate_execute, and maps Proceed -> WorkpadState::Executing EXPLICITLY in
 the caller (GateOutcome::workpad_state() is left unchanged — it is
 plan-specific). #48 writes NO git state; the shell command / agent owns
-the pr drafts + execute.json. run_plan_stage is byte-unchanged. +4
-orchestration_tests (proceed/executing, no-worktree precondition,
-no-claimed-job, missing-execute.json -> Failed + no pr side-effects).
+the pr drafts + execute.json. human_action parameterized (F2):
+run_plan_stage unchanged except human_action(&outcome, "plan") —
+plan-path text byte-identical. +4 orchestration_tests (proceed/
+executing, no-worktree precondition, no-claimed-job, missing-
+execute.json -> Failed + no pr side-effects).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 EOF
@@ -1083,11 +1152,12 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
             return;
         }
         // The execute stage's agent command, run inside ubuntu:24.04 via
-        // #47's LaneContainer, writes the pr drafts + execute.json into
-        // the SHARED worktree (the worktree is the container's workdir in
-        // production; here the smoke proves the wiring path). The gate
-        // still decides from execute.json; the container_id is persisted
-        // FULL via set_job_runtime (rebuilt from the JobRow).
+        // #47's LaneContainer. Phase 2a: the ubuntu:24.04 lane container
+        // has auto_remove=true and NO host bind mount (that is Phase 2c).
+        // The agent command's execute.json never reaches the host worktree,
+        // so the gate Fails closed (invalid_stage_output). This test pins
+        // the container_id wiring + the honest fail-closed outcome — NOT
+        // a green pipeline.
         let (state, store, dir) = exec_fixture().await;
         let wt = dir.path().to_path_buf();
         // An "agent" runner stage whose rendered command an agent would
@@ -1107,7 +1177,8 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         )
         .await
         .expect("LaneContainer execute infra ok");
-        assert_eq!(g, GateOutcome::Proceed);
+        // Phase 2a: the ubuntu:24.04 lane container has auto_remove=true and NO host bind mount (that is Phase 2c). The agent command's execute.json never reaches the host worktree, so the gate Fails closed (invalid_stage_output). This test pins the container_id wiring + the honest fail-closed outcome — NOT a green pipeline.
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
         // The container_id was persisted FULL (rebuilt from the JobRow:
         // worktree_path/branch_name/stage_output_path preserved, NOT
         // cleared to NULL — set_job_runtime is a full overwrite).
@@ -1115,6 +1186,10 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         assert!(
             row.container_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
             "container_id persisted from the LaneContainer run"
+        );
+        assert!(
+            row.worktree_path.is_some(),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
         );
         assert_eq!(
             row.worktree_path.as_deref(),
@@ -1188,7 +1263,6 @@ In `crates/master/src/plan_gate.rs`, immediately AFTER `run_execute_stage`'s clo
 ///
 /// This is the `execute-issue` handler's entry point. It does NOT run
 /// any git operation (D3: #48 is draft-only).
-#[allow(clippy::too_many_arguments)]
 pub async fn run_execute_via_container(
     issue_number: u64,
     worktree_path: &Path,
@@ -1306,7 +1380,7 @@ Expected: PASS — the shell execute stage runs via the standard `run_execute_st
 - [ ] **Step 5: fmt + clippy hard gate (last code task before the smoke)**
 
 Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -20`
-Expected: `cargo fmt --all` produces no diff on the hand-written literal code (it was authored fmt-clean: 4-space indent, `&Path` not `&PathBuf` in signatures, `with_context(|| ...)` closures, no trailing whitespace; if `fmt` rewrites anything it is whitespace-only and is committed in this task). `clippy` is clean with `-D warnings`: `run_execute_stage` + `run_execute_via_container` each carry `#[allow(clippy::too_many_arguments)]` (7 args — at/над clippy's default-7 threshold, suppressed exactly as #46/#47's `run_plan_stage`/`run_lane` do); the `matches!(exec_stage.runner, Runner::Claude | Runner::Codex | Runner::Gemini)` is idiomatic; no needless clone/borrow finding (every `.clone()` is on an `Option<String>`/`String` that is moved into the rebuilt `RuntimeFields` or the spawned future). This is the hard fmt/clippy gate (mirrors #46 Task 6 / #47 Task 7).
+Expected: `cargo fmt --all` produces no diff on the hand-written literal code (it was authored fmt-clean: 4-space indent, `&Path` not `&PathBuf` in signatures, `with_context(|| ...)` closures, no trailing whitespace; if `fmt` rewrites anything it is whitespace-only and is committed in this task). `clippy` is clean with `-D warnings`: `run_execute_stage` (7 args) carries `#[allow(clippy::too_many_arguments)]` exactly as #46/#47's `run_plan_stage`/`run_lane` do; `run_execute_via_container` has only 6 params and does NOT carry `#[allow(clippy::too_many_arguments)]` (the attr is absent — keep it absent); the `matches!(exec_stage.runner, Runner::Claude | Runner::Codex | Runner::Gemini)` is idiomatic; no needless clone/borrow finding (every `.clone()` is on an `Option<String>`/`String` that is moved into the rebuilt `RuntimeFields` or the spawned future). This is the hard fmt/clippy gate (mirrors #46 Task 6 / #47 Task 7).
 
 - [ ] **Step 6: Full suite still green**
 
@@ -1786,6 +1860,12 @@ BR="$(git -C "$WT" rev-parse --abbrev-ref HEAD)"
 test "$BR" = "overmind/issue-$ISSUE" || fail "unexpected branch $BR"
 ok "no git commit/push by #48 (draft-only; HEAD still the single seed commit)"
 
+# AC4/D3: #48 must not create or edit a PR (deferred to #50).
+if grep -qiE 'pr create|pr edit' "$OVERMIND_GH_LOG"; then
+  fail "#48 must not create/edit a PR (deferred to #50): $(cat "$OVERMIND_GH_LOG")"
+fi
+ok "no gh pr create/edit by #48 (draft-only — AC4/D3)"
+
 # Durable runtime record: container_id is None on the shell path (D5);
 # the #47-persisted worktree/branch fields are intact.
 DB="$(python3 - "$WORK/state.db" <<'PY'
@@ -1897,7 +1977,9 @@ Phase 2a Execute stage worktree/commit/PR draft contract:
   `executing` before the runner, applies `gate_execute`, and maps
   `Proceed → WorkpadState::Executing` EXPLICITLY in the caller
   (`GateOutcome::workpad_state()` is left unchanged — it is
-  plan-specific). `run_plan_stage` is byte-unchanged. #48 produces
+  plan-specific). `run_plan_stage` is unchanged except its single
+  `human_action(&outcome)` call becomes `human_action(&outcome, "plan")`
+  (F2); plan-path Workpad text is byte-identical. #48 produces
   DRAFT artifacts only — NO `git commit`/`push`/`gh pr create` (D3);
   the shell command / agent writes `.overmind/pr/{title,body,
   commit_message}.md` + `.overmind/stages/execute.json` (changed-files
@@ -1928,16 +2010,19 @@ Phase 2a Execute stage worktree/commit/PR draft contract:
 ## Locked-decision notes for review (D1–D5)
 The generalized `gate_stage` keeps `gate_plan` a behaviour-preserving
 wrapper so all #46 gate_tests/runner_tests/orchestration_tests pass
-UNCHANGED (re-proven green in Task 2 Step 5; `run_plan_stage` body
-byte-unchanged, proven in Task 3 Step 5). The `human_action` Workpad
-summary string for a `Failed` execute outcome still says
-`.overmind/logs/plan.log` (plan-flavoured) — it is reused as-is to keep
-`run_plan_stage` byte-unchanged and the diff focused; it is a
-human-readable Workpad string, NOT a contract, and is flagged here for
-the adversarial reviewer. #48 produces DRAFT artifacts only and runs no
-git operations; the per-worktree `core.excludesFile` (#47) keeps
-`.overmind/` out of `git status` while the tracked-file change is
-visible (asserted via `git status --porcelain`, never `check-ignore`).
+UNCHANGED (re-proven green in Task 2 Step 5; `run_plan_stage` is
+unchanged except its single `human_action(&outcome)` call becomes
+`human_action(&outcome, "plan")` (F2); plan-path Workpad text is
+byte-identical, proven by the green orchestration_tests in Task 3
+Step 5). `human_action` is now stage-parameterized: the `stage=="plan"`
+branches preserve the exact original strings; the `execute` path emits
+a stage-accurate `execute.log` reference. #48 produces DRAFT artifacts
+only and runs no git operations; the per-worktree `core.excludesFile`
+(#47) keeps `.overmind/` out of `git status` while the tracked-file
+change is visible (asserted via `git status --porcelain`, never
+`check-ignore`). The agent-runner path is wiring-only in Phase 2a
+(no host bind mount) and always Fails closed; the Docker opt-in test
+now correctly asserts `Failed(InvalidStageOutput)` (F1).
 
 ## Verification
 - `cargo fmt --all` — clean
@@ -1970,7 +2055,7 @@ EOF
 - **AC1** "Execute stage modifies files in the lane worktree and runs implementation-local checks when applicable" → the `execute` stage runs INSIDE the persisted lane worktree (`run_execute_stage` takes the worktree as `worktree_path`/`repo_path`; the `execute-issue` handler passes the durable `worktree_path` from the prior `run-lane`); the shell `execute` command modifies a tracked file (impl-local checks are the command's job — provider-agnostic). Tests: `orchestration_tests::execute_stage_proceeds_and_workpad_is_executing` (asserts `tracked.txt` content changed), `execute_artifact_dir_stays_git_excluded_tracked_change_visible` (asserts the tracked change shows in `git status` over a real #47-excluded worktree) (Tasks 3/4); smoke "execute stage modified a tracked file (visible in git status)" (Task 7).
 - **AC2** "Execute stage produces a commit message, PR title, and PR body draft (written under `.overmind/pr/`)" → the shell command writes `.overmind/pr/{title.md,body.md,commit_message.md}` (D3: TEXT drafts, the command's/agent's job; `run_execute_stage` never writes them); the `.overmind/pr/` dir is already scaffolded empty by #47's `scaffold_artifact_tree`. Tests: `execute_stage_proceeds_and_workpad_is_executing` (asserts all 3 drafts' content), `execute_artifact_dir_stays_git_excluded_tracked_change_visible` (asserts all 3 are files inside the worktree), the D3 negative `execute_stage_missing_execute_json_is_failed_no_pr_side_effects` (asserts NO drafts on the failure path) (Tasks 3/4); smoke "the 3 PR draft artifacts written with content" + `Closes #48` body check (Task 7).
 - **AC3** "Execute stage writes a schema-valid `execute.json` (changed files, evidence, risk notes, plus the standard stage fields)" → the command writes `.overmind/stages/execute.json` as a `StageOutput` with `stage:"execute"`; changed-files/risk-notes ride in the EXISTING `evidence: Vec<String>` strings + the opaque `workpad_update` — NO `StageOutput`/`StageId`/`ReasonCode`/`StageStatus` change (D1). Tests: `execute_stage_carries_changed_files_and_risk_in_evidence_no_schema_change` (re-parses the persisted `execute.json` with the public `parse_stage_output` and asserts `stage == Execute` + changed-files/risk evidence round-trips) (Task 4); smoke python assertion (8 keys, `stage:execute`, changed-files+risk in evidence) (Task 7).
-- **AC4** "The agent does not create the PR; PR creation remains deferred to the master-owned lifecycle (#50)" → D3 freezes "#48 runs NO `git commit`/`git push`/`gh pr create`"; `run_execute_stage`/`run_execute_via_container`/the `execute-issue` handler contain NO git-write call (verified: only `git`-read via #47's `lane_base`/`ensure_worktree` which `run-lane` already did, not #48). Tests: `execute_stage_missing_execute_json_is_failed_no_pr_side_effects` (no side-effects on failure); smoke "no git commit/push by #48 (draft-only; HEAD still the single seed commit)" — asserts `git rev-list --count HEAD == 1` in the worktree after `execute-issue` (Task 7).
+- **AC4** "The agent does not create the PR; PR creation remains deferred to the master-owned lifecycle (#50)" → D3 freezes "#48 runs NO `git commit`/`git push`/`gh pr create`"; `run_execute_stage`/`run_execute_via_container`/the `execute-issue` handler contain NO git-write call (verified: only `git`-read via #47's `lane_base`/`ensure_worktree` which `run-lane` already did, not #48). Tests: `execute_stage_missing_execute_json_is_failed_no_pr_side_effects` (no side-effects on failure); smoke "no git commit/push by #48 (draft-only; HEAD still the single seed commit)" — asserts `git rev-list --count HEAD == 1` in the worktree after `execute-issue` AND directly asserts no `gh pr create/edit` invocations in the fake-gh log (AC4/D3 direct pin, Task 7 F4).
 - **AC5** "Master schema-validates `execute.json` before advancing state" → the reused `read_artifact(workdir, artifact_root, "execute")` (the merged #47-parameterized reader at `crates/master/src/plan_gate.rs:193`) calls the reused `parse_stage_output` (the merged #46 8-key-presence + `deny_unknown_fields` validator at `crates/master/src/stage.rs:182`) before `gate_execute` returns; an absent/invalid `execute.json` → `Failed(invalid_stage_output)` and the job/Workpad transition to `failed`, NOT a forward `executing`. Tests: `execute_json_is_schema_validated_via_reused_parse_stage_output` (unknown top-level key → Failed), `execute_stage_missing_execute_json_is_failed_no_pr_side_effects` (absent → Failed), `execute_stage_misrouted_plan_artifact_is_failed` (wrong `stage` → Failed via gate Rule 1) (Tasks 3/4); smoke python schema assertion (Task 7).
 - **AC6** "Workpad transitions to `executing` and reflects the outcome" → `run_execute_stage` Step 3 sets `set_job_state(.., "executing", "execute", ..)` + `write_workpad(.., WorkpadState::Executing, "execute", None)` BEFORE the runner, then Step 5 maps the gate outcome (Proceed→Executing explicit; Pending/Blocked/Failed→their states) and re-writes the Workpad + jobs row. `WorkpadState::Executing` already exists (`crates/master/src/workpad.rs:23`, snake_case `"executing"`). Tests: `execute_stage_proceeds_and_workpad_is_executing` (Workpad `state:executing`, `stage:execute`, jobs row `state:executing`), `execute_stage_missing_execute_json_is_failed_no_pr_side_effects` (Workpad/job `failed`), `execute_stage_requires_a_prior_run_lane_worktree` (no premature transition) (Tasks 3/4); smoke "execute-issue → Workpad executing (proceed)" + the `"state":"executing"`/`"stage":"execute"` grep (Task 7).
 - **AC7** "Slice carries its own functional smoke evidence (an issue produces a worktree change set + draft PR artifacts + valid `execute.json`)" → `scripts/test/slice48_e2e.sh` (opt-in `OVERMIND_E2E=1`, mirror `slice47_e2e.sh`): claim-issue → run-lane → execute-issue, asserting the tracked-file change set, the 3 PR drafts, the schema-valid `execute.json`, `.overmind/` still git-excluded, NO #48 git commit, durable `executing`/`container_id` NULL on the shell path, the precondition (exit 2) and unclaimed (exit 2) (Task 7); plus the `orchestration_tests` integration coverage (Tasks 3/4/5).
@@ -1979,7 +2064,7 @@ EOF
 **2. Placeholder scan:** No "TBD"/"handle errors"/"similar to"/"add error handling"/"write tests for the above"/"etc." in any code or step. Every code step contains complete, compilable Rust/bash; every run step has an exact command + expected output; every task ends in a `git add <exact files> && git commit` with the required `Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>` footer; Task 7 Step 8 is the controller-gated push + `gh pr create --base main` with a full body containing `Closes #48`.
 
 **3. Type/signature consistency vs the verified #45/#46/#47 in-tree APIs:** Verified against the actual source in this worktree at plan-authoring time:
-- `plan_gate.rs`: `gate_plan(o: &StageOutput) -> GateOutcome` confirmed at `:76` (doc-comment `:60`, body ends `:113`); Rule 1 is the only stage-specific bit (`if o.stage != StageId::Plan`); Rules 2–5 (`:81`–`:112`) copied verbatim into `gate_stage`. `GateOutcome` (`Proceed/Pending/Blocked/Failed`, `.workpad_state()` Proceed→"planning" at `:39`, `.reason()` at `:50`) confirmed `:24`–`:58` — NOT changed (D4: Proceed→Executing mapped in `run_execute_stage`'s caller). `run_plan_stage(issue_number:u64, repo_path:&Path, repo:&str, default_branch:&str, runner:&dyn StageRunner, store:&dyn WorkpadStore, state:&StateStore) -> Result<GateOutcome>` confirmed verbatim `:476`–`:484` with `#[allow(clippy::too_many_arguments)]` `:475` — `run_execute_stage` mirrors it (same arg list, `worktree_path` substituted for `repo_path`). `LocalStageRunner` (`:238`) `new`/`with_artifact_dir` (`:250`/`:260`) confirmed; the Shell/Claude|Codex|Gemini arms in `run_stage` (`:283`/`:323`) are the unchanged #46 behaviour `run_execute_stage` relies on. `read_artifact(workdir:&Path, artifact_root:&str, stage_id:&str) -> StageOutput` confirmed `:193` (calls `parse_stage_output` `:217`) — reused as-is for `"execute"`. `human_action`/`write_workpad`/`now`/`upsert_workpad` confirmed `:379`/`:421`/`:370`/`:400`. test modules: `gate_tests` `:576` (12 tests, ends `:749`, `out` helper `:582`), `runner_tests` `:749` (11 tests, `shell_stage` `:754`), `orchestration_tests` `:1018` (6 tests, ends file `:1233`, `VALID_WF` `:1025`, `Fx`/`fixture()` `:1027`/`:1034`, `injected` `:1078`, `workpad_json` `:1112`).
+- `plan_gate.rs`: `gate_plan(o: &StageOutput) -> GateOutcome` confirmed at `:76` (doc-comment `:60`, body ends `:113`); Rule 1 is the only stage-specific bit (`if o.stage != StageId::Plan`); Rules 2–5 (`:81`–`:112`) copied verbatim into `gate_stage`. `GateOutcome` (`Proceed/Pending/Blocked/Failed`, `.workpad_state()` Proceed→"planning" at `:39`, `.reason()` at `:50`) confirmed `:24`–`:58` — NOT changed (D4: Proceed→Executing mapped in `run_execute_stage`'s caller). `run_plan_stage(issue_number:u64, repo_path:&Path, repo:&str, default_branch:&str, runner:&dyn StageRunner, store:&dyn WorkpadStore, state:&StateStore) -> Result<GateOutcome>` confirmed verbatim `:476`–`:484` with `#[allow(clippy::too_many_arguments)]` `:475` — `run_execute_stage` mirrors it (same arg list, `worktree_path` substituted for `repo_path`). `LocalStageRunner` (`:238`) `new`/`with_artifact_dir` (`:250`/`:260`) confirmed; the Shell/Claude|Codex|Gemini arms in `run_stage` (`:283`/`:323`) are the unchanged #46 behaviour `run_execute_stage` relies on. `read_artifact(workdir:&Path, artifact_root:&str, stage_id:&str) -> StageOutput` confirmed `:193` (calls `parse_stage_output` `:217`) — reused as-is for `"execute"`. `human_action` at `:379` is replaced by the F2-parameterized `fn human_action(g: &GateOutcome, stage: &str) -> String` (Task 3 Step 3a); `write_workpad`/`now`/`upsert_workpad` confirmed `:421`/`:370`/`:400`. test modules: `gate_tests` `:576` (12 tests, ends `:749`, `out` helper `:582`), `runner_tests` `:749` (11 tests, `shell_stage` `:754`), `orchestration_tests` `:1018` (6 tests, ends file `:1233`, `VALID_WF` `:1025`, `Fx`/`fixture()` `:1027`/`:1034`, `injected` `:1078`, `workpad_json` `:1112`).
 - `stage.rs`: `StageId{Plan,Execute,Verify}` lowercase serde at `:25` — **Execute already exists** (`:27`), NO change. `StageOutput` 8 fields + `deny_unknown_fields` at `:161`, `StageError{code,message}` `:124`, `FollowUpKind`/`FollowUpRequest` `:133`/`:143` — NO change. `parse_stage_output(text:&str) -> Result<StageOutput,String>` 8-key presence pre-pass at `:182` — reused as-is. `ReasonCode::InvalidStageOutput` `:72`, `ReasonKind` `:45`, `INVALID_STAGE_OUTPUT` `:18`.
 - `lane.rs`: `LaneContainer` at `:446` with `connect() -> Result<Self>` `:453` and `run_in_ubuntu(&self, _stage_id:&str, command:&str) -> Result<LaneContainerOutcome>` `:486`; `LaneContainerOutcome{container_id:String, exit_code:i64}` `:433` — used by `run_execute_via_container` (agent arm). `ensure_worktree(repo_path:&Path, issue_number:u64, base:&Path) -> Result<Lane>` `:124`, `write_worktree_exclude(worktree_path:&Path, artifact_dir:&str) -> Result<()>` `:216`, `Lane{worktree_path:PathBuf, branch_name:String}` `:42` — used by the Task-4 real-worktree test. `scaffold_artifact_tree` `:287` creates `["stages","logs","pr"]` (the `pr/` dir #48 writes into) `:294`. `run-lane` (`run_lane` `:334`) UNCHANGED by #48. NO import cycle: `lane.rs:23` does `use crate::plan_gate::{...}`; `plan_gate.rs` referencing `crate::lane::LaneContainer` by full path is a sibling crate-level reference (Rust resolves the whole crate before type-checking — confirmed by the existing `crate::lane`/`crate::plan_gate` cross-references already compiling in the merged tree).
 - `state.rs`: `JobRow` 19 fields (12 + 7 #47 runtime) at `:105`; `RuntimeFields` 7 `Option<String>` at `:131`; `set_job_state(&self, job_id:&str, state:&str, stage:&str, updated_at:&str) -> Result<()>` `:459`; `set_job_runtime(&self, job_id:&str, rt:&RuntimeFields) -> Result<()>` `:493` is a **full overwrite** UPDATE (`:502`) with `anyhow::ensure!(n == 1, ...)` — `run_execute_via_container` rebuilds the COMPLETE `RuntimeFields` from the durable `JobRow` so the #47 fields are not NULLed. `find_job_by_issue(&self, issue_number:i64) -> Result<Option<JobRow>>` `:409`. NO migration (`MIGRATIONS` untouched; `schema_version` stays 3 — D2).
@@ -1988,7 +2073,7 @@ EOF
 - `main.rs`: `Commands` enum `:31`; `ClaimIssue` `:104`, `PlanIssue` `:123`, `RunLane` ends `:146`, enum closes `:147`; match arms — `ClaimIssue` `:194`, `PlanIssue` `:200`, `RunLane => run_lane_cli` ends `:207`, match closes `:208`; `run_plan_issue(&Path,u64,&Path) -> ExitCode` `:659` (file ends `:866` with `run_lane_cli`'s final `}`); `repo_default_branch(&Path) -> String` `:640`; `GhWorkpadStore::from_repo_path`/`.slug()`/current-thread tokio/`StateStore::open`/exit-code table reused verbatim from `run_plan_issue` for `run_execute_issue`. `use std::io::{self, Write}`/`std::process::ExitCode` `:1`–`:2`.
 - `bollard`/`futures-util` confirmed master-crate deps (used by the merged `lane.rs:28`–`:34`); `LaneContainer` is reused, NOT reimplemented. **No new workspace dependency.**
 
-**4. YAGNI / scope-boundary audit:** No Verify gate (#49). No PR create/commit/push (`run_execute_stage`/`run_execute_via_container`/`run_execute_issue` contain zero git-write calls; `pr_number`/`pr_url` are carried forward from the JobRow unchanged — that is #50). No duplicate-dispatch guard (#51). No `StageOutput`/`StageId`/`ReasonCode`/`StageStatus`/schema change (D1; changed-files/risk ride in the existing `evidence[]`). No migration (D2; `schema_version` stays 3; only the existing `container_id` column is written). No new module (the gate family stays in `plan_gate.rs`, D4). `gate_plan`/`run_plan_stage` are behaviour-preserving (`gate_plan` is the wrapper proven green in Task 2 Step 5; `run_plan_stage` body byte-unchanged, proven in Task 3 Step 5). No hard-coded stage count (`execute` found by id). The `LaneContainer` is reused from #47 (not reimplemented) and its only new test is the Docker-opt-in one — the default path never spawns a container.
+**4. YAGNI / scope-boundary audit:** No Verify gate (#49). No PR create/commit/push (`run_execute_stage`/`run_execute_via_container`/`run_execute_issue` contain zero git-write calls; `pr_number`/`pr_url` are carried forward from the JobRow unchanged — that is #50). No duplicate-dispatch guard (#51). No `StageOutput`/`StageId`/`ReasonCode`/`StageStatus`/schema change (D1; changed-files/risk ride in the existing `evidence[]`). No migration (D2; `schema_version` stays 3; only the existing `container_id` column is written). No new module (the gate family stays in `plan_gate.rs`, D4). `gate_plan`/`run_plan_stage` are behaviour-preserving: `gate_plan` is the wrapper proven green in Task 2 Step 5; `run_plan_stage` is unchanged except its single `human_action(&outcome)` call becomes `human_action(&outcome, "plan")` (F2), with plan-path Workpad text byte-identical, proven by the green `orchestration_tests` in Task 3 Step 5. No hard-coded stage count (`execute` found by id). The `LaneContainer` is reused from #47 (not reimplemented) and its only new test is the Docker-opt-in one — the default path never spawns a container.
 
 **5. Per-task cumulative test-count consistency:** baseline **386 passed, 1 ignored** (verified by awk-summing `cargo test --workspace` in this worktree at plan-authoring time: `passed=386 ignored=1`; this is the merged #45+#46+#47 suite, which already includes #47's self-skipping `lane_container_runs_a_shell_in_ubuntu_when_docker_optin` as a passing skip). Task 1 = 386 (docs only, no tests). Task 2 `plan_gate::gate_tests` new = **6** (`gate_execute_proceeds_on_success_with_execute_stage`, `gate_execute_rejects_a_plan_artifact_as_invalid_stage_output`, `gate_execute_pending_blocked_failed_carry_their_codes`, `gate_execute_blocking_follow_up_forces_blocked_even_on_success`, `gate_plan_still_rejects_an_execute_artifact_unchanged`, `gate_stage_is_id_parameterized_for_both_stages`) → 386 + 6 = **392**; the 12 pre-existing #46 `gate_tests` + 11 `runner_tests` + 6 `orchestration_tests` are *re-run unchanged-green*, NOT added (the `gate_plan` wrapper preserves behaviour) — no double-count. Task 3 `plan_gate::orchestration_tests` new = **4** (`execute_stage_proceeds_and_workpad_is_executing`, `execute_stage_requires_a_prior_run_lane_worktree`, `execute_stage_no_claimed_job_is_an_error`, `execute_stage_missing_execute_json_is_failed_no_pr_side_effects`) → 392 + 4 = **396**. Task 4 `plan_gate::orchestration_tests` new = **4** (`execute_json_is_schema_validated_via_reused_parse_stage_output`, `execute_stage_misrouted_plan_artifact_is_failed`, `execute_stage_carries_changed_files_and_risk_in_evidence_no_schema_change`, `execute_artifact_dir_stays_git_excluded_tracked_change_visible`) → 396 + 4 = **400**. Task 5 `plan_gate::orchestration_tests` new = **2** (`execute_via_lane_container_persists_container_id_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset, counts as **passed** in CI exactly like #47's already-baseline `lane_container_runs_a_shell_in_ubuntu_when_docker_optin`; `shell_execute_path_persists_no_container_id`) → 400 + 2 = **402**. Tasks 6 & 7 add no unit tests (the CLI handler is covered by `orchestration_tests` + the opt-in `slice48_e2e.sh`). **Final = 386 + 16 = 402 passed, 1 ignored** (6 + 4 + 4 + 2 = 16 new; gate_tests 12→18, runner_tests 11 unchanged, orchestration_tests 6→16). The "1 ignored" is the pre-existing #45/#46/#47 ignored test, unchanged by this slice.
 
@@ -1996,7 +2081,12 @@ EOF
 
 ## Plan review fixes (2026-05-17)
 
-_(Empty — populated by the adversarial review pass; each fix is listed here with its severity tag (BLOCKER/MAJOR/MINOR/polish), the defect, and the resolution, and the per-task cumulative test counts are cascaded if any test is added/removed.)_
+- **F1 (MAJOR)** Docker opt-in test asserted `GateOutcome::Proceed` — dishonest: the Phase 2a container has no host bind mount so `execute.json` never reaches the host. → Changed assertion to `GateOutcome::Failed(ReasonCode::InvalidStageOutput)`; added comment pinning the Phase 2a fail-closed outcome; kept/strengthened `container_id`/`worktree_path`/`branch_name` assertions. Added Phase 2a wiring-only paragraph to D5 and Locked-decision notes. Test count unchanged.
+- **F2 (MAJOR)** `human_action` was plan-flavoured (pointed at `plan.log` for execute failures) and took no stage param. → Parameterized to `fn human_action(g: &GateOutcome, stage: &str) -> String`; `stage=="plan"` branches are byte-identical to the original strings (`"Plan accepted; advancing toward Execute."` / `"Plan stage produced no valid Stage Output (reason \`{c}\`): inspect .overmind/logs/plan.log."`); other stages use `format!("{stage} stage …")`. Updated `run_plan_stage` call to `human_action(&outcome, "plan")` and `run_execute_stage` call to `human_action(&outcome, "execute")`. Prose updated everywhere that claimed `run_plan_stage` is "byte-unchanged" to the precise statement. Added F2 note to Locked-decision notes.
+- **F3 (MINOR)** Task 3 Step 5 used a `git diff | grep` to "prove" `run_plan_stage` body untouched — unsound (misses semantic regressions). → Replaced with the correct behavioural proof: `cargo test -p overmind --lib plan_gate::runner_tests plan_gate::orchestration_tests 2>&1 | tail -6` expected `17 passed`; noted the one intentional change (F2 one-liner).
+- **F4 (MINOR)** Task 7 smoke did not assert AC4/D3 (no `gh pr create/edit`). → Added a `grep -qiE 'pr create|pr edit' "$OVERMIND_GH_LOG"` guard after the commit-count assertion; fails with a clear message if a PR is created/edited.
+- **F5 (NIT)** `run_execute_via_container` (6 params) carried `#[allow(clippy::too_many_arguments)]` — inert (clippy only fires at 8+). → Removed the attr from `run_execute_via_container`'s literal code; kept it on the genuinely-7-arg `run_execute_stage` and `run_execute_cli`/handler. Updated Task 5 Step 5 prose.
+- **F6 (NIT)** Task 1 Step 3 implied the `cargo test … docs` run validates CONTEXT.md prose. → Reworded to state it only confirms no code/compile broke (CONTEXT.md is untested by design, consistent with #46/#47).
 
 ---
 
@@ -2008,9 +2098,10 @@ _(Any divergence found while implementing a task is recorded here — mirroring 
 
 ## Locked-decision notes for review (D1–D5)
 
-The D1 generalization keeps `gate_plan` a behaviour-preserving wrapper (`gate_stage(StageId::Plan, o)`) so every existing #46 `gate_tests` (12) / `runner_tests` (11) / `orchestration_tests` (6) passes UNCHANGED — re-proven green in Task 2 Step 5; `run_plan_stage`'s body is byte-unchanged (proven in Task 3 Step 5), so the only plan-path change across the whole slice is `gate_plan`'s body shrinking to the wrapper call. D2 adds no migration (`schema_version` stays 3; `heartbeat_db.rs` assertions unchanged — #47 already at 3). D3 freezes #48 as DRAFT-only: no `git commit`/`push`/`gh pr create`; the per-worktree `core.excludesFile` from #47 keeps `.overmind/` (and therefore the `pr/` drafts + `execute.json`) out of `git status` while the tracked-file modification IS visible — exclusion asserted via `git status --porcelain` cleanliness, never `git check-ignore` (git 2.43 limitation, documented in #47). D4: `Proceed` is mapped to `WorkpadState::Executing` explicitly in `run_execute_stage`'s caller because `GateOutcome::workpad_state()` is hard-coded plan-specific (`Proceed → "planning"`); changing `workpad_state()` would silently regress the plan path, so it is left unchanged and the execute caller owns the explicit map (Pending/Blocked/Failed map via their typed states, which are stage-agnostic). D5: the agent path spawns #47's `LaneContainer` (reused, not reimplemented) and persists `container_id` via a FULL `set_job_runtime` rebuilt from the durable `JobRow` (a partial would NULL the #47-persisted lane fields — `set_job_runtime` is a documented full overwrite); the shell path is unaffected; the gate decides the outcome from `execute.json`, never the provider or the container exit code; the `LaneContainer` test is `OVERMIND_DOCKER_TESTS=1`-gated so CI without Docker stays green.
+The D1 generalization keeps `gate_plan` a behaviour-preserving wrapper (`gate_stage(StageId::Plan, o)`) so every existing #46 `gate_tests` (12) / `runner_tests` (11) / `orchestration_tests` (6) passes UNCHANGED — re-proven green in Task 2 Step 5; `run_plan_stage` is unchanged except its single `human_action(&outcome)` call becomes `human_action(&outcome, "plan")` (F2); the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings), proven by the green `orchestration_tests` (Task 3 Step 5). D2 adds no migration (`schema_version` stays 3; `heartbeat_db.rs` assertions unchanged — #47 already at 3). D3 freezes #48 as DRAFT-only: no `git commit`/`push`/`gh pr create`; the per-worktree `core.excludesFile` from #47 keeps `.overmind/` (and therefore the `pr/` drafts + `execute.json`) out of `git status` while the tracked-file modification IS visible — exclusion asserted via `git status --porcelain` cleanliness, never `git check-ignore` (git 2.43 limitation, documented in #47). D4: `Proceed` is mapped to `WorkpadState::Executing` explicitly in `run_execute_stage`'s caller because `GateOutcome::workpad_state()` is hard-coded plan-specific (`Proceed → "planning"`); changing `workpad_state()` would silently regress the plan path, so it is left unchanged and the execute caller owns the explicit map (Pending/Blocked/Failed map via their typed states, which are stage-agnostic). D5: the agent path spawns #47's `LaneContainer` (reused, not reimplemented) and persists `container_id` via a FULL `set_job_runtime` rebuilt from the durable `JobRow` (a partial would NULL the #47-persisted lane fields — `set_job_runtime` is a documented full overwrite); the shell path is unaffected; the gate decides the outcome from `execute.json`, never the provider or the container exit code; the `LaneContainer` test is `OVERMIND_DOCKER_TESTS=1`-gated so CI without Docker stays green. **Phase 2a wiring-only honest outcome (F1 resolution):** The agent-runner path is wiring-only in Phase 2a and always Fails closed — the `ubuntu:24.04` container has `auto_remove=true` and NO host bind mount (that is Phase 2c), so its `execute.json` never reaches the host worktree. #48's `execute_via_lane_container_persists_container_id_when_docker_optin` test asserts `GateOutcome::Failed(ReasonCode::InvalidStageOutput)`, proving the container_id wiring and the gate's fail-closed behavior, NOT a green agent pipeline. The proven green path is `Runner::Shell`. Test count unchanged.
 
-**Concerns flagged for the adversarial reviewer (NOT silently re-decided):**
-1. **`human_action` Workpad string is plan-flavoured for the execute failure path.** `plan_gate::human_action`'s `GateOutcome::Failed` arm returns the literal "...inspect `.overmind/logs/plan.log`." (`crates/master/src/plan_gate.rs:391`). `run_execute_stage` reuses `human_action` as-is (to keep `run_plan_stage`/the shared helper byte-unchanged and the diff focused). On a failed *execute* stage the Workpad human summary therefore points at `plan.log` rather than `execute.log`. This is a cosmetic human-readable Workpad string, NOT a contract (the machine `reason` code + `offending` diagnostic are correct), and #49 (Verify) will inherit the same shared helper — so a single generalization of `human_action` to take the stage id is better done once, with a clear owner, rather than #48 forking it. The plan deliberately does NOT fork `human_action`; flagged for the reviewer to confirm "cosmetic, defer the generalization" vs "parameterize `human_action` by stage id now (small, +0 tests, but touches the shared plan helper)".
-2. **CLI stdout label vs `GateOutcome::workpad_state()`.** The `execute-issue` handler prints `executing` for `Proceed` (matching the real Workpad state `run_execute_stage` wrote) but `outcome.workpad_state()` for the non-proceed outcomes. This is internally consistent (Pending/Blocked/Failed's `workpad_state()` is stage-agnostic) but means the CLI special-cases `Proceed`. The alternative — a stage-parameterized `workpad_state(stage)` — would touch the shared `GateOutcome` API used by the plan path and `run_lane_cli`. Flagged for the reviewer to confirm the CLI-side special-case is acceptable vs a shared-API change.
-3. **`run_execute_via_container` re-reads the job + re-renders the workflow that `run_execute_stage` then reads/renders again.** This is a deliberate mirror of the gh-before-runtime / presence-check duplication the merged `run_plan_issue`/`run_plan_stage` already have (the precondition is checked early for a clear message; `run_execute_stage` re-reads for correctness). It is one extra `find_job_by_issue` + one extra `workflow::load`/`render` on the agent path only. Flagged as a known, intentional small redundancy consistent with the merged codebase's pattern — the reviewer should confirm it is acceptable rather than introducing a shared "resolved job + rendered execute stage" struct (which would be a larger refactor touching the plan path).
+**Resolved concerns (F2 resolution):** `human_action` is now stage-parameterized (`fn human_action(g: &GateOutcome, stage: &str) -> String`) — the `stage=="plan"` branches preserve the exact original strings byte-for-byte so the green `orchestration_tests` confirm the plan path is unchanged. The `run_plan_stage` call site becomes `human_action(&outcome, "plan")`; the `run_execute_stage` call site uses `human_action(&outcome, "execute")`, which emits a stage-accurate log reference in the `Failed` arm.
+
+**Remaining concern:**
+1. **CLI stdout label vs `GateOutcome::workpad_state()`.** The `execute-issue` handler prints `executing` for `Proceed` (matching the real Workpad state `run_execute_stage` wrote) but `outcome.workpad_state()` for the non-proceed outcomes. This is internally consistent (Pending/Blocked/Failed's `workpad_state()` is stage-agnostic) but means the CLI special-cases `Proceed`. The alternative — a stage-parameterized `workpad_state(stage)` — would touch the shared `GateOutcome` API used by the plan path and `run_lane_cli`. Flagged for the reviewer to confirm the CLI-side special-case is acceptable vs a shared-API change.
+2. **`run_execute_via_container` re-reads the job + re-renders the workflow that `run_execute_stage` then reads/renders again.** This is a deliberate mirror of the gh-before-runtime / presence-check duplication the merged `run_plan_issue`/`run_plan_stage` already have (the precondition is checked early for a clear message; `run_execute_stage` re-reads for correctness). It is one extra `find_job_by_issue` + one extra `workflow::load`/`render` on the agent path only. Flagged as a known, intentional small redundancy consistent with the merged codebase's pattern — the reviewer should confirm it is acceptable rather than introducing a shared "resolved job + rendered execute stage" struct (which would be a larger refactor touching the plan path).

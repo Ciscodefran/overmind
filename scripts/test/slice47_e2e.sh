@@ -2,14 +2,16 @@
 # Issue 47 functional smoke: the single-account lane runtime end to
 # end. `claim-issue` then `run-lane` for a plannable issue: a git
 # worktree + branch overmind/issue-<N> is created, the `.overmind/`
-# artifact dir is git-excluded via the genuinely per-worktree
-# info/exclude, the artifact tree skeleton is scaffolded, the runtime
-# durable record is persisted, and a real LocalStageRunner shell `plan`
-# stage runs INSIDE the worktree -> Workpad `planning` + proceed. The
-# artifact dir is excluded: `git status --porcelain` inside the
-# worktree is clean (NOT `git check-ignore` — git 2.43 does not honor a
-# linked worktree's $GIT_DIR/info/exclude for check-ignore, only
-# $GIT_COMMON_DIR's; `git status` DOES honor it). Workpad I/O is
+# artifact dir is git-excluded via a genuinely per-worktree
+# core.excludesFile (extensions.worktreeConfig + git config --worktree
+# -> a per-worktree <gitdir>/overmind-exclude file; NOT info/exclude,
+# which git commondir-redirects for linked worktrees), the artifact
+# tree skeleton is scaffolded, the runtime durable record is persisted,
+# and a real LocalStageRunner shell `plan` stage runs INSIDE the
+# worktree -> Workpad `planning` + proceed. The artifact dir is
+# excluded: `git status --porcelain` inside the worktree is clean (NOT
+# `git check-ignore` — git 2.43 does not honor per-worktree
+# core.excludesFile for check-ignore; `git status` DOES). Workpad I/O is
 # stubbed by a fake `gh` on PATH (no GitHub access). Opt-in: set
 # OVERMIND_E2E=1. Self-skips otherwise.
 set -Eeuo pipefail

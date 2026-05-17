@@ -97,7 +97,7 @@ The `.overmind/` (or workflow-overridden) directory the lane scaffolds inside th
 _Avoid_: workspace, output folder, scratch dir, .overmind blob
 
 **Artifact Dir**:
-The single directory the **Artifact Tree** lives under. Workflow-provided (`artifact_dir` in the **Workflow Manifest**), defaulting to `.overmind`. Always git-excluded via a genuinely per-worktree `info/exclude` line and never committed; the **Stage Runner** is parameterized by it.
+The single directory the **Artifact Tree** lives under. Workflow-provided (`artifact_dir` in the **Workflow Manifest**), defaulting to `.overmind`. Always git-excluded via a genuinely per-worktree `core.excludesFile` (set with `extensions.worktreeConfig` + `git config --worktree`, pointing at a per-worktree `<gitdir>/overmind-exclude` file — NOT `info/exclude`, which git treats as commondir-shared for linked worktrees) and never committed; the **Stage Runner** is parameterized by it. Exclusion is asserted via `git status --porcelain` cleanliness, never `git check-ignore`.
 _Avoid_: artifact path, .overmind constant, output root
 
 **Runtime Durable Record**:
@@ -125,7 +125,7 @@ _Avoid_: lane state, job cache, recovery blob, runtime struct
 - An absent or schema-invalid Plan **Stage Output** is `failed`/`invalid_stage_output` (fail closed — no forward transition); natural-language sentinels are a fallback diagnostic only and never produce a `success`/`pending`/`blocked` transition.
 - #46 only parses `follow_up_requests`; a `blocking` follow-up (or `blocks_current_job: true`) forces the **Plan Gate** to `blocked`/`blocking_dependency_unresolved`. Creating the follow-up issue is a later slice (#43).
 - The master runs the Plan **Stage** inside a single-account **Lane** that owns a git **worktree**, the resolved **Artifact Dir**, and the **Runtime Durable Record**; the lane reuses the provider-agnostic **Stage Runner** + **Plan Gate** unchanged, passing the worktree as the working directory — it never reimplements the gate and never branches on the runner provider.
-- The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via a genuinely per-worktree `info/exclude` line (never the shared `.git/info/exclude`, never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
+- The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via a genuinely per-worktree `core.excludesFile` (`extensions.worktreeConfig` + `git config --worktree` → a per-worktree `<gitdir>/overmind-exclude` file; never the shared `.git/info/exclude` — which git commondir-redirects for linked worktrees — never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
 - A real Ubuntu (`ubuntu:24.04`) container backs agent runners inside the **Lane** (implemented + opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`); the default tests and the slice47 smoke prove the lane pipeline with a provider-agnostic shell stage, mirroring #46.
 
 ## Example Dialogue

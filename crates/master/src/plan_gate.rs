@@ -410,10 +410,19 @@ fn human_action(g: &GateOutcome, stage: &str) -> String {
                 format!("{stage} stage accepted; advancing.")
             }
         }
-        GateOutcome::Pending(c) => format!(
-            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
-            c.as_str()
-        ),
+        GateOutcome::Pending(c) => {
+            if stage == "plan" {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the {stage} stage.",
+                    c.as_str()
+                )
+            }
+        }
         GateOutcome::Blocked(c) => format!(
             "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
             c.as_str()

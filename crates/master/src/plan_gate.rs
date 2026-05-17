@@ -702,7 +702,14 @@ pub async fn run_execute_stage(
             ))
         }
     };
-    let branch_name = format!("overmind/issue-{issue_number}");
+    // The durable `JobRow.branch_name` (persisted by #45/#47 `run-lane`)
+    // is the source of truth; fall back to the canonical format only if
+    // it was never persisted, so the execute stage renders against the
+    // ACTUAL lane branch, not a reconstructed guess.
+    let branch_name = job
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
     let vars = RenderVars {
         issue_number,
         repo: repo.to_string(),
@@ -825,7 +832,12 @@ pub async fn run_execute_via_container(
         job_id: job.job_id.clone(),
         attempt_id: job.attempt_id.clone(),
         workflow_hash: job.workflow_hash.clone(),
-        branch_name: format!("overmind/issue-{issue_number}"),
+        // Durable JobRow.branch_name is the source of truth (see
+        // run_execute_stage); reconstruct only if it was never persisted.
+        branch_name: job
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| format!("overmind/issue-{issue_number}")),
     };
     let rendered = workflow::render(&loaded, &vars)
         .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;

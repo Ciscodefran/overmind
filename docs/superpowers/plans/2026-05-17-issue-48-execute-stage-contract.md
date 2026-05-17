@@ -640,10 +640,19 @@ fn human_action(g: &GateOutcome, stage: &str) -> String {
                 format!("{stage} stage accepted; advancing.")
             }
         }
-        GateOutcome::Pending(c) => format!(
-            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
-            c.as_str()
-        ),
+        GateOutcome::Pending(c) => {
+            if stage == "plan" {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the {stage} stage.",
+                    c.as_str()
+                )
+            }
+        }
         GateOutcome::Blocked(c) => format!(
             "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
             c.as_str()
@@ -665,7 +674,9 @@ fn human_action(g: &GateOutcome, stage: &str) -> String {
 }
 ```
 
-The `stage=="plan"` branches reproduce the exact original strings from the real `plan_gate.rs` (`"Plan accepted; advancing toward Execute."` and `"Plan stage produced no valid Stage Output (reason \`{}\`): inspect .overmind/logs/plan.log."`) so the existing green `orchestration_tests` stay byte-identical on the plan path.
+The `stage=="plan"` branches of Proceed, Pending, and Failed reproduce the exact original strings from the real `plan_gate.rs` (`"Plan accepted; advancing toward Execute."`, `"Human decision required (reason \`{}\`): resolve and re-run the plan stage."`, and `"Plan stage produced no valid Stage Output (reason \`{}\`): inspect .overmind/logs/plan.log."`) so the existing green `orchestration_tests` stay byte-identical on the plan path. Pending is `stage`-parameterized for the same reason Proceed/Failed are (F2): a `run_execute_stage` Pending outcome must not emit a "re-run the **plan** stage" message. `Blocked` is intentionally stage-neutral ("resolve the blocking condition before this issue can proceed.") and is NOT branched.
+
+> **Execution-discovered plan defect (Task 3, fixed):** the original 3a code block parameterized only the Proceed and Failed arms of `human_action`, leaving the Pending arm hard-coding "re-run the **plan** stage". Reached via `run_execute_stage` (`gate_execute` → `Pending`), this emits a misleading plan-flavoured operator message on the execute path — the exact class of bug adversarial-fix **F2** targeted; F2's plan implementation was incomplete. Fixed in commit `f6ed082` (separate follow-through commit after the Task 3 commit `a0719ac`): the Pending arm is now `stage`-branched identically to Proceed/Failed (plan path byte-identical → `orchestration_tests` stay green; non-plan path says "re-run the `{stage}` stage"). This 3a block is the corrected, in-sync version.
 
 **3b. Update `run_plan_stage`'s `human_action` call site.**
 
@@ -846,7 +857,7 @@ Expected: PASS — the **6 pre-existing #46 orchestration_tests UNCHANGED** + th
 - [ ] **Step 5: Prove `run_plan_stage` behaviour is preserved**
 
 Run: `cargo test -p overmind --lib plan_gate::runner_tests plan_gate::orchestration_tests 2>&1 | tail -6`
-Expected: `17 passed` across the two modules (the existing **11 `runner_tests`** + **6 `orchestration_tests`** — all UNCHANGED-green). These tests exercise `run_plan_stage` end-to-end; their green state is the proof that `run_plan_stage`'s behaviour is preserved. The only intentional change to `run_plan_stage` is the one-line `human_action(&outcome, "plan")` arg (F2); the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings) — verified by these same green `orchestration_tests`. No grep of the diff is used as proof (a grep would miss semantic regressions; a passing test suite cannot).
+Expected: `21 passed` across the two modules — the **11 `runner_tests`** (UNCHANGED-green) + **10 `orchestration_tests`** (the **6 pre-existing #46** UNCHANGED-green + the **4 new** from Step 1 of this task). _(Plan-author note, corrected during execution: an earlier draft said `17 passed` — that was the pre-Task-3 count and is internally inconsistent with Step 1 of this same task adding 4 orchestration_tests; the proof of preservation is the 11 runner_tests + 6 pre-existing orchestration_tests staying green, which holds at 21.)_ These tests exercise `run_plan_stage` end-to-end; their green state is the proof that `run_plan_stage`'s behaviour is preserved. The only intentional change to `run_plan_stage` is the one-line `human_action(&outcome, "plan")` arg (F2); the plan-path Workpad text is byte-identical (the `stage=="plan"` branch reproduces the original strings) — verified by these same green `orchestration_tests`. No grep of the diff is used as proof (a grep would miss semantic regressions; a passing test suite cannot).
 
 - [ ] **Step 6: Full suite still green**
 

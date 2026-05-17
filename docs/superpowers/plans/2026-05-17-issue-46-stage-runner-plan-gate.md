@@ -1114,6 +1114,37 @@ mod runner_tests {
     }
 
     #[tokio::test]
+    async fn nonzero_exit_with_sentinel_preserves_both_in_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        // Shell emits a PENDING sentinel to stdout, writes NO artifact,
+        // and exits non-zero. The outcome MUST stay fail-closed and the
+        // message MUST carry BOTH the exit code and the sentinel hint.
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage(
+                    "echo 'OVERMIND_STAGE_PENDING: scope unclear'; exit 4",
+                ),
+            )
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+        assert!(
+            e.message.contains("exited 4"),
+            "message carries the non-zero exit code: {}",
+            e.message
+        );
+        assert!(
+            e.message.contains("log sentinel:"),
+            "message preserves the sentinel-hint framing: {}",
+            e.message
+        );
+    }
+
+    #[tokio::test]
     async fn nl_sentinel_in_log_only_enriches_message_never_changes_outcome() {
         let dir = tempfile::tempdir().unwrap();
         let runner = LocalStageRunner::new(dir.path().to_path_buf());
@@ -1372,6 +1403,8 @@ impl StageRunner for LocalStageRunner {
         let runner = stage.runner;
         let rendered = stage.rendered.clone();
         tokio::task::spawn_blocking(move || -> Result<StageOutput> {
+            // Only the log dir is pre-created; a shell stage owns
+            // creating its own `.overmind/stages/` artifact dir.
             std::fs::create_dir_all(workdir.join(STAGE_LOG_REL))
                 .with_context(|| format!("creating {STAGE_LOG_REL} under work dir"))?;
             let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
@@ -1399,8 +1432,17 @@ impl StageRunner for LocalStageRunner {
                     // invalid_stage_output — fallback enrichment only).
                     if !out.status.success() && parsed.status == StageStatus::Failed {
                         let code = out.status.code().unwrap_or(-1);
+                        // Preserve the sentinel-enriched diagnostic
+                        // read_artifact already built (fallback hint);
+                        // the non-zero exit only PREPENDS context, it
+                        // never changes the outcome.
+                        let enriched = parsed
+                            .error
+                            .as_ref()
+                            .map(|e| e.message.clone())
+                            .unwrap_or_default();
                         return Ok(invalid_stage_output(format!(
-                            "shell stage exited {code}; see {}",
+                            "shell stage exited {code}; see {}; {enriched}",
                             log_path.display()
                         )));
                     }
@@ -1454,12 +1496,12 @@ impl StageRunner for FakeStageRunner {
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib plan_gate::runner_tests 2>&1 | tail -20`
-Expected: PASS — all 8 `runner_tests` green.
+Expected: PASS — all 9 `runner_tests` green.
 
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **346 + 8 = 354 passed, 1 ignored**.
+Expected: all tests PASS — **346 + 9 = 355 passed, 1 ignored**.
 
 - [ ] **Step 6: Commit**
 
@@ -2510,3 +2552,17 @@ Adversarial-review fix m1 ("remove `#[serde(default)]` to make all 8 `StageOutpu
 ## Execution-discovered plan defect (Task 3, 2026-05-17)
 
 The literal `gate_plan` doc-comment in Task 3 Step 3 placed the closing summary line (`/// Any contract violation → ...`) directly after the numbered rule list with no blank `///` separator. Clippy reads this as an unindented list continuation and emits `clippy::doc_lazy_continuation` — harmless at the Task 3 checkpoint (clippy is not yet `-D warnings`-gated) but a hard build failure once Task 6 Step 4 runs `cargo clippy --workspace --all-targets -- -D warnings`. Resolved by inserting a blank `///` line before the summary so it is a standalone paragraph (semantically correct — it is not a sixth rule). Behavior-neutral (doc-comment only); no logic, signature, or test change. Plan code block above corrected to match the implementation so plan==code.
+
+## Execution-discovered plan defect (Task 4, 2026-05-17)
+
+The Task 4 `Runner::Shell` nonzero-exit branch rebuilt the
+`invalid_stage_output` message from scratch, discarding the
+sentinel-enriched diagnostic `read_artifact` had already produced —
+contradicting the "fallback enrichment only" contract (outcome
+correctness was unaffected; only the inlined sentinel hint was lost).
+Fixed to prepend the exit-code context onto the preserved enriched
+message, with a new regression test
+`nonzero_exit_with_sentinel_preserves_both_in_message`. Runner test
+count 8→9; every downstream cumulative count shifts +1 (Task 4
+354→355, Task 5 360→361, Task 6/7 totals 360→361). Plan code/test
+blocks above corrected so plan==code.

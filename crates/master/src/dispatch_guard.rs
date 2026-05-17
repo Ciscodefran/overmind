@@ -31,7 +31,7 @@
 //!    — BOTH out of #51.
 
 use crate::state::{JobRow, StateStore};
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 /// The pre-dispatch decision. The allow/deny is BINARY on prior-row
 /// presence (see [`classify_dispatch`]); the variant is chosen ONLY for
@@ -104,12 +104,19 @@ pub fn classify_dispatch(existing: Option<&JobRow>) -> DispatchVerdict {
     }
 }
 
-/// Thin async orchestrator: ONE `find_job_by_issue` read (READ-ONLY — NO
-/// Workpad write, NO state mutation) then the pure [`classify_dispatch`].
-/// `Err` = genuine infra (sqlite) only. Filled in Task 3.
+/// Thin async orchestrator: ONE `find_job_by_issue` read (READ-ONLY —
+/// NO Workpad write, NO state mutation, NO recovery; Workpad-vs-DB
+/// correction is #42, dead-container/stale-job/lease/replay/orphan
+/// recovery is Phase 2c — BOTH out of #51) then the pure
+/// [`classify_dispatch`]. `Err` = genuine infra (sqlite) only; the
+/// caller maps a non-`Allow` verdict to a loud stderr line + exit 2 +
+/// NO `claim_job`, and an `Err` to exit 1.
 pub async fn guard_dispatch(issue_number: u64, state: &StateStore) -> Result<DispatchVerdict> {
-    let _ = (issue_number, state);
-    unimplemented!("guard_dispatch is implemented in Task 3")
+    let existing = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("dispatch guard: reading the prior Lane Claim")?;
+    Ok(classify_dispatch(existing.as_ref()))
 }
 
 #[cfg(test)]
@@ -313,5 +320,133 @@ mod dispatch_guard_tests {
         assert_eq!(v, c);
         assert!(format!("{v:?}").contains("RejectActiveJob"));
         assert!(DispatchVerdict::Allow == DispatchVerdict::Allow);
+    }
+
+    use crate::state::StateStore;
+
+    /// A real on-disk StateStore with issue 51 claimed and advanced to
+    /// `state` (the `v3_tests` fixture idiom). Returns the store + the
+    /// tempdir guard (keep it alive for the test's duration).
+    async fn claimed_store(state_str: &str) -> (StateStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&job_row("claimed", None, None))
+            .await
+            .unwrap();
+        if state_str != "claimed" {
+            store
+                .set_job_state("job-xyz", state_str, "plan", "2026-05-18T00:00:02.000Z")
+                .await
+                .unwrap();
+        }
+        (store, dir)
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_allows_a_never_claimed_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        // Issue 51 was never claimed → find_job_by_issue None → Allow.
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_rejects_an_active_job() {
+        let (store, _d) = claimed_store("planning").await;
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::RejectActiveJob {
+                state: "planning".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_rejects_a_pending_workpad() {
+        let (store, _d) = claimed_store("pending").await;
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::RejectWorkpadOccupied {
+                state: "pending".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_rejects_a_blocked_workpad() {
+        let (store, _d) = claimed_store("blocked").await;
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::RejectWorkpadOccupied {
+                state: "blocked".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_surfaces_a_failed_prior_attempt() {
+        let (store, _d) = claimed_store("failed").await;
+        // AC4: an ambiguous/failed prior attempt is surfaced, NOT a new
+        // lane.
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::SurfaceAmbiguous {
+                state: "failed".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_rejects_an_active_pr_via_pr_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        // Persist a row that already carries pr_number/pr_url (the #50
+        // open-pr persisted shape): RejectActivePr regardless of state.
+        store
+            .claim_job(&job_row(
+                "pr_opened",
+                Some("777"),
+                Some("https://x/pull/777"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::RejectActivePr {
+                number: "777".into(),
+                url: "https://x/pull/777".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_dispatch_uses_the_most_recent_row_for_the_issue() {
+        // find_job_by_issue returns the MOST-RECENT row (ORDER BY
+        // created_at DESC, rowid DESC). A later row in "blocked"
+        // supersedes an earlier "claimed" — the guard reads the latest.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let mut first = job_row("claimed", None, None);
+        first.job_id = "job-old".into();
+        first.attempt_id = "job-old-1".into();
+        store.claim_job(&first).await.unwrap();
+        let mut second = job_row("blocked", None, None);
+        second.job_id = "job-new".into();
+        second.attempt_id = "job-new-1".into();
+        store.claim_job(&second).await.unwrap();
+        assert_eq!(
+            guard_dispatch(51, &store).await.unwrap(),
+            DispatchVerdict::RejectWorkpadOccupied {
+                state: "blocked".into()
+            }
+        );
     }
 }

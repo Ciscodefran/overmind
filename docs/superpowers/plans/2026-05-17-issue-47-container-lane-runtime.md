@@ -876,7 +876,85 @@ mod artifact_dir_tests {
             "None artifact_dir is skipped: {json_none}"
         );
     }
+
+    // M1 code-review: safety-validation tests — artifact_dir must be a
+    // relative path inside the worktree (no absolute, no `..`, no empty).
+    // PathBuf::join on an absolute component silently discards the base.
+
+    #[test]
+    fn absolute_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"/etc\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("absolute artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(detail.contains("artifact_dir"), "detail names artifact_dir: {detail}");
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parent_escaping_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"../escape\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err(".. artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(detail.contains("artifact_dir"), "detail names artifact_dir: {detail}");
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("empty artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(detail.contains("artifact_dir"), "detail names artifact_dir: {detail}");
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_relative_artifact_dir_is_accepted() {
+        let body = "---\nversion: 1\nartifact_dir: \".overmind/sub\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let loaded = load(f.path()).expect("nested relative artifact_dir is valid");
+        assert_eq!(loaded.manifest.artifact_dir_resolved(), ".overmind/sub");
+    }
 }
+```
+
+- [ ] **Step 1b: Add the `artifact_dir` safety validation in `validate_shape`**
+
+In `crates/master/src/workflow.rs`, inside `validate_shape`, after the per-stage one-action check, add a guard that rejects unsafe `artifact_dir` values before any lane caller can use them. The check runs inside `validate_shape` (called from `load`) so every consumer (lane, runner) is protected at the manifest boundary. Use `WorkflowError::Schema` (the same variant the one-action violation uses) with a detail naming `artifact_dir`:
+
+```rust
+    // M1: validate artifact_dir is a safe relative path inside the
+    // worktree. PathBuf::join on an absolute component silently discards
+    // the base, so an absolute or `..`-containing path would escape the
+    // worktree. Reject before any caller (lane or runner) can misuse it.
+    if let Some(d) = &m.artifact_dir {
+        let p = std::path::Path::new(d);
+        let is_bad = d.is_empty()
+            || p.is_absolute()
+            || d.starts_with('~')
+            || p.components().any(|c| c == std::path::Component::ParentDir);
+        if is_bad {
+            return Err(WorkflowError::Schema {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "artifact_dir must be a relative path inside the worktree \
+                     (no absolute path, no `..`): {d:?}"
+                ),
+            });
+        }
+    }
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -945,7 +1023,7 @@ Expected: PASS — the 4 new `artifact_dir_tests` plus all existing `load_tests`
 - [ ] **Step 6: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **367 + 4 = 371 passed, 1 ignored** (the 4 new `workflow::artifact_dir_tests`; existing workflow tests still pass — the field is additive with `#[serde(default)]`).
+Expected: all tests PASS — **367 + 8 = 375 passed, 1 ignored** (the 8 new `workflow::artifact_dir_tests` — 4 original + 4 new M1 safety-validation tests; existing workflow tests still pass — the field is additive with `#[serde(default)]`).
 
 - [ ] **Step 7: Commit**
 
@@ -1112,9 +1190,20 @@ fn read_artifact(workdir: &Path, artifact_root: &str, stage_id: &str) -> StageOu
 }
 ```
 
-(c) Add the `artifact_root` field + the new constructor, keeping `new` defaulting to `.overmind`. Replace the `pub struct LocalStageRunner { workdir: PathBuf }` block and its `impl LocalStageRunner { pub fn new(...) }` with:
+(c) Add the `artifact_root` field + the new constructor, keeping `new` defaulting to `.overmind`. Replace the `pub struct LocalStageRunner { workdir: PathBuf }` block and its `impl LocalStageRunner { pub fn new(...) }` with (M2 code-review: the struct doc-comment is de-hardcoded from `.overmind` to the resolved artifact-root):
 
 ```rust
+/// Production Stage Runner. A `shell` stage is run as a local
+/// subprocess in `workdir` (it is responsible for producing
+/// `<artifact_root>/stages/<stage>.json`); its combined stdout+stderr
+/// is captured to `<artifact_root>/logs/<stage>.log`, where
+/// `artifact_root` defaults to `.overmind` (#46) or the workflow
+/// `artifact_dir` override (#47 D3). For agent runners
+/// (`claude`/`codex`/`gemini`) #46 only READS an already-present
+/// artifact — spawning the agent/container is #47. Either way the
+/// runner is provider-agnostic: it never branches on the provider to
+/// decide the outcome, only on shell-vs-agent for *how it obtains* the
+/// artifact.
 pub struct LocalStageRunner {
     workdir: PathBuf,
     /// The Artifact Dir relative to `workdir` (e.g. `.overmind` or the
@@ -1146,22 +1235,22 @@ impl LocalStageRunner {
 }
 ```
 
-(d) In `impl StageRunner for LocalStageRunner`'s `run_stage`, the body currently captures `let workdir = self.workdir.clone();` and joins `STAGE_LOG_REL` for `log_path` and calls `read_artifact(&workdir, &stage_id)`. Thread the root through. Replace the `run_stage` method body with:
+(d) In `impl StageRunner for LocalStageRunner`'s `run_stage`, the body currently captures `let workdir = self.workdir.clone();` and joins `STAGE_LOG_REL` for `log_path` and calls `read_artifact(&workdir, &stage_id)`. Thread the root through. Replace the `run_stage` method body with (I1 code-review: use a single `log_dir` binding — referenced twice — and restore the dynamic path in the `with_context` message, consistent with every other `with_context` in this fn):
 
 ```rust
     async fn run_stage(&self, stage_id: &str, stage: &RenderedStage) -> Result<StageOutput> {
         let workdir = self.workdir.clone();
-        let artifact_root = self.artifact_root.clone();
         let stage_id = stage_id.to_string();
         let runner = stage.runner;
         let rendered = stage.rendered.clone();
+        let artifact_root = self.artifact_root.clone();
         tokio::task::spawn_blocking(move || -> Result<StageOutput> {
             // Only the log dir is pre-created; a shell stage owns
-            // creating its own `<artifact_root>/stages/` artifact dir.
-            let logs_dir = std::path::Path::new(&artifact_root).join(LOGS_SUBDIR);
-            std::fs::create_dir_all(workdir.join(&logs_dir))
-                .with_context(|| format!("creating {} under work dir", logs_dir.display()))?;
-            let log_path = workdir.join(&logs_dir).join(format!("{stage_id}.log"));
+            // creating its own artifact stages dir.
+            let log_dir = workdir.join(std::path::Path::new(&artifact_root).join(LOGS_SUBDIR));
+            std::fs::create_dir_all(&log_dir)
+                .with_context(|| format!("creating {} under work dir", log_dir.display()))?;
+            let log_path = log_dir.join(format!("{stage_id}.log"));
             match runner {
                 Runner::Shell => {
                     let cmd = rendered.unwrap_or_default();
@@ -1231,7 +1320,7 @@ Expected: PASS — the 2 new `runner_tests` (`with_artifact_dir_uses_a_custom_ro
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **371 + 2 = 373 passed, 1 ignored** (the 2 new `plan_gate::runner_tests`; every #45/#46 test still green — `LocalStageRunner::new` is behaviourally unchanged).
+Expected: all tests PASS — **375 + 2 = 377 passed, 1 ignored** (the 2 new `plan_gate::runner_tests`; every #45/#46 test still green — `LocalStageRunner::new` is behaviourally unchanged).
 
 - [ ] **Step 6: Commit**
 
@@ -1963,7 +2052,7 @@ Expected: PASS — all 8 `lane_tests` green (`ensure_worktree_is_idempotent_and_
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **373 + 8 = 381 passed, 1 ignored** (the 8 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
+Expected: all tests PASS — **377 + 8 = 385 passed, 1 ignored** (the 8 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
 
 - [ ] **Step 6: Commit**
 
@@ -2168,7 +2257,7 @@ Expected: PASS — all `lane_tests` green; `lane_container_runs_a_shell_in_ubunt
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **381 + 1 = 382 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
+Expected: all tests PASS — **385 + 1 = 386 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
 
 - [ ] **Step 6: Commit**
 
@@ -2359,7 +2448,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (run `cargo fmt --all` first, then clippy; if `fmt` rewrote anything it is whitespace-only and will be committed in this task's commit). clippy is clean: `run_lane`/`run_lane_cli` carry no too-many-arguments finding under the threshold (7 args on `run_lane` is exactly at clippy's default limit of 7 — but to be safe `run_lane` already carries `#[allow(clippy::too_many_arguments)]` from Task 5); the presence-only no-claimed-job check (`Ok(Some(_)) => { /* proceed */ }`) yields no unused-binding finding. No other finding is expected.
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — still **382 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
+Expected: all tests PASS — still **386 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
 
 - [ ] **Step 5: Commit**
 
@@ -2613,7 +2702,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff after the per-task fmt runs (if it rewrote anything it is whitespace-only — commit it in this task's commit); clippy is clean across the whole workspace with `-D warnings`. This is the hard fmt/clippy gate (mirrors #46 Task 6).
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS — **382 passed, 1 ignored** including the new `state::v3_tests` (6), `workflow::artifact_dir_tests` (4), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (8 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
+Expected: all tests PASS — **386 passed, 1 ignored** including the new `state::v3_tests` (6), `workflow::artifact_dir_tests` (8 — 4 original + 4 new M1 safety-validation), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (8 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
 
 - [ ] **Step 3: Run the opt-in functional smoke**
 
@@ -2647,7 +2736,7 @@ EOF
 - [ ] **Step 5: Final regression confirmation**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **382 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 21 new tests; arithmetic in Self-Review §5).
+Expected: all tests PASS — **386 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 25 new tests; arithmetic in Self-Review §5).
 
 - [ ] **Step 6: Self-review pass**
 
@@ -2720,7 +2809,7 @@ module, the smoke, and CONTEXT.md).
 ## Verification
 - `cargo fmt --all` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — all pass (20 new tests; the 361-test
+- `cargo test --workspace` — all pass (25 new tests; the 361-test
   pre-existing #45+#46 suite green)
 - Functional smoke: `OVERMIND_E2E=1 bash scripts/test/slice47_e2e.sh`
   — `[slice47_e2e] ALL OK` (lane created → worktree + branch; artifact
@@ -2764,7 +2853,7 @@ EOF
 
 **4. YAGNI / scope-boundary audit:** No Execute/Verify gate (only the plan stage, via reused `run_plan_stage`). No PR create/update (`pr_number`/`pr_url` stay NULL; `pr/` dir is empty). No duplicate-dispatch guard. No `gh issue create`. No multi-stage loop. No hard-coded stage count (the plan stage is found by id in #46's reused code). `scaffold_artifact_tree` writes ONLY `issue.json`/`workflow.json` + empty dirs (no execute/verify/pr contents — pinned by a negative test + smoke checks). Migration is purely additive (`ALTER TABLE ADD COLUMN`, all `TEXT NULL`, no default — no data migration, no row rewrite). `set_job_state`'s signature is untouched (a *new* `set_job_runtime` is added, not a widened existing setter). `LocalStageRunner::new` is behaviourally unchanged (the parameterization is opt-in via `with_artifact_dir`). The container is implemented but its only test is the Docker-opt-in one — the default path never spawns a container. `lane_base` is the minimal collision-safe helper (sha2 of canonical git common-dir) — no new workspace dependency (`sha2` already present in `crates/master/Cargo.toml`).
 
-**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **6** (3 sync migration + 3 async `set_job_runtime`: round-trip, full-overwrite/NULL-clearing, missing-job error) → 361 + 6 = **367**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **4** → 367 + 4 = **371**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 371 + 2 = **373**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **8** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path; 2 sync B1/B2 regressions: ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) → 373 + 8 = **381**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 381 + 1 = **382**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 21 = 382 passed, 1 ignored** (6 + 4 + 2 + 8 + 1 = 21 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
+**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **6** (3 sync migration + 3 async `set_job_runtime`: round-trip, full-overwrite/NULL-clearing, missing-job error) → 361 + 6 = **367**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **8** (4 original + 4 new M1 safety-validation: `absolute_artifact_dir_is_rejected`, `parent_escaping_artifact_dir_is_rejected`, `empty_artifact_dir_is_rejected`, `nested_relative_artifact_dir_is_accepted`) → 367 + 8 = **375**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 375 + 2 = **377**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **8** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path; 2 sync B1/B2 regressions: ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) → 377 + 8 = **385**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 385 + 1 = **386**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 25 = 386 passed, 1 ignored** (6 + 8 + 2 + 8 + 1 = 25 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
 
 ---
 
@@ -2778,6 +2867,9 @@ EOF
 - **n1** (polish) `run_in_ubuntu` had unused `stage_id: &str` param suppressed by `let _ = stage_id;` → renamed to `_stage_id: &str`, deleted `let _ = stage_id;`, updated doc-comment to note `_stage_id` is reserved for #48 tracing.
 - **n2** (polish) `scaffold_artifact_tree` comment said "raw manifest snapshot bytes verbatim" (imprecise; `from_utf8_lossy` is lossy) → tightened to "the manifest text (UTF-8; `from_utf8_lossy` — lossy only for non-UTF-8 bytes)"; same wording applied in the test assertion comment and the `workflow.json` inline comment in the implementation block.
 - Code-review (Task 2 quality): added `set_job_runtime_is_a_full_overwrite_clearing_prior_values` pinning the documented full-overwrite/NULL-clearing contract (a latent #50 partial-update footgun); v3_tests 5→6, cumulative counts cascaded +1 (final 381→382).
+- Code-review I1: restored dynamic path in `create_dir_all` `with_context` (diagnostic + style consistency with every other `with_context` call in `run_stage`); kept the single `log_dir` binding refactor (referenced twice: in `create_dir_all` and in `log_path`); plan Task 4 Step 3(d) code block synced.
+- Code-review M1: `artifact_dir` must be a safe relative path — `workflow.rs` `validate_shape` rejects absolute / `..`-escaping / empty `artifact_dir` before the Task 5 lane caller (worktree-escape footgun: `PathBuf::join(absolute)` silently discards the base); uses `WorkflowError::Schema` variant, detail names `artifact_dir`; +4 workflow tests (`absolute_artifact_dir_is_rejected`, `parent_escaping_artifact_dir_is_rejected`, `empty_artifact_dir_is_rejected`, `nested_relative_artifact_dir_is_accepted`); cumulative counts cascaded +4 (Task 3: 367+4=371→367+8=375; final 382→386); plan Task 3 Step 1 block synced + Step 1b added.
+- Code-review M2: `LocalStageRunner` struct doc-comment de-hardcoded from `.overmind` to the resolved artifact-root (`<artifact_root>/stages/<stage>.json`, `<artifact_root>/logs/<stage>.log`, defaults to `.overmind` (#46) or workflow `artifact_dir` override (#47 D3)); plan Task 4 Step 3(c) block synced.
 
 ---
 

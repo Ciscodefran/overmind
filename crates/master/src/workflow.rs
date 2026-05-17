@@ -57,7 +57,25 @@ pub struct StageSpec {
 #[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
     pub version: u32,
+    /// Issue #47: optional override for the Artifact Dir the lane
+    /// scaffolds the `.overmind/` tree under. Added as an explicit
+    /// known field so `deny_unknown_fields` stays strict (a manifest
+    /// naming `artifact_dir` is accepted; any *other* unknown key is
+    /// still rejected). Absent → `.overmind` (see
+    /// `artifact_dir_resolved`). Always git-excluded, never committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
     pub stages: Vec<StageSpec>,
+}
+
+impl WorkflowManifest {
+    /// The resolved Artifact Dir: the workflow override if present,
+    /// else the `.overmind` default. The single source of truth for
+    /// the artifact root (the lane parameterizes the Stage Runner with
+    /// this and writes the per-worktree exclude line for it).
+    pub fn artifact_dir_resolved(&self) -> &str {
+        self.artifact_dir.as_deref().unwrap_or(".overmind")
+    }
 }
 
 /// A validated manifest plus the raw bytes and their SHA-256 snapshot.
@@ -549,6 +567,7 @@ mod render_tests {
     fn manifest_with(plan_tpl: &str) -> WorkflowManifest {
         WorkflowManifest {
             version: 1,
+            artifact_dir: None,
             stages: vec![
                 StageSpec {
                     id: "plan".into(),
@@ -655,5 +674,71 @@ mod render_tests {
             "empty key is unknown -> fail closed"
         );
         assert!(substitute("{{ a ", &map).is_err(), "unbalanced");
+    }
+}
+
+#[cfg(test)]
+mod artifact_dir_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_tmp(body: &str) -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().expect("tempfile");
+        f.write_all(body.as_bytes()).expect("write");
+        f.flush().expect("flush");
+        f
+    }
+
+    const WITHOUT: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+
+    const WITH_OVERRIDE: &str = "---\nversion: 1\nartifact_dir: \".om-out\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+
+    #[test]
+    fn absent_artifact_dir_resolves_to_overmind_default() {
+        let f = write_tmp(WITHOUT);
+        let loaded = load(f.path()).expect("valid manifest");
+        assert_eq!(loaded.manifest.artifact_dir, None);
+        assert_eq!(loaded.manifest.artifact_dir_resolved(), ".overmind");
+    }
+
+    #[test]
+    fn present_artifact_dir_is_used_verbatim() {
+        let f = write_tmp(WITH_OVERRIDE);
+        let loaded = load(f.path()).expect("valid manifest with override");
+        assert_eq!(loaded.manifest.artifact_dir.as_deref(), Some(".om-out"));
+        assert_eq!(loaded.manifest.artifact_dir_resolved(), ".om-out");
+    }
+
+    #[test]
+    fn unknown_top_level_field_is_still_rejected() {
+        let f = write_tmp("---\nversion: 1\nartifact_dir: \".om\"\nbogus: 1\nstages: []\n---\n");
+        let err = load(f.path()).expect_err("unknown field still rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(detail.contains("bogus"), "names the field: {detail}");
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manifest_round_trips_artifact_dir_through_serde() {
+        let m = WorkflowManifest {
+            version: 1,
+            artifact_dir: Some(".custom".to_string()),
+            stages: vec![],
+        };
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["artifact_dir"], serde_json::json!(".custom"));
+        let m_none = WorkflowManifest {
+            version: 1,
+            artifact_dir: None,
+            stages: vec![],
+        };
+        let json_none = serde_json::to_value(&m_none).unwrap();
+        assert!(
+            json_none.get("artifact_dir").is_none(),
+            "None artifact_dir is skipped: {json_none}"
+        );
     }
 }

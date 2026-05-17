@@ -181,6 +181,30 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2a PR Lifecycle: open (or adopt) the GitHub PR for a
+    /// previously-`reviewable` issue. A prior `claim-issue` +
+    /// `run-lane` + `execute-issue` + `verify-issue` must have left the
+    /// durable job `reviewable` with the persisted lane worktree
+    /// carrying the execute change set + the #48 PR Draft Artifacts +
+    /// schema-valid execute.json/verify.json. The master commits the
+    /// change set (using pr/commit_message.md), pushes the lane branch,
+    /// composes the PR body FRESH from the stage outputs (the 8 frozen
+    /// sections), runs `gh pr create` (or adopts an existing PR — never
+    /// a second one), persists pr_number/pr_url, and transitions the
+    /// Workpad to `pr_opened`. A blocking follow-up in a stage output
+    /// holds the parent `blocked` and opens NO PR (DEFENSIVE — the
+    /// verify gate already filtered verify.json). It creates NO
+    /// follow-up GitHub issues (that stays #43).
+    OpenPrIssue {
+        /// Issue number whose `reviewable` job to open the PR for.
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        /// Prepared local repo containing OVERMIND_WORKFLOW.md (used to
+        /// resolve the GitHub repo/branch; the PR lifecycle runs in the
+        /// persisted lane worktree from the prior `run-lane`).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -250,6 +274,10 @@ fn main() -> ExitCode {
             issue_number,
             repo_path,
         }) => run_verify_issue(&cli.config, issue_number, &repo_path),
+        Some(Commands::OpenPrIssue {
+            issue_number,
+            repo_path,
+        }) => run_open_pr_issue(&cli.config, issue_number, &repo_path),
     }
 }
 
@@ -1160,6 +1188,145 @@ fn run_verify_issue(
                 let _ = writeln!(
                     io::stderr(),
                     "error: verify-issue infrastructure failure: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_open_pr_issue(
+    config_path: &std::path::Path,
+    issue_number: u64,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    // Resolve the gh-backed store synchronously BEFORE the runtime —
+    // shells out to `gh` (blocking), mirroring run_verify_issue.
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    // Reuse the resolved slug + default branch (no second `gh repo
+    // view`); both shell out to `gh` (blocking), mirroring
+    // run_verify_issue.
+    let repo_slug = store.slug().to_string();
+    let default_branch = repo_default_branch(repo_path);
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Presence + precondition checks (operator errors -> exit 2,
+        // never a silent proceed). pr_lifecycle::open_pr re-asserts all
+        // three itself (loud Err); this gives a clear, early, distinct
+        // exit-2 message for each missing precondition (mirrors
+        // verify-issue, plus the NEW reviewable check — D2/D11).
+        let job = match state.find_job_by_issue(issue_number as i64).await {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no claimed job; run `claim-issue {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: looking up claimed job: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        match job.worktree_path.as_deref() {
+            Some(p) if std::path::Path::new(p).is_dir() => { /* lane worktree ready */ }
+            _ => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        // D11 / D3 reconciliation: this mirrors `open_pr`'s D3-step-1
+        // durable short-circuit, which precedes its own internal
+        // `reviewable` `ensure!`. An idempotent re-run on an
+        // already-opened job has durable `state == "pr_opened"` (not
+        // `"reviewable"`), so a bare `state != "reviewable"` exit-2
+        // would wrongly block the idempotent `already_open`.
+        // `pr_number`/`pr_url` are set atomically by `persist_pr_opened`
+        // (one `set_job_runtime` rebuild before the `pr_opened`
+        // `set_job_state`), so `pr_number.is_none()` correctly
+        // distinguishes the fresh path (still exit 2 "verify-issue
+        // first" for a genuine not-reviewable job with no PR) from the
+        // idempotent path (defer to `open_pr`'s D3-step-1 short-circuit,
+        // which returns `already_open`).
+        if job.state != "reviewable" && job.pr_number.is_none() {
+            let _ = writeln!(
+                io::stderr(),
+                "error: issue {issue_number} is not reviewable (state: {}); run `verify-issue {issue_number}` first",
+                job.state
+            );
+            return ExitCode::from(2);
+        }
+        // The PR lifecycle runs INSIDE the persisted lane worktree (the
+        // prior run-lane created it + the per-worktree exclude; the
+        // prior execute-issue staged the change set + pr drafts +
+        // execute.json; the prior verify-issue marked it reviewable).
+        let worktree = std::path::PathBuf::from(
+            job.worktree_path.expect("checked Some above"),
+        );
+        match overmind::pr_lifecycle::open_pr(
+            issue_number,
+            &worktree,
+            &repo_slug,
+            &default_branch,
+            &store,
+            &state,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                use overmind::pr_lifecycle::PrOutcome;
+                match outcome {
+                    PrOutcome::Opened { number, url } => println!(
+                        "open-pr-issue {issue_number}: pr_opened (#{number} {url}) (lane worktree; see Overmind Workpad)"
+                    ),
+                    PrOutcome::AlreadyOpen { number, url } => println!(
+                        "open-pr-issue {issue_number}: already_open (#{number} {url}) (lane worktree; see Overmind Workpad)"
+                    ),
+                    PrOutcome::BlockedByFollowUp(code) => println!(
+                        "open-pr-issue {issue_number}: blocked ({}) (lane worktree; see Overmind Workpad)",
+                        code.as_str()
+                    ),
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: open-pr-issue infrastructure failure: {e:#}"
                 );
                 ExitCode::from(1)
             }

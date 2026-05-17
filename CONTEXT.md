@@ -88,6 +88,22 @@ _Avoid_: plan check, verdict parser, plan reviewer
 The typed, closed-set machine cause carried in a **Stage Output**'s `error.code` whenever `status` is not `success`. `pending` and `blocked` each have a fixed canonical set (per PRD #40); `failed` uses `invalid_stage_output`. It is never free text and never inferred from prose; the **Plan Gate** rejects a code outside the set for the given status.
 _Avoid_: error string, status message, free-text reason
 
+**Lane**:
+A single-account, single-lane runtime that owns a git **worktree**, a resolved **Artifact Dir**, and a **Runtime Durable Record**. The Plan **Stage** runs *inside* the lane's worktree via the provider-agnostic **Stage Runner**. Phase 2a is one account / one lane / Ubuntu only; the lane never branches on the runner provider to decide an outcome.
+_Avoid_: container session, sandbox, executor, slot
+
+**Artifact Tree**:
+The `.overmind/` (or workflow-overridden) directory the lane scaffolds inside the worktree: `issue.json`, `workflow.json`, and the empty `stages/`, `logs/`, `pr/` directories. Stages write `stages/<id>.json` + `logs/<id>.log` at run time; #47 only writes `issue.json`/`workflow.json` and creates the empty dirs (Execute/Verify/PR contents are later slices).
+_Avoid_: workspace, output folder, scratch dir, .overmind blob
+
+**Artifact Dir**:
+The single directory the **Artifact Tree** lives under. Workflow-provided (`artifact_dir` in the **Workflow Manifest**), defaulting to `.overmind`. Always git-excluded via a genuinely per-worktree `info/exclude` line and never committed; the **Stage Runner** is parameterized by it.
+_Avoid_: artifact path, .overmind constant, output root
+
+**Runtime Durable Record**:
+The master's durable row for a job's runtime: the existing **Lane Claim** columns plus the seven runtime fields `worktree_path`, `container_id`, `stage_output_path`, `branch_name`, `pr_number`, `pr_url`, `last_heartbeat_at`. Persists all twelve PRD-listed fields for Phase 2c recovery (Phase 2a only writes the record; it does not auto-recover from it).
+_Avoid_: lane state, job cache, recovery blob, runtime struct
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -108,6 +124,9 @@ _Avoid_: error string, status message, free-text reason
 - The master runs the Plan **Stage Spec** through a provider-agnostic **Stage Runner** and applies the **Plan Gate** to its **Stage Output**; the gate transitions the **Overmind Workpad** to `planning` and then to the gate outcome (`planning`→proceed, `pending`, `blocked`, or `failed`), deriving the transition only from `status` + the **Reason Code**, never from the runner provider or natural-language prose.
 - An absent or schema-invalid Plan **Stage Output** is `failed`/`invalid_stage_output` (fail closed — no forward transition); natural-language sentinels are a fallback diagnostic only and never produce a `success`/`pending`/`blocked` transition.
 - #46 only parses `follow_up_requests`; a `blocking` follow-up (or `blocks_current_job: true`) forces the **Plan Gate** to `blocked`/`blocking_dependency_unresolved`. Creating the follow-up issue is a later slice (#43).
+- The master runs the Plan **Stage** inside a single-account **Lane** that owns a git **worktree**, the resolved **Artifact Dir**, and the **Runtime Durable Record**; the lane reuses the provider-agnostic **Stage Runner** + **Plan Gate** unchanged, passing the worktree as the working directory — it never reimplements the gate and never branches on the runner provider.
+- The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via a genuinely per-worktree `info/exclude` line (never the shared `.git/info/exclude`, never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
+- A real Ubuntu (`ubuntu:24.04`) container backs agent runners inside the **Lane** (implemented + opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`); the default tests and the slice47 smoke prove the lane pipeline with a provider-agnostic shell stage, mirroring #46.
 
 ## Example Dialogue
 

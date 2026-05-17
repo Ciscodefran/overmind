@@ -7,6 +7,7 @@ pub mod config;
 pub mod daemon;
 pub mod heartbeat;
 pub mod job_transport;
+pub mod lane;
 pub mod nfs;
 pub mod plan_gate;
 pub mod protocol;

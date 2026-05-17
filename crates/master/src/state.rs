@@ -766,6 +766,54 @@ mod v3_tests {
     }
 
     #[tokio::test]
+    async fn set_job_runtime_is_a_full_overwrite_clearing_prior_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store.claim_job(&row(47, "job-a")).await.unwrap();
+        // First call sets worktree_path/branch_name; pr_number stays NULL.
+        let first = RuntimeFields {
+            worktree_path: Some("/tmp/wt/issue-47".into()),
+            container_id: Some("ctr-1".into()),
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-47".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T01:00:00Z".into()),
+        };
+        store.set_job_runtime("job-a", &first).await.unwrap();
+        // Second call (the #50-style partial mistake): only pr_number/pr_url
+        // set, the rest left None. The documented contract is a FULL
+        // overwrite, so the previously-set fields MUST be cleared to NULL.
+        let second = RuntimeFields {
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: Some("123".into()),
+            pr_url: Some("https://github.com/x/y/pull/123".into()),
+            last_heartbeat_at: None,
+        };
+        store.set_job_runtime("job-a", &second).await.unwrap();
+        let after = store.find_job_by_issue(47).await.unwrap().unwrap();
+        // Prior values cleared (full-overwrite contract, documented on
+        // set_job_runtime) — pins the #50 partial-update footgun.
+        assert_eq!(after.worktree_path, None, "prior worktree_path cleared");
+        assert_eq!(after.container_id, None);
+        assert_eq!(after.branch_name, None);
+        assert_eq!(after.last_heartbeat_at, None);
+        // The fields set in the second call persisted.
+        assert_eq!(after.pr_number.as_deref(), Some("123"));
+        assert_eq!(
+            after.pr_url.as_deref(),
+            Some("https://github.com/x/y/pull/123")
+        );
+        // State columns still untouched by set_job_runtime.
+        assert_eq!(after.state, "claimed");
+        assert_eq!(after.stage, "plan");
+    }
+
+    #[tokio::test]
     async fn set_job_runtime_on_missing_job_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("state.db").display());

@@ -1,0 +1,1138 @@
+//! Stage Runner + Plan Gate — Issue #46.
+//!
+//! `StageRunner` is the provider-agnostic seam that executes one
+//! rendered Stage Spec and yields a `StageOutput`. `LocalStageRunner`
+//! runs a `shell` stage as a local subprocess and reads the
+//! agent-written `.overmind/stages/plan.json` for agent runners (the
+//! agent/container spawn itself is #47). `gate_plan` maps a
+//! `StageOutput` to a `GateOutcome` (Proceed / Pending / Blocked /
+//! Failed) using only `status` + the Reason Code and the stage id
+//! `plan` — never the runner provider. `run_plan_stage` ties it to the
+//! Workpad (`planning` then the outcome) and the durable jobs row,
+//! reusing #45's workflow/workpad/state seams.
+
+#[allow(unused_imports)]
+// parse_stage_output/StageError are consumed by Task 4's runner code in this same module.
+use crate::stage::{
+    parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus,
+};
+
+/// The Plan Gate decision. Derived ONLY from the Stage Output's
+/// `status` + Reason Code (and the blocking-follow-up override) and the
+/// stage id `plan` — never from the runner provider, never from prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateOutcome {
+    /// `success` and no blocking follow-up → advance toward Execute.
+    Proceed,
+    /// An ambiguity/choice stop condition → human decision needed.
+    Pending(ReasonCode),
+    /// An unsafe/unsatisfiable stop condition or a blocking follow-up.
+    Blocked(ReasonCode),
+    /// Absent/schema-invalid artifact or a status/code contract
+    /// violation → fail closed (no forward transition).
+    Failed(ReasonCode),
+}
+
+impl GateOutcome {
+    /// The Workpad State this outcome maps to. `Proceed` enters
+    /// `planning` (the Plan stage ran and the gate said go on).
+    pub fn workpad_state(&self) -> &'static str {
+        match self {
+            GateOutcome::Proceed => "planning",
+            GateOutcome::Pending(_) => "pending",
+            GateOutcome::Blocked(_) => "blocked",
+            GateOutcome::Failed(_) => "failed",
+        }
+    }
+
+    /// The Reason Code wire string for the Workpad, or `None` when
+    /// proceeding (no reason on a clean advance).
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            GateOutcome::Proceed => None,
+            GateOutcome::Pending(c) | GateOutcome::Blocked(c) | GateOutcome::Failed(c) => {
+                Some(c.as_str())
+            }
+        }
+    }
+}
+
+/// Pure Plan Gate: map a parsed Stage Output to a `GateOutcome`. No
+/// I/O. The only decision authority for the Plan stage.
+///
+/// Rules (fail closed):
+/// 1. The artifact must be a Plan artifact (`stage == plan`); else
+///    `Failed(invalid_stage_output)` — a misrouted Execute/Verify
+///    artifact is never silently accepted.
+/// 2. A `blocking` follow-up OR any `blocks_current_job` follow-up
+///    forces `Blocked(blocking_dependency_unresolved)` regardless of
+///    `status` — a blocking dependency is unresolved by definition.
+/// 3. `success` requires `error == null`; else contract violation.
+/// 4. `pending`/`blocked` require `error` present AND `error.code`'s
+///    `kind()` to match the status family; else contract violation.
+/// 5. `failed` requires `error` present; its code is reported as-is.
+///
+/// Any contract violation → `Failed(invalid_stage_output)`.
+pub fn gate_plan(o: &StageOutput) -> GateOutcome {
+    // Rule 1: id-based validation (never provider-based).
+    if o.stage != StageId::Plan {
+        return GateOutcome::Failed(ReasonCode::InvalidStageOutput);
+    }
+    // Rule 2: a blocking follow-up overrides everything.
+    if o.follow_up_requests
+        .iter()
+        .any(|f| f.kind == crate::stage::FollowUpKind::Blocking || f.blocks_current_job)
+    {
+        return GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved);
+    }
+    match o.status {
+        StageStatus::Success => {
+            // Rule 3: success must carry no error.
+            if o.error.is_some() {
+                GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+            } else {
+                GateOutcome::Proceed
+            }
+        }
+        StageStatus::Pending => match &o.error {
+            // Rule 4: pending requires a pending-family code.
+            Some(e) if e.code.kind() == ReasonKind::Pending => GateOutcome::Pending(e.code),
+            _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
+        },
+        StageStatus::Blocked => match &o.error {
+            // Rule 4: blocked requires a blocked-family code.
+            Some(e) if e.code.kind() == ReasonKind::Blocked => GateOutcome::Blocked(e.code),
+            _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
+        },
+        StageStatus::Failed => match &o.error {
+            // Rule 5: failed reports its own code as-is.
+            Some(e) => GateOutcome::Failed(e.code),
+            None => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
+        },
+    }
+}
+
+use crate::workflow::{RenderedStage, Runner};
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+/// The relative artifact path a stage writes its Stage Output to. #46
+/// keeps the `.overmind/` tree minimal: just this file + the log it
+/// needs (the fuller artifact tree / durable-state expansion is #47).
+const STAGE_JSON_REL: &str = ".overmind/stages";
+const STAGE_LOG_REL: &str = ".overmind/logs";
+
+/// Documented natural-language sentinels. FALLBACK DIAGNOSTIC ONLY:
+/// scanned only when the structured artifact is absent/unparseable, and
+/// only to enrich the `invalid_stage_output` message. They never
+/// produce a `success`/`pending`/`blocked` transition.
+const SENTINELS: [&str; 3] = [
+    "OVERMIND_STAGE_BLOCKED:",
+    "OVERMIND_STAGE_PENDING:",
+    "OVERMIND_STAGE_FAILED:",
+];
+
+/// The fixed framing prefix the fallback sentinel hint is wrapped in.
+/// A test pins this exact string so the fallback-diagnostic path is
+/// asserted, not an incidental substring of the sentinel text.
+const SENTINEL_HINT_FRAMING: &str = "log sentinel: ";
+
+/// The provider-agnostic Stage Runner seam. Executes one rendered Stage
+/// Spec and yields a `StageOutput`. `Err` is reserved for genuine
+/// infrastructure failure (cannot create the work dir, cannot spawn the
+/// subprocess at all); a missing/invalid artifact is NOT an `Err` — it
+/// is a `failed`/`invalid_stage_output` `StageOutput` (fail closed).
+#[async_trait::async_trait]
+pub trait StageRunner: Send + Sync {
+    async fn run_stage(&self, stage_id: &str, stage: &RenderedStage) -> Result<StageOutput>;
+}
+
+/// Build a `failed`/`invalid_stage_output` Stage Output. The single
+/// place the fail-closed default is constructed.
+fn invalid_stage_output(message: impl Into<String>) -> StageOutput {
+    StageOutput {
+        stage: crate::stage::StageId::Plan,
+        status: StageStatus::Failed,
+        summary: "stage produced no valid structured output".into(),
+        evidence: vec![],
+        next_action: "inspect .overmind/logs and the stage command".into(),
+        follow_up_requests: vec![],
+        workpad_update: serde_json::Value::Null,
+        error: Some(StageError {
+            code: crate::stage::ReasonCode::InvalidStageOutput,
+            message: message.into(),
+        }),
+    }
+}
+
+/// Scan a log for the first documented sentinel line. FALLBACK ONLY:
+/// the caller uses this purely to enrich the diagnostic message — it
+/// never changes the outcome away from `invalid_stage_output`.
+fn sentinel_hint(log: &str) -> Option<String> {
+    for line in log.lines() {
+        let t = line.trim();
+        if SENTINELS.iter().any(|s| t.starts_with(s)) {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Read + parse `.overmind/stages/plan.json` under `workdir`. Absent,
+/// unreadable, or schema-invalid → `invalid_stage_output` (the log, if
+/// any, is scanned for a sentinel purely to enrich the message).
+fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
+    let artifact = workdir
+        .join(STAGE_JSON_REL)
+        .join(format!("{stage_id}.json"));
+    let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let hint = || match sentinel_hint(&log) {
+        Some(s) => format!(" ({SENTINEL_HINT_FRAMING}{s})"),
+        None => String::new(),
+    };
+    let text = match std::fs::read_to_string(&artifact) {
+        Ok(t) => t,
+        Err(e) => {
+            return invalid_stage_output(format!(
+                "no readable {} ({e}){}",
+                artifact.display(),
+                hint()
+            ))
+        }
+    };
+    match parse_stage_output(&text) {
+        Ok(o) => o,
+        Err(e) => invalid_stage_output(format!(
+            "{} is not a valid Stage Output: {e}{}",
+            artifact.display(),
+            hint()
+        )),
+    }
+}
+
+/// Production Stage Runner. A `shell` stage is run as a local
+/// subprocess in `workdir` (it is responsible for producing
+/// `.overmind/stages/<stage>.json`); its combined stdout+stderr is
+/// captured to `.overmind/logs/<stage>.log`. For agent runners
+/// (`claude`/`codex`/`gemini`) #46 only READS an already-present
+/// artifact — spawning the agent/container is #47. Either way the
+/// runner is provider-agnostic: it never branches on the provider to
+/// decide the outcome, only on shell-vs-agent for *how it obtains* the
+/// artifact.
+pub struct LocalStageRunner {
+    workdir: PathBuf,
+}
+
+impl LocalStageRunner {
+    pub fn new(workdir: PathBuf) -> Self {
+        Self { workdir }
+    }
+}
+
+#[async_trait::async_trait]
+impl StageRunner for LocalStageRunner {
+    async fn run_stage(&self, stage_id: &str, stage: &RenderedStage) -> Result<StageOutput> {
+        let workdir = self.workdir.clone();
+        let stage_id = stage_id.to_string();
+        let runner = stage.runner;
+        let rendered = stage.rendered.clone();
+        tokio::task::spawn_blocking(move || -> Result<StageOutput> {
+            // Only the log dir is pre-created; a shell stage owns
+            // creating its own `.overmind/stages/` artifact dir.
+            std::fs::create_dir_all(workdir.join(STAGE_LOG_REL))
+                .with_context(|| format!("creating {STAGE_LOG_REL} under work dir"))?;
+            let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+            match runner {
+                Runner::Shell => {
+                    let cmd = rendered.unwrap_or_default();
+                    // Run the stage command in the work dir; capture
+                    // combined output to the stage log. A non-zero exit
+                    // is NOT an Err — the gate fails closed via the
+                    // (absent) artifact + the captured log.
+                    let out = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .current_dir(&workdir)
+                        .output()
+                        .with_context(|| format!("spawning shell stage `{cmd}`"))?;
+                    let mut log = Vec::new();
+                    log.extend_from_slice(&out.stdout);
+                    log.extend_from_slice(&out.stderr);
+                    std::fs::write(&log_path, &log)
+                        .with_context(|| format!("writing {}", log_path.display()))?;
+                    let parsed = read_artifact(&workdir, &stage_id);
+                    // If the command failed AND no valid artifact, make
+                    // the non-zero exit visible in the diagnostic (still
+                    // invalid_stage_output — fallback enrichment only).
+                    if !out.status.success() && parsed.status == StageStatus::Failed {
+                        let code = out.status.code().unwrap_or(-1);
+                        // Preserve the sentinel-enriched diagnostic
+                        // read_artifact already built (fallback hint);
+                        // the non-zero exit only PREPENDS context, it
+                        // never changes the outcome.
+                        let enriched = parsed
+                            .error
+                            .as_ref()
+                            .map(|e| e.message.clone())
+                            .unwrap_or_default();
+                        return Ok(invalid_stage_output(format!(
+                            "shell stage exited {code}; see {}; {enriched}",
+                            log_path.display()
+                        )));
+                    }
+                    Ok(parsed)
+                }
+                Runner::Claude | Runner::Codex | Runner::Gemini => {
+                    // #46 boundary: the agent/container that produces the
+                    // artifact is #47. Here we only read the artifact it
+                    // is expected to have left. Ensure the log file
+                    // exists so read_artifact's sentinel scan is uniform.
+                    if !log_path.exists() {
+                        std::fs::write(&log_path, b"")
+                            .with_context(|| format!("touching {}", log_path.display()))?;
+                    }
+                    Ok(read_artifact(&workdir, &stage_id))
+                }
+            }
+        })
+        .await
+        .context("spawn_blocking run_stage")?
+    }
+}
+
+/// In-memory `StageRunner` for tests: returns an injected `StageOutput`
+/// and never touches the filesystem or spawns anything.
+#[cfg(test)]
+pub struct FakeStageRunner {
+    out: StageOutput,
+}
+
+#[cfg(test)]
+impl FakeStageRunner {
+    pub fn new(out: StageOutput) -> Self {
+        Self { out }
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl StageRunner for FakeStageRunner {
+    async fn run_stage(&self, _stage_id: &str, _stage: &RenderedStage) -> Result<StageOutput> {
+        Ok(self.out.clone())
+    }
+}
+
+use crate::state::StateStore;
+use crate::workflow::{self, RenderVars, WorkflowError};
+use crate::workpad::{
+    render_workpad_body, BlockedInfo, WorkpadClaim, WorkpadState, WorkpadStore, WORKPAD_HEADING,
+};
+
+fn now() -> String {
+    // Millis to match the crate's other RFC3339 producers
+    // (protocol.rs / submit.rs / claim.rs) so durable timestamps are
+    // uniform.
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// A short human action line for the Workpad summary on a non-proceed
+/// outcome. Derived only from the typed reason code (never from prose).
+fn human_action(g: &GateOutcome) -> String {
+    match g {
+        GateOutcome::Proceed => "Plan accepted; advancing toward Execute.".into(),
+        GateOutcome::Pending(c) => format!(
+            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+            c.as_str()
+        ),
+        GateOutcome::Blocked(c) => format!(
+            "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
+            c.as_str()
+        ),
+        GateOutcome::Failed(c) => format!(
+            "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
+            c.as_str()
+        ),
+    }
+}
+
+/// Write (find-or-update) the single Workpad with `body`. Mirrors the
+/// #45 claim upsert: update if one exists, else create — guarantees
+/// exactly one Workpad per issue.
+async fn upsert_workpad(store: &dyn WorkpadStore, issue: u64, body: &str) -> Result<String> {
+    match store.find(issue).await.context("finding Workpad")? {
+        Some(existing) => {
+            store
+                .update(issue, &existing.id, body)
+                .await
+                .context("updating Workpad")?;
+            Ok(existing.id)
+        }
+        None => {
+            let c = store
+                .create(issue, body)
+                .await
+                .context("creating Workpad")?;
+            Ok(c.id)
+        }
+    }
+}
+
+/// Render + write the Workpad for `state`/`stage`, carrying the reason
+/// code (and human action) when the outcome is not a clean proceed.
+async fn write_workpad(
+    store: &dyn WorkpadStore,
+    job: &crate::state::JobRow,
+    state: WorkpadState,
+    stage: &str,
+    reason: Option<(&str, String, String)>,
+) -> Result<()> {
+    let claim = WorkpadClaim {
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        issue_number: job.issue_number as u64,
+        state,
+        workflow_ref: job.workflow_ref.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        account: job.account.clone(),
+        lane: job.lane.clone(),
+        stage: stage.to_string(),
+        updated_at: now(),
+        blocked: reason.map(|(code, offending, action)| BlockedInfo {
+            reason: code.to_string(),
+            offending,
+            human_action: action,
+        }),
+    };
+    let body = render_workpad_body(&claim);
+    debug_assert!(body.starts_with(WORKPAD_HEADING));
+    upsert_workpad(store, job.issue_number as u64, &body).await?;
+    Ok(())
+}
+
+/// Run the Plan stage for a previously-claimed issue and apply the Plan
+/// Gate. Steps:
+/// 1. Find the claimed `JobRow` (no row → a clear `Err`; the caller
+///    maps it to a "no claimed job" exit, never a silent proceed).
+/// 2. Re-load + re-render the Workflow Manifest with `RenderVars`
+///    rebuilt faithfully from the durable `JobRow` plus the resolved
+///    repo slug + default branch the caller passes in (so the plan
+///    stage renders identically to claim time — a `{{ repo }}` template
+///    re-renders to the SAME real slug, never to an empty string).
+///    Workflow problems are infra `Err` here — #45's claim gate already
+///    validated the manifest; a regression is not a Plan-stage outcome.
+/// 3. Transition the Workpad + jobs row to `planning`.
+/// 4. Run the `plan` `RenderedStage` via the injected `StageRunner`.
+/// 5. Apply `gate_plan`; transition the Workpad + jobs row to the
+///    outcome (`planning`/proceed stays planning; else pending/blocked/
+///    failed) with the Reason Code.
+///
+/// `repo` is the GitHub slug the caller already resolved (`gh`
+/// before the runtime, mirroring `run_claim_issue`); `default_branch`
+/// is `repo_default_branch(repo_path)`. They are NOT persisted on the
+/// `JobRow`, so the caller (the `plan-issue` handler) threads them in.
+///
+/// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
+/// (no claimed job, workflow regression, gh/sqlite/io).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_plan_stage(
+    issue_number: u64,
+    repo_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    runner: &dyn StageRunner,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // 1. The claimed Lane Claim must exist (set by #45's claim-issue).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+
+    // 2. Re-load + re-render the manifest. RenderVars are rebuilt from
+    //    the durable row (the snapshot hash is the recorded one).
+    let workflow_path = repo_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = match workflow::load(&workflow_path) {
+        Ok(l) => l,
+        Err(WorkflowError::Io { path, source }) => {
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "workflow regressed since claim ({}): {}",
+                e.reason_code(),
+                e.detail()
+            ))
+        }
+    };
+    let branch_name = format!("overmind/issue-{issue_number}");
+    // Rebuild RenderVars from the durable JobRow + the caller-resolved
+    // slug/branch so the plan stage renders identically to claim time.
+    // A `{{ repo }}` plan template that #45's claim render expanded to
+    // the real slug MUST expand to that SAME slug here — an empty
+    // string would silently corrupt the rendered command, not fail.
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name,
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let plan_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "plan")
+        .with_context(|| "rendered workflow has no `plan` stage (invariant)")?;
+
+    // 3. Transition to planning (the stage is about to run).
+    state
+        .set_job_state(&job.job_id, "planning", "plan", &now())
+        .await
+        .context("advancing job to planning")?;
+    write_workpad(store, &job, WorkpadState::Planning, "plan", None).await?;
+
+    // 4. Run the plan stage via the provider-agnostic runner.
+    let output = runner
+        .run_stage("plan", plan_stage)
+        .await
+        .context("running the plan stage")?;
+
+    // 5. The gate decides — purely on status + Reason Code + the
+    //    blocking-follow-up override (never the provider).
+    let outcome = gate_plan(&output);
+    let (wp_state, job_state) = match outcome {
+        GateOutcome::Proceed => (WorkpadState::Planning, "planning"),
+        GateOutcome::Pending(_) => (WorkpadState::Pending, "pending"),
+        GateOutcome::Blocked(_) => (WorkpadState::Blocked, "blocked"),
+        GateOutcome::Failed(_) => (WorkpadState::Failed, "failed"),
+    };
+    state
+        .set_job_state(&job.job_id, job_state, "plan", &now())
+        .await
+        .with_context(|| format!("transitioning job to {job_state}"))?;
+    // `offending` carries the real diagnostic — the runner's
+    // `error.message` (which includes the fallback sentinel hint when
+    // the artifact was absent/unparseable), NOT the opaque summary.
+    let reason = outcome.reason().map(|code| {
+        let offending = output
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| output.summary.clone());
+        (code, offending, human_action(&outcome))
+    });
+    write_workpad(store, &job, wp_state, "plan", reason).await?;
+
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use crate::stage::{
+        FollowUpKind, FollowUpRequest, ReasonCode, StageError, StageId, StageOutput, StageStatus,
+    };
+
+    fn out(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Plan,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn success_with_no_blocking_follow_up_proceeds() {
+        let g = gate_plan(&out(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn success_with_blocking_follow_up_is_blocked_dependency() {
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99 first".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        let g = gate_plan(&o);
+        assert_eq!(
+            g,
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn success_with_blocks_current_job_flag_only_is_also_blocked() {
+        let mut o = out(StageStatus::Success, None);
+        // kind non_blocking but blocks_current_job true → still blocked.
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "x".into(),
+            body: "y".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn pending_with_a_pending_code_is_pending_with_that_code() {
+        for c in [
+            ReasonCode::AmbiguousRequirements,
+            ReasonCode::DestructiveCommandApprovalRequired,
+            ReasonCode::TestFailureNeedsProductDecision,
+            ReasonCode::ImplementationChoiceRequired,
+            ReasonCode::TemporaryExternalAccessNeeded,
+        ] {
+            let g = gate_plan(&out(StageStatus::Pending, Some(c)));
+            assert_eq!(g, GateOutcome::Pending(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn blocked_with_a_blocked_code_is_blocked_with_that_code() {
+        for c in [
+            ReasonCode::InvalidWorkflow,
+            ReasonCode::MissingRequiredSecret,
+            ReasonCode::MissingAccountOrCredential,
+            ReasonCode::BlockingDependencyUnresolved,
+            ReasonCode::RepoPolicyDenied,
+            ReasonCode::IssueNoLongerReadyForAgent,
+            ReasonCode::ActiveOvermindPrExists,
+        ] {
+            let g = gate_plan(&out(StageStatus::Blocked, Some(c)));
+            assert_eq!(g, GateOutcome::Blocked(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn pending_without_an_error_code_is_invalid_stage_output() {
+        let g = gate_plan(&out(StageStatus::Pending, None));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn blocked_with_a_pending_code_is_a_contract_violation() {
+        // status=blocked but code is from the pending set → fail closed.
+        let g = gate_plan(&out(
+            StageStatus::Blocked,
+            Some(ReasonCode::AmbiguousRequirements),
+        ));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn pending_with_a_blocked_code_is_a_contract_violation() {
+        let g = gate_plan(&out(
+            StageStatus::Pending,
+            Some(ReasonCode::RepoPolicyDenied),
+        ));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn success_with_a_non_null_error_is_a_contract_violation() {
+        let g = gate_plan(&out(
+            StageStatus::Success,
+            Some(ReasonCode::AmbiguousRequirements),
+        ));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn status_failed_is_failed_with_its_code() {
+        let g = gate_plan(&out(
+            StageStatus::Failed,
+            Some(ReasonCode::InvalidStageOutput),
+        ));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn wrong_stage_id_is_invalid_stage_output_even_if_success() {
+        let mut o = out(StageStatus::Success, None);
+        o.stage = StageId::Execute; // a misrouted Execute artifact
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    #[test]
+    fn gate_outcome_workpad_state_and_reason_mapping() {
+        assert_eq!(GateOutcome::Proceed.workpad_state(), "planning");
+        assert_eq!(GateOutcome::Proceed.reason(), None);
+        assert_eq!(
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements).workpad_state(),
+            "pending"
+        );
+        assert_eq!(
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements).reason(),
+            Some("ambiguous_requirements")
+        );
+        assert_eq!(
+            GateOutcome::Blocked(ReasonCode::RepoPolicyDenied).workpad_state(),
+            "blocked"
+        );
+        assert_eq!(
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput).workpad_state(),
+            "failed"
+        );
+        assert_eq!(
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput).reason(),
+            Some("invalid_stage_output")
+        );
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use crate::stage::{ReasonCode, StageId, StageStatus};
+    use crate::workflow::{RenderedStage, Runner};
+
+    fn shell_stage(cmd: &str) -> RenderedStage {
+        RenderedStage {
+            id: "plan".into(),
+            runner: Runner::Shell,
+            rendered: Some(cmd.to_string()),
+            skills: vec![],
+        }
+    }
+
+    fn agent_stage() -> RenderedStage {
+        RenderedStage {
+            id: "plan".into(),
+            runner: Runner::Claude,
+            rendered: Some("Plan the issue.".into()),
+            skills: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_runner_writes_and_reads_a_success_plan_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().to_path_buf();
+        let json = r#"{"stage":"plan","status":"success","summary":"ok",
+            "evidence":[],"next_action":"go","follow_up_requests":[],
+            "workpad_update":{},"error":null}"#;
+        // The shell stage's job is to PRODUCE the artifact. Use a
+        // portable heredoc-free command (printf) to write it.
+        let cmd = format!(
+            "mkdir -p .overmind/stages && printf '%s' '{}' > .overmind/stages/plan.json",
+            json
+        );
+        let runner = LocalStageRunner::new(workdir.clone());
+        let out = runner
+            .run_stage("plan", &shell_stage(&cmd))
+            .await
+            .expect("runner ok");
+        assert_eq!(out.stage, StageId::Plan);
+        assert_eq!(out.status, StageStatus::Success);
+        // The artifact and the log both exist under .overmind/.
+        assert!(workdir.join(".overmind/stages/plan.json").is_file());
+        assert!(workdir.join(".overmind/logs/plan.log").is_file());
+    }
+
+    #[tokio::test]
+    async fn shell_runner_missing_artifact_is_invalid_stage_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // A shell command that succeeds but writes NO artifact.
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &shell_stage("true"))
+            .await
+            .expect("runner ok (the gate, not the runner, fails closed)");
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.expect("carries an error");
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn shell_runner_nonzero_exit_is_invalid_stage_output_with_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &shell_stage("echo boom-marker 1>&2; exit 3"))
+            .await
+            .expect("runner returns a failed StageOutput, not Err");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+        // The log captured stderr; the diagnostic message mentions the
+        // non-zero exit (fallback diagnostic only — does NOT change the
+        // outcome away from invalid_stage_output).
+        let log = std::fs::read_to_string(dir.path().join(".overmind/logs/plan.log")).unwrap();
+        assert!(log.contains("boom-marker"), "log captured stderr");
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_with_sentinel_preserves_both_in_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        // Shell emits a PENDING sentinel to stdout, writes NO artifact,
+        // and exits non-zero. The outcome MUST stay fail-closed and the
+        // message MUST carry BOTH the exit code and the sentinel hint.
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage("echo 'OVERMIND_STAGE_PENDING: scope unclear'; exit 4"),
+            )
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+        assert!(
+            e.message.contains("exited 4"),
+            "message carries the non-zero exit code: {}",
+            e.message
+        );
+        assert!(
+            e.message.contains("log sentinel:"),
+            "message preserves the sentinel-hint framing: {}",
+            e.message
+        );
+    }
+
+    #[tokio::test]
+    async fn nl_sentinel_in_log_only_enriches_message_never_changes_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        // The stage prints a "pending" sentinel but writes NO plan.json.
+        // Sentinels are FALLBACK diagnostics: the outcome MUST stay
+        // failed/invalid_stage_output, never pending.
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage("echo 'OVERMIND_STAGE_PENDING: scope unclear'"),
+            )
+            .await
+            .expect("runner ok");
+        // The outcome is fail-closed — NOT pending — even though the
+        // log carried an OVERMIND_STAGE_PENDING sentinel.
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+        // The message went through the fixed fallback framing, pinning
+        // the sentinel-fallback path (not an incidental substring).
+        assert!(
+            e.message.contains("log sentinel:"),
+            "message used the fixed sentinel-hint framing: {}",
+            e.message
+        );
+        // The sentinel text itself is also surfaced for the human.
+        assert!(
+            e.message.contains("scope unclear") || e.message.contains("OVERMIND_STAGE_PENDING"),
+            "sentinel text enriched the diagnostic message: {}",
+            e.message
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_runner_reads_a_preexisting_artifact_only() {
+        // For agent runners (#47 spawns the agent; #46 only reads the
+        // artifact it leaves), a present plan.json is parsed; nothing
+        // is spawned.
+        let dir = tempfile::tempdir().unwrap();
+        let stages = dir.path().join(".overmind/stages");
+        std::fs::create_dir_all(&stages).unwrap();
+        std::fs::write(
+            stages.join("plan.json"),
+            r#"{"stage":"plan","status":"pending","summary":"ambig",
+               "evidence":[],"next_action":"ask","follow_up_requests":[],
+               "workpad_update":{},
+               "error":{"code":"ambiguous_requirements","message":"x"}}"#,
+        )
+        .unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Pending);
+        assert_eq!(out.error.unwrap().code, ReasonCode::AmbiguousRequirements);
+    }
+
+    #[tokio::test]
+    async fn agent_runner_absent_artifact_is_invalid_stage_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_artifact_is_invalid_stage_output() {
+        // AC3 edge: a plan.json that is not valid UTF-8 fails the
+        // runner's read_to_string and yields failed/invalid_stage_output
+        // (never a forward transition).
+        let dir = tempfile::tempdir().unwrap();
+        let stages = dir.path().join(".overmind/stages");
+        std::fs::create_dir_all(&stages).unwrap();
+        std::fs::write(stages.join("plan.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok (the gate fails closed, not the runner)");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn fake_runner_returns_injected_output() {
+        let injected = crate::stage::StageOutput {
+            stage: StageId::Plan,
+            status: StageStatus::Success,
+            summary: "injected".into(),
+            evidence: vec![],
+            next_action: "go".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: None,
+        };
+        let runner = FakeStageRunner::new(injected.clone());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("fake ok");
+        assert_eq!(out, injected);
+    }
+}
+
+#[cfg(test)]
+mod orchestration_tests {
+    use super::*;
+    use crate::stage::{ReasonCode, StageError, StageId, StageOutput, StageStatus};
+    use crate::state::{JobRow, StateStore};
+    use crate::workpad::{extract_json_block, FakeWorkpadStore, WorkpadStore};
+    use std::io::Write;
+
+    const VALID_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test --workspace\"\n---\n# docs\n";
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        repo_path: std::path::PathBuf,
+        store: FakeWorkpadStore,
+        state: StateStore,
+    }
+
+    async fn fixture() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        let mut f = std::fs::File::create(repo_path.join("OVERMIND_WORKFLOW.md")).unwrap();
+        f.write_all(VALID_WF.as_bytes()).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        // Seed a claimed JobRow + a claimed Workpad (what #45 leaves).
+        let row = JobRow {
+            job_id: "job-46".into(),
+            attempt_id: "job-46-1".into(),
+            issue_number: 46,
+            state: "claimed".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(46, "## Overmind Workpad\nclaimed")
+            .await
+            .unwrap();
+        Fx {
+            _dir: dir,
+            repo_path,
+            store,
+            state,
+        }
+    }
+
+    fn injected(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Plan,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    async fn run(fx: &Fx, runner: &dyn StageRunner) -> GateOutcome {
+        // The slug/branch are what the CLI handler resolves via `gh`
+        // before the runtime; the fake workflow's templates do not
+        // reference {{ repo }}, but we still thread real values so the
+        // call site matches the production signature exactly.
+        run_plan_stage(
+            46,
+            &fx.repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            runner,
+            &fx.store,
+            &fx.state,
+        )
+        .await
+        .expect("infra ok")
+    }
+
+    async fn workpad_json(fx: &Fx) -> serde_json::Value {
+        let wp = fx.store.find(46).await.unwrap().expect("workpad");
+        serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn plannable_issue_proceeds_and_workpad_is_planning() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(StageStatus::Success, None));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Proceed);
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "planning");
+        assert_eq!(v["stage"], "plan");
+        assert!(v.get("reason").is_none(), "no reason on a clean proceed");
+        // Durable jobs row advanced to planning, still exactly one Workpad.
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "planning");
+        assert_eq!(row.stage, "plan");
+        assert_eq!(fx.store.comment_count(46), 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_issue_is_pending_with_the_reason_code() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(
+            StageStatus::Pending,
+            Some(ReasonCode::AmbiguousRequirements),
+        ));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Pending(ReasonCode::AmbiguousRequirements));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "pending");
+        assert_eq!(v["reason"], "ambiguous_requirements");
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn oversized_policy_issue_is_blocked_with_the_reason_code() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(
+            StageStatus::Blocked,
+            Some(ReasonCode::RepoPolicyDenied),
+        ));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Blocked(ReasonCode::RepoPolicyDenied));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "repo_policy_denied");
+        assert!(
+            v["human_action"]
+                .as_str()
+                .unwrap()
+                .contains("repo_policy_denied")
+                || !v["human_action"].as_str().unwrap().is_empty()
+        );
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "blocked");
+    }
+
+    #[tokio::test]
+    async fn absent_artifact_is_failed_invalid_stage_output() {
+        // The real LocalStageRunner with a shell stage that writes
+        // nothing → failed/invalid_stage_output end to end.
+        let fx = fixture().await;
+        let runner = LocalStageRunner::new(fx.repo_path.clone());
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["reason"], "invalid_stage_output");
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn blocking_follow_up_forces_blocked_even_on_success() {
+        let fx = fixture().await;
+        let mut o = injected(StageStatus::Success, None);
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        let runner = FakeStageRunner::new(o);
+        let g = run(&fx, &runner).await;
+        assert_eq!(
+            g,
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "blocking_dependency_unresolved");
+    }
+
+    #[tokio::test]
+    async fn no_claimed_job_is_an_error_not_a_silent_proceed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), VALID_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = FakeStageRunner::new(injected(StageStatus::Success, None));
+        // Issue 999 was never claimed → a clear Err, no Workpad, no row.
+        let res = run_plan_stage(
+            999,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(res.is_err(), "planning an unclaimed issue must fail loudly");
+        assert!(store.find(999).await.unwrap().is_none());
+    }
+}

@@ -2234,6 +2234,7 @@ Append to `crates/master/src/lane.rs`, immediately before `#[cfg(test)] mod lane
 ```rust
 use bollard::container::{Config, CreateContainerOptions, StartContainerOptions, WaitContainerOptions};
 use bollard::image::CreateImageOptions;
+use bollard::models::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
 
@@ -2292,6 +2293,13 @@ impl LaneContainer {
     /// #48 tracing — it is NOT used to branch on a provider. Returns
     /// the container id + exit code; the STAGE outcome is still the
     /// gate's call from the artifact (#46), never decided here.
+    ///
+    /// The container is ephemeral: `HostConfig.auto_remove = true` so
+    /// the Docker daemon removes it on exit (mirrors the worker
+    /// `DockerSpawner` `run` path — no dead containers leaked per run).
+    /// The `wait_container` stream is subscribed BEFORE `start_container`
+    /// (the documented bollard pattern) so the ordering is preserved even
+    /// with auto_remove.
     pub async fn run_in_ubuntu(
         &self,
         _stage_id: &str,
@@ -2305,6 +2313,10 @@ impl LaneContainer {
                 "-c".to_string(),
                 command.to_string(),
             ]),
+            host_config: Some(HostConfig {
+                auto_remove: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let created = self
@@ -2963,6 +2975,7 @@ EOF
 - Code-review I1: restored dynamic path in `create_dir_all` `with_context` (diagnostic + style consistency with every other `with_context` call in `run_stage`); kept the single `log_dir` binding refactor (referenced twice: in `create_dir_all` and in `log_path`); plan Task 4 Step 3(d) code block synced.
 - Code-review M1: `artifact_dir` must be a safe relative path — `workflow.rs` `validate_shape` rejects absolute / `..`-escaping / empty `artifact_dir` before the Task 5 lane caller (worktree-escape footgun: `PathBuf::join(absolute)` silently discards the base); uses `WorkflowError::Schema` variant, detail names `artifact_dir`; +4 workflow tests (`absolute_artifact_dir_is_rejected`, `parent_escaping_artifact_dir_is_rejected`, `empty_artifact_dir_is_rejected`, `nested_relative_artifact_dir_is_accepted`); cumulative counts cascaded +4 (Task 3: 367+4=371→367+8=375; final 382→386); plan Task 3 Step 1 block synced + Step 1b added.
 - Code-review M2: `LocalStageRunner` struct doc-comment de-hardcoded from `.overmind` to the resolved artifact-root (`<artifact_root>/stages/<stage>.json`, `<artifact_root>/logs/<stage>.log`, defaults to `.overmind` (#46) or workflow `artifact_dir` override (#47 D3)); plan Task 4 Step 3(c) block synced.
+- Code-review (gemini-code-assist, Task 6): LaneContainer now sets HostConfig.auto_remove=true (mirrors the worker DockerSpawner) so the ephemeral ubuntu:24.04 container is not leaked; no test-count change.
 
 ---
 

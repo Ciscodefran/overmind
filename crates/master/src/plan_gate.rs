@@ -11,7 +11,8 @@
 //! Workpad (`planning` then the outcome) and the durable jobs row,
 //! reusing #45's workflow/workpad/state seams.
 
-#[allow(unused_imports)] // parse_stage_output/StageError are consumed by Task 4's runner code in this same module.
+#[allow(unused_imports)]
+// parse_stage_output/StageError are consumed by Task 4's runner code in this same module.
 use crate::stage::{
     parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus,
 };
@@ -49,9 +50,9 @@ impl GateOutcome {
     pub fn reason(&self) -> Option<&'static str> {
         match self {
             GateOutcome::Proceed => None,
-            GateOutcome::Pending(c)
-            | GateOutcome::Blocked(c)
-            | GateOutcome::Failed(c) => Some(c.as_str()),
+            GateOutcome::Pending(c) | GateOutcome::Blocked(c) | GateOutcome::Failed(c) => {
+                Some(c.as_str())
+            }
         }
     }
 }
@@ -78,8 +79,7 @@ pub fn gate_plan(o: &StageOutput) -> GateOutcome {
         return GateOutcome::Failed(ReasonCode::InvalidStageOutput);
     }
     // Rule 2: a blocking follow-up overrides everything.
-    if o
-        .follow_up_requests
+    if o.follow_up_requests
         .iter()
         .any(|f| f.kind == crate::stage::FollowUpKind::Blocking || f.blocks_current_job)
     {
@@ -96,16 +96,12 @@ pub fn gate_plan(o: &StageOutput) -> GateOutcome {
         }
         StageStatus::Pending => match &o.error {
             // Rule 4: pending requires a pending-family code.
-            Some(e) if e.code.kind() == ReasonKind::Pending => {
-                GateOutcome::Pending(e.code)
-            }
+            Some(e) if e.code.kind() == ReasonKind::Pending => GateOutcome::Pending(e.code),
             _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
         },
         StageStatus::Blocked => match &o.error {
             // Rule 4: blocked requires a blocked-family code.
-            Some(e) if e.code.kind() == ReasonKind::Blocked => {
-                GateOutcome::Blocked(e.code)
-            }
+            Some(e) if e.code.kind() == ReasonKind::Blocked => GateOutcome::Blocked(e.code),
             _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
         },
         StageStatus::Failed => match &o.error {
@@ -148,11 +144,7 @@ const SENTINEL_HINT_FRAMING: &str = "log sentinel: ";
 /// is a `failed`/`invalid_stage_output` `StageOutput` (fail closed).
 #[async_trait::async_trait]
 pub trait StageRunner: Send + Sync {
-    async fn run_stage(
-        &self,
-        stage_id: &str,
-        stage: &RenderedStage,
-    ) -> Result<StageOutput>;
+    async fn run_stage(&self, stage_id: &str, stage: &RenderedStage) -> Result<StageOutput>;
 }
 
 /// Build a `failed`/`invalid_stage_output` Stage Output. The single
@@ -190,7 +182,9 @@ fn sentinel_hint(log: &str) -> Option<String> {
 /// unreadable, or schema-invalid → `invalid_stage_output` (the log, if
 /// any, is scanned for a sentinel purely to enrich the message).
 fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
-    let artifact = workdir.join(STAGE_JSON_REL).join(format!("{stage_id}.json"));
+    let artifact = workdir
+        .join(STAGE_JSON_REL)
+        .join(format!("{stage_id}.json"));
     let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     let hint = || match sentinel_hint(&log) {
@@ -238,16 +232,14 @@ impl LocalStageRunner {
 
 #[async_trait::async_trait]
 impl StageRunner for LocalStageRunner {
-    async fn run_stage(
-        &self,
-        stage_id: &str,
-        stage: &RenderedStage,
-    ) -> Result<StageOutput> {
+    async fn run_stage(&self, stage_id: &str, stage: &RenderedStage) -> Result<StageOutput> {
         let workdir = self.workdir.clone();
         let stage_id = stage_id.to_string();
         let runner = stage.runner;
         let rendered = stage.rendered.clone();
         tokio::task::spawn_blocking(move || -> Result<StageOutput> {
+            // Only the log dir is pre-created; a shell stage owns
+            // creating its own `.overmind/stages/` artifact dir.
             std::fs::create_dir_all(workdir.join(STAGE_LOG_REL))
                 .with_context(|| format!("creating {STAGE_LOG_REL} under work dir"))?;
             let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
@@ -275,8 +267,17 @@ impl StageRunner for LocalStageRunner {
                     // invalid_stage_output — fallback enrichment only).
                     if !out.status.success() && parsed.status == StageStatus::Failed {
                         let code = out.status.code().unwrap_or(-1);
+                        // Preserve the sentinel-enriched diagnostic
+                        // read_artifact already built (fallback hint);
+                        // the non-zero exit only PREPENDS context, it
+                        // never changes the outcome.
+                        let enriched = parsed
+                            .error
+                            .as_ref()
+                            .map(|e| e.message.clone())
+                            .unwrap_or_default();
                         return Ok(invalid_stage_output(format!(
-                            "shell stage exited {code}; see {}",
+                            "shell stage exited {code}; see {}; {enriched}",
                             log_path.display()
                         )));
                     }
@@ -317,11 +318,7 @@ impl FakeStageRunner {
 #[cfg(test)]
 #[async_trait::async_trait]
 impl StageRunner for FakeStageRunner {
-    async fn run_stage(
-        &self,
-        _stage_id: &str,
-        _stage: &RenderedStage,
-    ) -> Result<StageOutput> {
+    async fn run_stage(&self, _stage_id: &str, _stage: &RenderedStage) -> Result<StageOutput> {
         Ok(self.out.clone())
     }
 }
@@ -567,10 +564,7 @@ mod runner_tests {
         let dir = tempfile::tempdir().unwrap();
         let runner = LocalStageRunner::new(dir.path().to_path_buf());
         let out = runner
-            .run_stage(
-                "plan",
-                &shell_stage("echo boom-marker 1>&2; exit 3"),
-            )
+            .run_stage("plan", &shell_stage("echo boom-marker 1>&2; exit 3"))
             .await
             .expect("runner returns a failed StageOutput, not Err");
         assert_eq!(out.status, StageStatus::Failed);
@@ -578,11 +572,37 @@ mod runner_tests {
         // The log captured stderr; the diagnostic message mentions the
         // non-zero exit (fallback diagnostic only — does NOT change the
         // outcome away from invalid_stage_output).
-        let log = std::fs::read_to_string(
-            dir.path().join(".overmind/logs/plan.log"),
-        )
-        .unwrap();
+        let log = std::fs::read_to_string(dir.path().join(".overmind/logs/plan.log")).unwrap();
         assert!(log.contains("boom-marker"), "log captured stderr");
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_with_sentinel_preserves_both_in_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        // Shell emits a PENDING sentinel to stdout, writes NO artifact,
+        // and exits non-zero. The outcome MUST stay fail-closed and the
+        // message MUST carry BOTH the exit code and the sentinel hint.
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage("echo 'OVERMIND_STAGE_PENDING: scope unclear'; exit 4"),
+            )
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+        assert!(
+            e.message.contains("exited 4"),
+            "message carries the non-zero exit code: {}",
+            e.message
+        );
+        assert!(
+            e.message.contains("log sentinel:"),
+            "message preserves the sentinel-hint framing: {}",
+            e.message
+        );
     }
 
     #[tokio::test]
@@ -613,8 +633,7 @@ mod runner_tests {
         );
         // The sentinel text itself is also surfaced for the human.
         assert!(
-            e.message.contains("scope unclear")
-                || e.message.contains("OVERMIND_STAGE_PENDING"),
+            e.message.contains("scope unclear") || e.message.contains("OVERMIND_STAGE_PENDING"),
             "sentinel text enriched the diagnostic message: {}",
             e.message
         );
@@ -642,10 +661,7 @@ mod runner_tests {
             .await
             .expect("runner ok");
         assert_eq!(out.status, StageStatus::Pending);
-        assert_eq!(
-            out.error.unwrap().code,
-            ReasonCode::AmbiguousRequirements
-        );
+        assert_eq!(out.error.unwrap().code, ReasonCode::AmbiguousRequirements);
     }
 
     #[tokio::test]

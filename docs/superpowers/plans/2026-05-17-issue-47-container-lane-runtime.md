@@ -74,7 +74,7 @@ Expected: all tests PASS — **361 passed, 1 ignored, 0 failed** (the regression
 
 Baseline = 361 passed / 1 ignored is the *code* test count; it is unaffected by the plan-doc commit (docs only). All per-task cumulative counts below are relative to this 361.
 
-Note on the worktree-local exclude: this linked worktree's `info/exclude` already excludes the controller's research scratch file (`.overmind-research-47.md`). Task 5 Step 1 appends the resolved artifact dir line idempotently. On **git 2.43** (confirmed: `git --version` = `git version 2.43.0` here), `git check-ignore` does NOT honor `$GIT_DIR/info/exclude` for a linked worktree — only `$GIT_COMMON_DIR/info/exclude` is consulted by `check-ignore`. The exclude file IS written to the correct per-worktree path and DOES take effect for `git status`. **Do not** make `git check-ignore` a hard gate; assert exclusion via `git status --porcelain` cleanliness instead. This is confirmed empirically: `git check-ignore .overmind-research-47.md` already exits non-zero here even though that line is in the per-worktree exclude and `git status` is clean.
+Note on the worktree-local exclude: Task 5 uses **per-worktree config `core.excludesFile`** (via `extensions.worktreeConfig=true`) to git-exclude the resolved artifact dir for this linked worktree only — NOT `$GIT_DIR/info/exclude`, which git 2.43 treats as commondir-shared for linked worktrees (see _Execution-discovered plan defect_ section at the end). The pattern is written to a custom `<per-worktree-gitdir>/overmind-exclude` file (an arbitrary filename directly under `.git/worktrees/<name>/` — genuinely per-worktree and not redirected). On **git 2.43** (confirmed: `git --version` = `git version 2.43.0`), `git check-ignore` does NOT honor per-worktree `core.excludesFile`; exclusion is asserted via `git status --porcelain` cleanliness instead.
 
 ---
 
@@ -101,7 +101,7 @@ The `.overmind/` (or workflow-overridden) directory the lane scaffolds inside th
 _Avoid_: workspace, output folder, scratch dir, .overmind blob
 
 **Artifact Dir**:
-The single directory the **Artifact Tree** lives under. Workflow-provided (`artifact_dir` in the **Workflow Manifest**), defaulting to `.overmind`. Always git-excluded via a genuinely per-worktree `info/exclude` line and never committed; the **Stage Runner** is parameterized by it.
+The single directory the **Artifact Tree** lives under. Workflow-provided (`artifact_dir` in the **Workflow Manifest**), defaulting to `.overmind`. Always git-excluded via per-worktree config `core.excludesFile` (never the shared `info/exclude`) and never committed; the **Stage Runner** is parameterized by it.
 _Avoid_: artifact path, .overmind constant, output root
 
 **Runtime Durable Record**:
@@ -115,7 +115,7 @@ At the end of the `## Relationships` list in `CONTEXT.md` (after the line beginn
 
 ```markdown
 - The master runs the Plan **Stage** inside a single-account **Lane** that owns a git **worktree**, the resolved **Artifact Dir**, and the **Runtime Durable Record**; the lane reuses the provider-agnostic **Stage Runner** + **Plan Gate** unchanged, passing the worktree as the working directory — it never reimplements the gate and never branches on the runner provider.
-- The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via a genuinely per-worktree `info/exclude` line (never the shared `.git/info/exclude`, never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
+- The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via per-worktree config `core.excludesFile` pointing at a genuinely per-worktree `<gitdir>/overmind-exclude` file (enabled by `extensions.worktreeConfig=true`; never the shared `.git/info/exclude`, never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
 - A real Ubuntu (`ubuntu:24.04`) container backs agent runners inside the **Lane** (implemented + opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`); the default tests and the slice47 smoke prove the lane pipeline with a provider-agnostic shell stage, mirroring #46.
 ```
 
@@ -178,19 +178,21 @@ Create `crates/master/src/lane.rs`:
 //! The single-account, single-lane runtime. A `Lane` owns a git
 //! worktree, a resolved Artifact Dir, and the Runtime Durable Record.
 //! It creates the worktree + branch `overmind/issue-<N>`, writes a
-//! genuinely per-worktree `info/exclude` line for the resolved artifact
-//! dir (never the shared `.git/info/exclude`, never the tracked
-//! `.gitignore`), scaffolds the `.overmind/` Artifact Tree
-//! (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`),
-//! persists the seven runtime durable fields, then runs the Plan stage
-//! INSIDE the worktree by REUSING #46's `plan_gate::run_plan_stage`
-//! (never reimplemented). A real `bollard` `ubuntu:24.04` container
-//! (`LaneContainer`) backs agent runners; it is provider-agnostic
-//! (depends on the stage id + the StageRunner contract, never on the
-//! provider) and its test is gated behind `OVERMIND_DOCKER_TESTS=1`
-//! (mirroring the worker `docker.rs` convention) so CI without Docker
-//! stays green — the default tests + the slice47 smoke prove the
-//! pipeline with a shell stage. Execute/Verify/PR are #48/#49/#50.
+//! genuinely per-worktree exclude for the resolved artifact dir via
+//! per-worktree config `core.excludesFile` (never the shared
+//! `.git/info/exclude` — which is commondir-redirected on git 2.43 for
+//! linked worktrees — and never the tracked `.gitignore`), scaffolds
+//! the `.overmind/` Artifact Tree (`issue.json`, `workflow.json`, empty
+//! `stages/`,`logs/`,`pr/`), persists the seven runtime durable fields,
+//! then runs the Plan stage INSIDE the worktree by REUSING #46's
+//! `plan_gate::run_plan_stage` (never reimplemented). A real `bollard`
+//! `ubuntu:24.04` container (`LaneContainer`) backs agent runners; it
+//! is provider-agnostic (depends on the stage id + the StageRunner
+//! contract, never on the provider) and its test is gated behind
+//! `OVERMIND_DOCKER_TESTS=1` (mirroring the worker `docker.rs`
+//! convention) so CI without Docker stays green — the default tests +
+//! the slice47 smoke prove the pipeline with a shell stage.
+//! Execute/Verify/PR are #48/#49/#50.
 //! See `docs/superpowers/plans/2026-05-17-issue-47-container-lane-runtime.md`.
 ```
 
@@ -1346,7 +1348,7 @@ EOF
 
 ## Task 5: `lane` — worktree + exclude + artifact-tree + durable record + `run_lane` (reuses `run_plan_stage`)
 
-The heart of #47: `Lane`, `RuntimeFields` re-export, `ensure_worktree` (idempotent), `write_worktree_exclude` (per-worktree `info/exclude`), `scaffold_artifact_tree` (`issue.json`/`workflow.json` + empty `stages/`,`logs/`,`pr/`), and `run_lane` orchestration that creates the lane, persists the runtime durable fields via `set_job_runtime`, then **reuses #46's `run_plan_stage` unchanged** with the worktree path + a `LocalStageRunner::with_artifact_dir`. Tested with tempfile + a temp git repo + temp sqlite (no Docker).
+The heart of #47: `Lane`, `RuntimeFields` re-export, `ensure_worktree` (idempotent), `write_worktree_exclude` (per-worktree config `core.excludesFile` via `extensions.worktreeConfig`; NOT `info/exclude` — see defect section), `scaffold_artifact_tree` (`issue.json`/`workflow.json` + empty `stages/`,`logs/`,`pr/`), and `run_lane` orchestration that creates the lane, persists the runtime durable fields via `set_job_runtime`, then **reuses #46's `run_plan_stage` unchanged** with the worktree path + a `LocalStageRunner::with_artifact_dir`. Tested with tempfile + a temp git repo + temp sqlite (no Docker).
 
 **Files:**
 - Modify: `crates/master/src/lane.rs`
@@ -1437,28 +1439,69 @@ mod lane_tests {
         let base = tempfile::tempdir().unwrap();
         let lane = ensure_worktree(repo.path(), 47, base.path()).unwrap();
         write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
-        // Re-running does not duplicate the line (idempotent).
+        // Re-running does not error and does not duplicate the pattern line
+        // (idempotent).
         write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
-        // The line lives in the PER-WORKTREE info/exclude, resolved via
-        // git rev-parse from inside the worktree — NOT the shared
-        // .git/info/exclude, NOT a tracked .gitignore.
-        let wt_excl = Command::new("git")
+
+        // --- Contract 1: worktree git status sees NO .overmind/ ---
+        // Create .overmind/x inside the worktree and assert git status is
+        // clean (the per-worktree exclude is honoured).
+        let wt_overmind = lane.worktree_path.join(".overmind");
+        std::fs::create_dir_all(wt_overmind.join("x")).unwrap();
+        std::fs::write(wt_overmind.join("x/file.txt"), b"content").unwrap();
+        let wt_st = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&lane.worktree_path)
+            .output()
+            .unwrap();
+        let wt_porcelain = String::from_utf8_lossy(&wt_st.stdout);
+        assert!(
+            !wt_porcelain.contains(".overmind"),
+            "worktree git status must not list .overmind (per-worktree exclude active): {wt_porcelain:?}"
+        );
+
+        // --- Contract 2: MAIN checkout git status STILL sees .overmind/ ---
+        // This proves the shared .git/info/exclude was NOT polluted and the
+        // main checkout / other worktrees are unaffected.
+        let main_overmind = repo.path().join(".overmind");
+        std::fs::create_dir_all(main_overmind.join("y")).unwrap();
+        std::fs::write(main_overmind.join("y/file.txt"), b"main content").unwrap();
+        let main_st = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let main_porcelain = String::from_utf8_lossy(&main_st.stdout);
+        assert!(
+            main_porcelain.contains(".overmind"),
+            "main checkout git status must still list .overmind (no shared pollution): {main_porcelain:?}"
+        );
+
+        // --- Contract 3: no tracked .gitignore in the worktree ---
+        assert!(
+            !lane.worktree_path.join(".gitignore").exists(),
+            "must not write a tracked .gitignore"
+        );
+
+        // --- Contract 4: idempotent — exactly one pattern line in the
+        // per-worktree overmind-exclude file ---
+        let gitdir_raw = Command::new("git")
             .args(["rev-parse", "--git-dir"])
             .current_dir(&lane.worktree_path)
             .output()
             .unwrap();
-        let gitdir = String::from_utf8_lossy(&wt_excl.stdout).trim().to_string();
-        let excl = std::path::Path::new(&gitdir).join("info").join("exclude");
-        let body = std::fs::read_to_string(&excl).unwrap();
+        let gitdir = String::from_utf8_lossy(&gitdir_raw.stdout).trim().to_string();
+        let gitdir_path = if std::path::Path::new(&gitdir).is_absolute() {
+            std::path::PathBuf::from(&gitdir)
+        } else {
+            lane.worktree_path.join(&gitdir)
+        };
+        let exclude_file = gitdir_path.join("overmind-exclude");
+        let body = std::fs::read_to_string(&exclude_file).unwrap();
         assert_eq!(
             body.matches(".overmind/").count(),
             1,
-            "exactly one .overmind/ line (idempotent): {body:?}"
-        );
-        // No tracked .gitignore was created in the worktree.
-        assert!(
-            !lane.worktree_path.join(".gitignore").exists(),
-            "must not write a tracked .gitignore"
+            "exactly one .overmind/ line in overmind-exclude (idempotent): {body:?}"
         );
     }
 
@@ -1848,47 +1891,90 @@ pub fn ensure_worktree(
     })
 }
 
-/// Git-exclude `artifact_dir` for THIS worktree only by writing the
-/// genuinely per-worktree `info/exclude` (`$(git rev-parse
-/// --git-dir)/info/exclude`, resolved from inside the worktree — this
-/// is the linked worktree's own gitdir, NOT the shared common dir).
-/// Idempotent (the line is appended only if absent). Does NOT touch the
-/// shared `.git/info/exclude`, the primary checkout, or a tracked
+/// Git-exclude `artifact_dir` for THIS worktree only via genuinely
+/// per-worktree config (`extensions.worktreeConfig` +
+/// `core.excludesFile`). The exclude pattern is written to a custom
+/// `<per-worktree-gitdir>/overmind-exclude` file (an arbitrary filename
+/// directly under `.git/worktrees/<name>/` — NOT under `info/`, which
+/// is commondir-redirected on git 2.43 for linked worktrees). The
+/// per-worktree `config.worktree` is then pointed at that file via
+/// `git config --worktree core.excludesFile <abs-path>`.
+///
+/// This is the ONLY git mechanism that excludes paths for one linked
+/// worktree without touching the shared `.git/info/exclude`, the main
+/// checkout, other worktrees, or a tracked `.gitignore`.
+///
+/// Idempotent: if the pattern line is already present in the exclude
+/// file and `core.excludesFile` is already set, repeated calls are
+/// no-ops (git config --worktree overwrites idempotently, and the file
+/// write is skipped when the line is already present). Does NOT touch
+/// the shared `.git/info/exclude`, the primary checkout, or a tracked
 /// `.gitignore`.
 ///
-/// KNOWN git 2.43 limitation: `git check-ignore` does NOT honor a
-/// linked worktree's `$GIT_DIR/info/exclude` (only the common dir's),
-/// but `git status` DOES — so exclusion is asserted via `git status
-/// --porcelain` cleanliness, never `check-ignore`.
+/// Asserted via `git status --porcelain` cleanliness (not
+/// `check-ignore`), because `check-ignore` does not honor per-worktree
+/// `core.excludesFile` on all git versions.
 pub fn write_worktree_exclude(worktree_path: &Path, artifact_dir: &str) -> Result<()> {
-    let gitdir = git(worktree_path, &["rev-parse", "--git-dir"])
+    let gitdir_raw = git(worktree_path, &["rev-parse", "--git-dir"])
         .context("resolving the worktree git-dir")?;
-    // `--git-dir` may be relative to the worktree; resolve against it.
+    // `--git-dir` may be relative to the worktree when the worktree
+    // is itself a linked worktree (returns the absolute path to
+    // `.git/worktrees/<name>`); resolve against the worktree path in
+    // the relative case.
     let gitdir_path = {
-        let p = Path::new(&gitdir);
+        let p = Path::new(&gitdir_raw);
         if p.is_absolute() {
             p.to_path_buf()
         } else {
             worktree_path.join(p)
         }
     };
-    let info = gitdir_path.join("info");
-    std::fs::create_dir_all(&info)
-        .with_context(|| format!("creating {}", info.display()))?;
-    let exclude = info.join("exclude");
+
+    // 1. Enable per-worktree config (benign capability flag; git writes
+    //    `extensions.worktreeConfig = true` into the shared config and
+    //    then also reads each worktree's own `config.worktree`).
+    //    We call this from the worktree (no --git-dir required; git
+    //    resolves the common-dir from inside the linked worktree).
+    git(
+        worktree_path,
+        &["config", "extensions.worktreeConfig", "true"],
+    )
+    .context("enabling extensions.worktreeConfig")?;
+
+    // 2. Write the pattern to a genuinely per-worktree file directly
+    //    under the per-worktree gitdir (NOT under info/ — that is
+    //    commondir-redirected on git 2.43).
+    let exclude_file = gitdir_path.join("overmind-exclude");
     let line = format!("{}/", artifact_dir.trim_end_matches('/'));
-    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == line) {
-        return Ok(()); // idempotent: already excluded
-    }
-    let mut body = existing;
-    if !body.is_empty() && !body.ends_with('\n') {
+    let existing = std::fs::read_to_string(&exclude_file).unwrap_or_default();
+    if !existing.lines().any(|l| l.trim() == line) {
+        let mut body = existing;
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&line);
         body.push('\n');
+        std::fs::write(&exclude_file, body)
+            .with_context(|| format!("writing per-worktree exclude {}", exclude_file.display()))?;
     }
-    body.push_str(&line);
-    body.push('\n');
-    std::fs::write(&exclude, body)
-        .with_context(|| format!("writing per-worktree exclude {}", exclude.display()))?;
+
+    // 3. Point this worktree's core.excludesFile at our file (absolute
+    //    path; `--worktree` writes into the per-worktree config.worktree,
+    //    not the shared config — requires extensions.worktreeConfig=true).
+    let abs_exclude = exclude_file
+        .canonicalize()
+        .with_context(|| format!("canonicalizing {}", exclude_file.display()))?;
+    git(
+        worktree_path,
+        &[
+            "config",
+            "--worktree",
+            "core.excludesFile",
+            &abs_exclude.to_string_lossy(),
+        ],
+    )
+    .context("setting per-worktree core.excludesFile")?;
+
     Ok(())
 }
 
@@ -2064,15 +2150,18 @@ Issue 47: lane — worktree + exclude + artifact-tree + durable + run_lane
 Lane owns the worktree + deterministic branch overmind/issue-<N>.
 ensure_worktree is idempotent (reuses a pre-existing worktree/branch;
 works whether repo_path is the main checkout or itself a worktree).
-write_worktree_exclude writes the genuinely per-worktree info/exclude
-for the resolved Artifact Dir (never the shared .git/info/exclude,
-never a tracked .gitignore; git 2.43 check-ignore limitation
-documented). scaffold_artifact_tree writes only issue.json +
-workflow.json + empty stages/,logs/,pr/ (D5: no execute/verify/pr
-contents; no hard-coded stage count). run_lane persists the 7 runtime
-durable fields via set_job_runtime then REUSES #46's run_plan_stage
-unchanged with the worktree as repo_path + a with_artifact_dir runner.
-Tested with temp git repo + temp sqlite + tempfile (no Docker).
+write_worktree_exclude uses per-worktree config
+(extensions.worktreeConfig + core.excludesFile -> a genuinely
+per-worktree <gitdir>/overmind-exclude file) because git 2.43 treats
+$GIT_DIR/info/exclude as commondir-shared for linked worktrees; the
+worktree's git status is clean while the main checkout is unaffected.
+B1/B2 recovery + the rest of Task 5 unchanged. scaffold_artifact_tree
+writes only issue.json + workflow.json + empty stages/,logs/,pr/ (D5:
+no execute/verify/pr contents; no hard-coded stage count). run_lane
+persists the 7 runtime durable fields via set_job_runtime then REUSES
+#46's run_plan_stage unchanged with the worktree as repo_path + a
+with_artifact_dir runner. Tested with temp git repo + temp sqlite +
+tempfile (no Docker).
 
 Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 EOF
@@ -2800,11 +2889,11 @@ Phase 2a single-account lane runtime + artifact collection:
 The container-backed agent runner (D1) is implemented + opt-in-tested
 only; the proven path is a provider-agnostic shell stage via #46's
 `LocalStageRunner` inside the worktree. The Artifact Dir is always
-git-excluded; exclusion is asserted via `git status --porcelain`
-cleanliness, NOT `git check-ignore` (git 2.43 does not honor a linked
-worktree's `$GIT_DIR/info/exclude` for `check-ignore` — only the common
-dir's — but `git status` does honor it; this is documented in the lane
-module, the smoke, and CONTEXT.md).
+git-excluded via per-worktree config `core.excludesFile` (NOT
+`info/exclude` — see the execution-discovered defect section); exclusion
+is asserted via `git status --porcelain` cleanliness, NOT `git
+check-ignore` (git 2.43 does not honor per-worktree `core.excludesFile`
+for `check-ignore`; this is documented in the lane module and CONTEXT.md).
 
 ## Verification
 - `cargo fmt --all` — clean
@@ -2834,7 +2923,7 @@ EOF
 
 **1. Spec/AC coverage (Issue #47):**
 - **AC1** "One account / one lane Ubuntu container + worktree runtime hosts stage execution" → `lane::Lane` + `ensure_worktree` create the single-account/single-lane worktree (Task 5); the plan stage runs *inside* the worktree (`run_lane` passes `lane.worktree_path` as `run_plan_stage`'s `repo_path`); `lane::LaneContainer` is the real `bollard` `ubuntu:24.04` backing for agent runners (Task 6), provider-agnostic, unit-tested behind `OVERMIND_DOCKER_TESTS=1` (mirroring `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention — an early `return` is a passing skip in libtest — so CI stays green); the default proven path is the shell `LocalStageRunner` inside the worktree (D1). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds`, `lane_tests::run_lane_works_when_repo_path_is_itself_a_worktree`, `lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` (Tasks 5/6); smoke Step "worktree + branch ... created" (Task 8).
-- **AC2** "`.overmind/` artifact tree created with the documented layout and git-excluded via worktree-local exclude" → `scaffold_artifact_tree` writes `issue.json` + `workflow.json` + the empty `stages/`,`logs/`,`pr/` dirs (Task 5); `write_worktree_exclude` writes the genuinely per-worktree `info/exclude` line for the resolved dir, idempotent, never the shared `.git/info/exclude`, never a tracked `.gitignore` (Task 5); exclusion asserted via `git status --porcelain` cleanliness (the documented git 2.43 linked-worktree `check-ignore` limitation — confirmed empirically in Setup). Tests: `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton`, `lane_tests::write_worktree_exclude_is_per_worktree_and_idempotent`, `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts `git status` clean) (Task 5); smoke "artifact tree scaffolded" + "artifact dir git-excluded (git status --porcelain clean)" (Task 8).
+- **AC2** "`.overmind/` artifact tree created with the documented layout and git-excluded via worktree-local exclude" → `scaffold_artifact_tree` writes `issue.json` + `workflow.json` + the empty `stages/`,`logs/`,`pr/` dirs (Task 5); `write_worktree_exclude` uses per-worktree config `core.excludesFile` (via `extensions.worktreeConfig=true`) pointing at a genuinely per-worktree `<gitdir>/overmind-exclude` file for the resolved dir, idempotent, never the shared `.git/info/exclude`, never a tracked `.gitignore` (Task 5; see execution-discovered defect section for the corrected mechanism); exclusion asserted via `git status --porcelain` cleanliness (the worktree is clean AND the main checkout still sees `.overmind/`, proving no shared pollution). Tests: `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton`, `lane_tests::write_worktree_exclude_is_per_worktree_and_idempotent` (asserts worktree clean + main still dirty + no `.gitignore` + idempotent single pattern line), `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts `git status` clean) (Task 5); smoke "artifact tree scaffolded" + "artifact dir git-excluded (git status --porcelain clean)" (Task 8).
 - **AC3** "Workflow-provided artifact-directory override supported; default remains excluded `.overmind/`; artifact dir not committed" → `WorkflowManifest::artifact_dir` (explicit field, `deny_unknown_fields` preserved) + `artifact_dir_resolved()` default `.overmind` (Task 3); `LocalStageRunner::with_artifact_dir` threads the resolved root, `new` keeps the `.overmind` default (Task 4); `run_lane` resolves it once from the manifest and uses it for the exclude line, the scaffold, the durable `stage_output_path`, and the runner (Task 5). Tests: `workflow::artifact_dir_tests` (4) (Task 3), `plan_gate::runner_tests::with_artifact_dir_uses_a_custom_root_for_stages_and_logs` + `new_still_defaults_to_overmind_root` (Task 4); the resolved dir is the one excluded so it is never committed (`git status` clean test, Task 5).
 - **AC4** "Master durable-state record persists: job_id, attempt_id, issue number, workflow snapshot hash, current stage, worktree path, container/lane session id, stage output path, Workpad comment id, branch name, PR number/url, last heartbeat, claimed account/lane" → migration v3 adds the 7 missing columns; the 5 others are pre-existing (`job_id`/`attempt_id`/`issue_number`/`workflow_hash`/`stage` + `account`/`lane`/`workpad_comment_id`), so all 12 PRD fields persist; `JobRow` + the 7 `Option<String>` fields + `RuntimeFields` + `set_job_runtime` (Task 2); `run_lane` persists `worktree_path`/`branch_name`/`stage_output_path`/`last_heartbeat_at` (pr_* stay NULL — that is #50) (Task 5). Tests: `state::v3_tests` (6 — fresh v1→v2→v3, idempotent, v2→v3 preserving rows, `set_job_runtime` round-trip, `set_job_runtime` full-overwrite/NULL-clearing, missing-job error) (Task 2), `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts persisted fields) (Task 5); smoke "runtime durable record persisted" (Task 8).
 - **AC5** "The #46 stage runner executes inside the lane against real artifacts/logs" → `run_lane` REUSES `plan_gate::run_plan_stage` unchanged (not reimplemented), passing `lane.worktree_path` as `repo_path` + a `LocalStageRunner::with_artifact_dir(worktree, resolved_dir)`; the shell `plan` stage really writes `<artifact_dir>/stages/plan.json` + `<artifact_dir>/logs/plan.log` inside the worktree and the reused #46 gate transitions the Workpad + jobs row (Task 5). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts the real `plan.json` inside the worktree + `state == "planning"` + Workpad `state == "planning"`) (Task 5); smoke "plan stage ran inside the lane" (Task 8).
@@ -2876,3 +2965,51 @@ EOF
 ## Execution-discovered plan defect
 
 _(Any divergence found while implementing a task is recorded here — mirroring the #45/#46 plans — not silently changed.)_
+
+## Execution-discovered plan defect (Task 5, 2026-05-17)
+
+**The plan's per-worktree `info/exclude` premise was factually wrong for git 2.43.**
+
+**What the plan claimed:** `write_worktree_exclude` should write the artifact-dir pattern to `$(git -C <worktree> rev-parse --git-dir)/info/exclude` (i.e. the per-worktree gitdir's `info/exclude`), asserting that git's linked worktree `git status` would honor this as a per-worktree exclude and the worktree's `git status --porcelain` would be clean.
+
+**What actually happens on git 2.43 (confirmed via strace by a prior agent):** For a linked worktree, `git -C <worktree> rev-parse --git-dir` returns the absolute path to `.git/worktrees/<name>/`. However, `info/` is a **commondir-redirected** namespace in git's design: git resolves `$GIT_DIR/info/exclude` for a linked worktree by following the `commondir` pointer back to the shared `.git/info/exclude`. The `info/` directory under `.git/worktrees/<name>/` is never consulted. Writing to it has no effect on `git status`. Result: the artifact dir was NOT excluded, and `run_lane_creates_lane_persists_runtime_and_proceeds` failed with `?? .overmind/` in the worktree's porcelain output.
+
+**Resolution: per-worktree config `core.excludesFile` via `extensions.worktreeConfig=true`.**
+
+The ONLY git mechanism that excludes paths for ONE linked worktree without touching the shared `.git/info/exclude`, the main checkout, or other worktrees is:
+
+1. `git -C <worktree> config extensions.worktreeConfig true` — enables per-worktree config; git writes `extensions.worktreeConfig = true` into the shared config and also reads each worktree's own `config.worktree` file. Benign capability flag; does NOT hide anything.
+2. Write the exclude pattern (`<artifact_dir>/`) to a custom file directly under the per-worktree gitdir: `<per-worktree-gitdir>/overmind-exclude` (an arbitrary filename directly in `.git/worktrees/<name>/` — NOT under `info/` — genuinely per-worktree and not commondir-redirected).
+3. `git -C <worktree> config --worktree core.excludesFile <ABSOLUTE path to overmind-exclude>` — writes into the per-worktree `config.worktree`, not the shared config; requires `extensions.worktreeConfig=true`.
+
+**Prototype verification (throwaway temp git repo, git 2.43.0):**
+
+```
+# Minimal commands verified:
+git -C <worktree> config extensions.worktreeConfig true
+echo ".overmind/" > <per-worktree-gitdir>/overmind-exclude
+git -C <worktree> config --worktree core.excludesFile <abs-path-to-overmind-exclude>
+
+# Worktree status (after mkdir .overmind/x inside worktree):
+git -C <worktree> status --porcelain  →  (empty — CLEAN)
+
+# Main checkout status (after mkdir .overmind/y in main repo):
+git -C <main-repo> status --porcelain  →  ?? .overmind/  (STILL DIRTY — no shared pollution)
+
+# Idempotent: re-running config --worktree is a no-op; re-running exclude file write
+# skips the write if line already present; git status is still clean.
+```
+
+**`core.worktree`/`core.bare` migration caveat:** The documented caveat (git requires moving `core.worktree` and `core.bare` into `config.worktree` when enabling `extensions.worktreeConfig` if they are set in the shared config) did NOT trigger for freshly `git init`'d repos used in tests. `core.bare = false` was present (a git default) but did NOT cause an error when enabling the extension. No migration code was needed.
+
+**Affected test rewritten:** `write_worktree_exclude_is_per_worktree_and_idempotent` previously checked the contents of the `info/exclude` file (wrong mechanism). It is now rewritten to assert the real contract:
+- After `write_worktree_exclude(&lane.worktree_path, ".overmind")` and creating `<worktree>/.overmind/x`, `git -C <worktree> status --porcelain` does NOT contain `.overmind` (worktree is clean).
+- Creating `.overmind/y` in the main repo: `git -C <repo> status --porcelain` DOES still contain `.overmind` (proves no shared pollution).
+- No tracked `.gitignore` was created in the worktree (`!worktree.join(".gitignore").exists()`).
+- Idempotent: calling `write_worktree_exclude` twice does not error and the per-worktree `overmind-exclude` file has exactly one `.overmind/` line.
+
+**Idempotency/safety for repos that already have `extensions.worktreeConfig` or a pre-set `core.excludesFile`:** `git config extensions.worktreeConfig true` is idempotent (setting an already-true value is a no-op). `git config --worktree core.excludesFile <path>` overwrites the existing value idempotently — no error. The `overmind-exclude` file write is skipped if the pattern line is already present. So repeated calls and repos with pre-existing worktree config are safe.
+
+**B1/B2 + other tasks:** Unchanged. The other 7 lane_tests (ensure_worktree_is_idempotent_and_deterministic, scaffold_artifact_tree_writes_only_the_47_skeleton, run_lane_creates_lane_persists_runtime_and_proceeds, run_lane_no_claimed_job_is_an_error, run_lane_works_when_repo_path_is_itself_a_worktree, ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) are unaffected.
+
+**Cumulative test counts:** Unchanged (still 8 lane_tests for Task 5 → final 385 passed for the workspace at Task 5 commit; Task 6 adds 1 more → 386 total). The count stays correct because the rewritten test is a 1-for-1 replacement of the original test.

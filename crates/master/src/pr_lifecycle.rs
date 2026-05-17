@@ -25,7 +25,7 @@
 //! follow-ups as PR-body links only (AC5; agents do not create GitHub
 //! issues, and #50 also does not).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 
 use crate::stage::{FollowUpKind, FollowUpRequest, ReasonCode, StageOutput};
@@ -306,8 +306,141 @@ pub fn compose_pr_body(i: &PrBodyInputs) -> String {
     b
 }
 
-/// `open_pr` stub — Task 3 fills in the full implementation. Returns a
-/// deterministic placeholder so the module compiles.
+fn now() -> String {
+    // Millis to match the crate's other RFC3339 producers
+    // (plan_gate::now / claim.rs) so durable timestamps are uniform.
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Read + parse one stage json under `<wt>/<artifact_dir>/stages/`.
+/// `None` when absent OR not schema-valid (the D5 plan.json tolerance;
+/// execute/verify absence is caught by the defensive change-set / D11
+/// path, not here). Reuses the #46 `parse_stage_output` — no second
+/// schema parser.
+fn read_stage(worktree: &Path, artifact_dir: &str, stage_id: &str) -> Option<StageOutput> {
+    let p = worktree
+        .join(artifact_dir)
+        .join("stages")
+        .join(format!("{stage_id}.json"));
+    let txt = std::fs::read_to_string(&p).ok()?;
+    crate::stage::parse_stage_output(&txt).ok()
+}
+
+/// Render + write the single Workpad through the PUBLIC `workpad` seam
+/// — NO `plan_gate` reach-in (D1: `plan_gate.rs` is byte-UNCHANGED). This
+/// mirrors the SHAPE of `plan_gate::write_workpad` (the same 11
+/// `WorkpadClaim` fields, the same `render_workpad_body` +
+/// find-or-(create|update) upsert) but is built ENTIRELY on the public
+/// `workpad` API: `WorkpadClaim`/`BlockedInfo`/`render_workpad_body`/
+/// `WORKPAD_HEADING` (all `pub`) + the `WorkpadStore` trait's documented
+/// exactly-one `find`/`create`/`update` contract. The PR lifecycle is
+/// master-owned and writes its Workpad through the intended public
+/// module boundary, not by widening a private gate-family fn. `reason`
+/// is `Some((code, offending, human_action))` on the defensive blocked
+/// path, `None` on a clean `pr_opened` transition.
+async fn write_pr_workpad(
+    store: &dyn WorkpadStore,
+    job: &JobRow,
+    wp_state: WorkpadState,
+    stage: &str,
+    reason: Option<(&str, String, String)>,
+) -> Result<()> {
+    let claim = WorkpadClaim {
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        issue_number: job.issue_number as u64,
+        state: wp_state,
+        workflow_ref: job.workflow_ref.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        account: job.account.clone(),
+        lane: job.lane.clone(),
+        stage: stage.to_string(),
+        updated_at: now(),
+        blocked: reason.map(|(code, offending, action)| BlockedInfo {
+            reason: code.to_string(),
+            offending,
+            human_action: action,
+        }),
+    };
+    let body = render_workpad_body(&claim);
+    debug_assert!(body.starts_with(WORKPAD_HEADING));
+    // The `WorkpadStore` trait's doc-comment specifies the exactly-one
+    // contract: `find` returns the single Workpad comment; `create` is
+    // called only when `find` returned `None`; otherwise `update`.
+    let issue = job.issue_number as u64;
+    match store.find(issue).await.context("finding the Workpad")? {
+        Some(c) => store
+            .update(issue, &c.id, &body)
+            .await
+            .context("updating the Workpad")?,
+        None => {
+            store
+                .create(issue, &body)
+                .await
+                .context("creating the Workpad")?;
+        }
+    }
+    Ok(())
+}
+
+/// Persist the open/adopt result: FULL `set_job_runtime` REBUILT from
+/// the durable `JobRow` (the full-overwrite footgun — carry
+/// worktree_path/container_id/stage_output_path/branch_name forward,
+/// set pr_number/pr_url, refresh last_heartbeat_at), then
+/// `set_job_state(job_id, "pr_opened", "verify", now)`, then Workpad
+/// `PrOpened` (AC2). Re-reads the row so the rebuild is from the latest
+/// durable truth (D4 step 5).
+async fn persist_pr_opened(
+    state: &StateStore,
+    store: &dyn WorkpadStore,
+    job_id: &str,
+    issue_number: u64,
+    number: &str,
+    url: &str,
+) -> Result<()> {
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("re-reading the job for the runtime rebuild")?
+        .with_context(|| format!("issue {issue_number} job vanished mid-open"))?;
+    let rt = crate::state::RuntimeFields {
+        worktree_path: job.worktree_path.clone(),
+        container_id: job.container_id.clone(),
+        stage_output_path: job.stage_output_path.clone(),
+        branch_name: job.branch_name.clone(),
+        pr_number: Some(number.to_string()),
+        pr_url: Some(url.to_string()),
+        last_heartbeat_at: Some(now()),
+    };
+    state
+        .set_job_runtime(job_id, &rt)
+        .await
+        .context("persisting pr_number/pr_url (full RuntimeFields rebuild)")?;
+    state
+        .set_job_state(job_id, "pr_opened", "verify", &now())
+        .await
+        .context("setting durable jobs.state = pr_opened")?;
+    write_pr_workpad(store, &job, WorkpadState::PrOpened, "verify", None)
+        .await
+        .context("writing the pr_opened Workpad")?;
+    Ok(())
+}
+
+/// The master-owned PR Lifecycle entry point (D12). Runs ONLY for a
+/// durable `reviewable` job; re-asserts the D11 preconditions loudly
+/// BEFORE any side-effect; classifies stage-output follow-ups (D6 — a
+/// blocking follow-up holds the parent `blocked` and opens NO PR; this
+/// is DEFENSIVE — the #49 Verify Gate + Final Transition Check already
+/// filtered a blocking `verify.json` follow-up before `reviewable`);
+/// detects a duplicate PR durable-first then gh-authoritative (D3);
+/// commits/pushes the lane branch + `gh pr create --body-file` (D4 —
+/// the T4 seam); persists the FULL set_job_runtime rebuild +
+/// `set_job_state("pr_opened")` + Workpad `PrOpened` (D4/D9).
+///
+/// git/`gh` are synchronous `std::process::Command` in the persisted
+/// lane worktree (the `final_transition_check` precedent — Phase 2a;
+/// NO `LaneContainer` — D10). `Err` = genuine infra (git/gh/sqlite/io)
+/// OR a defensive precondition violation.
 pub async fn open_pr(
     issue_number: u64,
     worktree_path: &Path,
@@ -316,26 +449,123 @@ pub async fn open_pr(
     store: &dyn WorkpadStore,
     state: &StateStore,
 ) -> Result<PrOutcome> {
-    // Suppress unused-variable warnings on the stub parameters.
-    let _ = (
-        issue_number,
-        worktree_path,
-        repo,
-        default_branch,
-        store,
-        state,
+    // ---- D11 preconditions: loud Err BEFORE any side-effect ----
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!(
+                "issue {issue_number} has no claimed job; run `claim-issue {issue_number}` first"
+            )
+        })?;
+    let persisted_wt = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_wt).is_dir(),
+        "the persisted lane worktree {persisted_wt} does not exist; \
+         run `run-lane {issue_number}` first"
     );
-    // Suppress unused-import warnings for symbols imported but not yet
-    // used by the stub body (Task 3 will reference them).
-    let _: Option<&dyn WorkpadStore> = None;
-    let _: Option<&StateStore> = None;
-    let _: Option<&JobRow> = None;
-    let _: Option<WorkpadState> = None;
-    let _: Option<WorkpadClaim> = None;
-    let _: Option<BlockedInfo> = None;
-    let _render: fn(&WorkpadClaim) -> String = render_workpad_body;
-    let _heading: &str = WORKPAD_HEADING;
-    anyhow::bail!("open_pr: not yet implemented (Task 3)")
+
+    // ---- D3 step 1: durable short-circuit (cheapest dup detection) ----
+    // Runs BEFORE the reviewable state check so idempotent re-runs on an
+    // already-pr_opened job (pr_number.is_some()) short-circuit cleanly.
+    // NO git/gh mutation. The Workpad is kept pr_opened (idempotent).
+    if let (Some(n), Some(u)) = (job.pr_number.clone(), job.pr_url.clone()) {
+        write_pr_workpad(store, &job, WorkpadState::PrOpened, "verify", None)
+            .await
+            .context("ensuring the Workpad is pr_opened (durable short-circuit)")?;
+        return Ok(PrOutcome::AlreadyOpen { number: n, url: u });
+    }
+
+    // D11 (continued): durable state == "reviewable" (checked after the
+    // durable short-circuit above so idempotent re-runs don't fail here).
+    anyhow::ensure!(
+        job.state == "reviewable",
+        "issue {issue_number} is not reviewable (state: {}); \
+         run `verify-issue {issue_number}` first",
+        job.state
+    );
+
+    let artifact_dir = {
+        let wf = worktree_path.join("OVERMIND_WORKFLOW.md");
+        crate::workflow::load(&wf)
+            .map(|l| l.manifest.artifact_dir_resolved().to_string())
+            .unwrap_or_else(|_| ".overmind".to_string())
+    };
+    let branch_name = job
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
+
+    // ---- Read the stage outputs ONCE (pure inputs downstream) ----
+    let plan = read_stage(worktree_path, &artifact_dir, "plan");
+    let execute = read_stage(worktree_path, &artifact_dir, "execute");
+    let verify = read_stage(worktree_path, &artifact_dir, "verify");
+
+    // ---- D6: classify follow-ups across plan+execute+verify ----
+    // ANY blocking follow-up (kind==Blocking OR blocks_current_job) in a
+    // stage output #50 reads -> NO PR, parent durable `blocked`, Workpad
+    // Blocked + the EXISTING ReasonCode::BlockingDependencyUnresolved
+    // (no new code, D8). DEFENSIVE: by open-pr time the job is
+    // `reviewable`, so gate_verify Rule 2 + #49 final-check (f) already
+    // filtered a blocking verify.json follow-up; this catches one that
+    // surfaced only in plan.json/execute.json.
+    let any_blocking = [&plan, &execute, &verify].iter().any(|o| {
+        o.as_ref()
+            .map(|s| has_blocking_follow_up(&s.follow_up_requests))
+            .unwrap_or(false)
+    });
+    if any_blocking {
+        state
+            .set_job_state(&job.job_id, "blocked", "verify", &now())
+            .await
+            .context("holding the parent blocked for a blocking follow-up")?;
+        write_pr_workpad(
+            store,
+            &job,
+            WorkpadState::Blocked,
+            "verify",
+            Some((
+                ReasonCode::BlockingDependencyUnresolved.as_str(),
+                "a blocking follow-up request".to_string(),
+                "Resolve the blocking dependency (the follow-up issue is \
+                 created by #43); re-run open-pr-issue once unblocked."
+                    .to_string(),
+            )),
+        )
+        .await
+        .context("writing the blocked Workpad")?;
+        return Ok(PrOutcome::BlockedByFollowUp(
+            ReasonCode::BlockingDependencyUnresolved,
+        ));
+    }
+
+    // ---- D3 step 2/3 + D4: commit/push/create/adopt ----
+    // >>> T4 SEAM: Task 4 replaces this block with the real synchronous
+    // git add -A / commit -F pr/commit_message.md / push -u origin
+    // <branch> + `gh pr list --head <branch> --state all` adopt +
+    // `gh pr create --body-file <composed>` (D3 step 2/3, D4 steps
+    // 1-4). Task 3 returns a deterministic placeholder so the persist
+    // path + tests run end-to-end without git/gh. The placeholder uses
+    // `repo`/`default_branch`/`branch_name` so they are not "unused" and
+    // the seam's real call site is obvious.
+    let (pr_number, pr_url) = {
+        let _ = (repo, default_branch, &branch_name);
+        (
+            "0".to_string(),
+            "https://github.com/Ciscodefran/overmind/pull/0".to_string(),
+        )
+    };
+
+    // ---- D4 step 5: persist (FULL rebuild + state + Workpad) ----
+    persist_pr_opened(state, store, &job.job_id, issue_number, &pr_number, &pr_url).await?;
+
+    Ok(PrOutcome::Opened {
+        number: pr_number,
+        url: pr_url,
+    })
 }
 
 #[cfg(test)]
@@ -788,5 +1018,485 @@ mod pr_lifecycle_tests {
             &[],
             true
         )]));
+    }
+
+    use crate::workpad::{extract_json_block, FakeWorkpadStore, WorkpadStore};
+    use std::process::Command;
+
+    fn git(p: &std::path::Path, a: &[&str]) {
+        let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+        assert!(st.success(), "git {a:?}");
+    }
+
+    const PR_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+
+    /// Stage exactly what a prior #48 execute-issue + #49 verify-issue
+    /// leave in the lane worktree: a tracked change, the 3 pr drafts,
+    /// and schema-valid plan/execute/verify.json. `verify_followups`
+    /// lets the defensive-blocking test inject a blocking follow-up into
+    /// verify.json without touching the happy path.
+    fn stage_reviewable_artifacts(wt: &std::path::Path, verify_followups: &str) {
+        std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
+        std::fs::create_dir_all(wt.join(".overmind/pr")).unwrap();
+        std::fs::create_dir_all(wt.join(".overmind/logs")).unwrap();
+        std::fs::write(wt.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(wt.join(".overmind/pr/title.md"), "Issue 50: PR lifecycle").unwrap();
+        std::fs::write(
+            wt.join(".overmind/pr/body.md"),
+            "This PR implements the master-owned PR lifecycle.\n\nCloses #50.",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".overmind/pr/commit_message.md"),
+            "Issue 50: execute — worktree change + draft PR artifacts",
+        )
+        .unwrap();
+        std::fs::write(wt.join(".overmind/logs/verify.log"), "ok\n").unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/plan.json"),
+            "{\"stage\":\"plan\",\"status\":\"success\",\"summary\":\"plan ready\",\
+             \"evidence\":[\"mapped acceptance criteria\"],\"next_action\":\"execute\",\
+             \"follow_up_requests\":[],\"workpad_update\":{},\"error\":null}",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/execute.json"),
+            "{\"stage\":\"execute\",\"status\":\"success\",\"summary\":\"impl complete\",\
+             \"evidence\":[\"changed-files: tracked.txt\",\"risk-notes: low\"],\
+             \"next_action\":\"verify\",\"follow_up_requests\":[],\"workpad_update\":{},\
+             \"error\":null}",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/verify.json"),
+            format!(
+                "{{\"stage\":\"verify\",\"status\":\"success\",\"summary\":\"validation run\",\
+                 \"evidence\":[\"verify-command: cargo test\",\"log: .overmind/logs/verify.log\"],\
+                 \"next_action\":\"open PR\",\"follow_up_requests\":[{verify_followups}],\
+                 \"workpad_update\":{{}},\"error\":null}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Install a PATH-first `gh` shim (logs to OVERMIND_GH_LOG;
+    /// `repo view` → slug/branch; `issue view --json title` → a title;
+    /// `pr list --head` → empty unless OVERMIND_PR_EXISTS set, then a
+    /// PR; `pr create` → log + emit a number/url) and a local bare
+    /// remote so `git push -u origin <branch>` works offline. Returns
+    /// (bin_dir TempDir, gh_log path) — keep the TempDir alive.
+    fn install_pr_shims(repo: &std::path::Path) -> (tempfile::TempDir, std::path::PathBuf) {
+        let bin = tempfile::tempdir().unwrap();
+        let gh_log = bin.path().join("gh_calls.log");
+        std::fs::write(&gh_log, "").unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/usr/bin/env bash\nset -euo pipefail\necho \"gh $*\" >> \"$OVERMIND_GH_LOG\"\n\
+             if [[ \"${1:-}\" == \"repo\" && \"${2:-}\" == \"view\" ]]; then\n\
+             if [[ \"$*\" == *defaultBranchRef* ]]; then echo main; else echo Ciscodefran/overmind; fi; exit 0\n\
+             fi\n\
+             if [[ \"${1:-}\" == \"issue\" && \"${2:-}\" == \"view\" ]]; then echo \"Master-owned PR lifecycle\"; exit 0; fi\n\
+             if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"list\" ]]; then\n\
+             if [[ \"${OVERMIND_PR_EXISTS:-0}\" == \"1\" ]]; then echo '[{\"number\":424,\"url\":\"https://github.com/Ciscodefran/overmind/pull/424\"}]'; else echo '[]'; fi; exit 0\n\
+             fi\n\
+             if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi\n\
+             exit 0\n",
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&gh).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&gh, perm).unwrap();
+        // A local bare remote so `git push -u origin <branch>` is offline.
+        let remote = bin.path().join("remote.git");
+        Command::new("git")
+            .args(["init", "-q", "--bare", remote.to_str().unwrap()])
+            .status()
+            .unwrap();
+        git(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        (bin, gh_log)
+    }
+
+    /// (state, store, lane_worktree, repo TempDir, lane base TempDir,
+    /// bin-shim TempDir, gh_log). Mirrors #49 verify_real_worktree_fixture.
+    async fn pr_fixture(
+        verify_followups: &str,
+    ) -> (
+        StateStore,
+        FakeWorkpadStore,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), PR_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        let (bin, gh_log) = install_pr_shims(repo);
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 50, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        stage_reviewable_artifacts(&lane.worktree_path, verify_followups);
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-50".into(),
+            attempt_id: "job-50-1".into(),
+            issue_number: 50,
+            state: "reviewable".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "verify".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-50".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(50, "## Overmind Workpad\nverifying")
+            .await
+            .unwrap();
+        let wt = lane.worktree_path.clone();
+        (state, store, wt, dir, base, bin, gh_log)
+    }
+
+    /// Run open_pr with the PATH shim active (so `gh`/`git push`
+    /// resolve to the offline fixtures). Keeps the bin TempDir alive
+    /// for the call's duration.
+    async fn run_open_pr(
+        state: &StateStore,
+        store: &FakeWorkpadStore,
+        wt: &std::path::Path,
+        bin: &tempfile::TempDir,
+        gh_log: &std::path::Path,
+    ) -> Result<PrOutcome> {
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{prev_path}", bin.path().display()));
+        std::env::set_var("OVERMIND_GH_LOG", gh_log);
+        let r = open_pr(50, wt, "Ciscodefran/overmind", "main", store, state).await;
+        std::env::set_var("PATH", prev_path);
+        r
+    }
+
+    #[tokio::test]
+    async fn open_pr_no_claimed_job_is_an_error() {
+        // D11: no claimed job -> loud Err, no side-effect.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("s.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let res = open_pr(
+            909,
+            dir.path(),
+            "Ciscodefran/overmind",
+            "main",
+            &store,
+            &state,
+        )
+        .await;
+        assert!(res.is_err(), "no claimed job must fail loudly");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("claim-issue"), "points at claim-issue: {msg}");
+    }
+
+    #[tokio::test]
+    async fn open_pr_not_reviewable_is_an_error_before_any_side_effect() {
+        // D11: durable state != "reviewable" -> loud Err mentioning the
+        // actual state + verify-issue; NO Workpad/state mutation, NO PR.
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        state
+            .set_job_state("job-50", "verifying", "verify", "2026-05-17T00:01:00Z")
+            .await
+            .unwrap();
+        let res = run_open_pr(&state, &store, &wt, &bin, &gh_log).await;
+        assert!(res.is_err(), "a non-reviewable job must fail loudly");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("reviewable"), "names the precondition: {msg}");
+        assert!(msg.contains("verifying"), "names the actual state: {msg}");
+        // No PR attempt, no state change.
+        assert!(
+            !std::fs::read_to_string(&gh_log)
+                .unwrap()
+                .contains("pr create"),
+            "no gh pr create before the precondition passes"
+        );
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row.state, "verifying", "no premature transition");
+        assert_eq!(row.pr_number, None, "no pr_number persisted");
+    }
+
+    #[tokio::test]
+    async fn open_pr_blocking_follow_up_holds_blocked_and_opens_no_pr() {
+        // D6 DEFENSIVE path: a blocking follow-up surfacing in
+        // verify.json (the verify gate did not see it in this synthetic
+        // fixture) -> BlockedByFollowUp, parent durable `blocked`,
+        // Workpad `blocked`/blocking_dependency_unresolved, NO PR.
+        let blocking = "{\"kind\":\"blocking\",\"title\":\"ship #99 first\",\"body\":\"hard dep\",\"labels\":[],\"blocks_current_job\":true}";
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture(blocking).await;
+        let out = run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("a blocking follow-up is an outcome, not an Err");
+        assert_eq!(
+            out,
+            PrOutcome::BlockedByFollowUp(ReasonCode::BlockingDependencyUnresolved)
+        );
+        // NO PR created.
+        assert!(
+            !std::fs::read_to_string(&gh_log)
+                .unwrap()
+                .contains("pr create"),
+            "a blocking follow-up opens NO PR"
+        );
+        // Durable parent state = blocked; NO pr_number.
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row.state, "blocked");
+        assert_eq!(row.pr_number, None);
+        // Workpad blocked + blocking_dependency_unresolved (existing code).
+        let wp = store.find(50).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "blocking_dependency_unresolved");
+    }
+
+    #[tokio::test]
+    async fn open_pr_durable_pr_number_short_circuits_to_already_open() {
+        // D3 step 1: a durable pr_number -> AlreadyOpen with NO git/gh
+        // at all (idempotent; the cheapest dup detection).
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        let rt = crate::state::RuntimeFields {
+            worktree_path: row.worktree_path.clone(),
+            container_id: row.container_id.clone(),
+            stage_output_path: row.stage_output_path.clone(),
+            branch_name: row.branch_name.clone(),
+            pr_number: Some("123".into()),
+            pr_url: Some("https://github.com/Ciscodefran/overmind/pull/123".into()),
+            last_heartbeat_at: Some("2026-05-17T00:05:00Z".into()),
+        };
+        state.set_job_runtime("job-50", &rt).await.unwrap();
+        let out = run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("durable short-circuit is success");
+        assert_eq!(
+            out,
+            PrOutcome::AlreadyOpen {
+                number: "123".into(),
+                url: "https://github.com/Ciscodefran/overmind/pull/123".into()
+            }
+        );
+        // NO git/gh at all on the durable short-circuit.
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(
+            !log.contains("pr create") && !log.contains("pr list"),
+            "durable short-circuit does NO git/gh: {log}"
+        );
+        // Workpad ensured pr_opened (idempotent).
+        let wp = store.find(50).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "pr_opened");
+    }
+
+    #[tokio::test]
+    async fn open_pr_fresh_creates_and_persists_pr_opened() {
+        // Task-3 behaviour (pre-T4): the T4 seam returns a placeholder
+        // Opened; the persist path runs FULL set_job_runtime rebuild +
+        // set_job_state("pr_opened") + Workpad PrOpened. Task 4 MUTATES
+        // this test in place to assert the real `gh pr create` (#777)
+        // via the PATH shim (see the test-ownership note).
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        let out = run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("fresh open succeeds");
+        match out {
+            PrOutcome::Opened { number, url } => {
+                assert!(!number.is_empty(), "a PR number");
+                assert!(url.contains("github.com"), "a PR url: {url}");
+            }
+            other => panic!("expected Opened, got {other:?}"),
+        }
+        // Durable: state=pr_opened, pr_number/pr_url Some, the #47/#48
+        // runtime fields carried forward UNCHANGED (full-overwrite
+        // footgun handled).
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row.state, "pr_opened");
+        assert_eq!(row.stage, "verify");
+        assert!(row.pr_number.is_some(), "pr_number persisted");
+        assert!(row.pr_url.is_some(), "pr_url persisted");
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref()),
+            "worktree_path carried forward (not NULLed)"
+        );
+        assert_eq!(
+            row.branch_name.as_deref(),
+            Some("overmind/issue-50"),
+            "branch_name carried forward (not NULLed)"
+        );
+        assert_eq!(
+            row.stage_output_path.as_deref(),
+            Some(".overmind/stages"),
+            "stage_output_path carried forward (not NULLed)"
+        );
+        // Workpad pr_opened (AC2).
+        let wp = store.find(50).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "pr_opened");
+        assert_eq!(v["stage"], "verify");
+    }
+
+    #[tokio::test]
+    async fn open_pr_idempotent_when_pr_number_already_persisted() {
+        // Run once, then again: the SECOND run hits the D3 step-1
+        // durable short-circuit (pr_number now Some) -> AlreadyOpen, no
+        // second create. Task 4 MUTATES this in place to also assert the
+        // gh log has exactly ONE `pr create` across both runs.
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        let _first = run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("first open");
+        let second = run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("second open is idempotent");
+        assert!(
+            matches!(second, PrOutcome::AlreadyOpen { .. }),
+            "second run -> AlreadyOpen (durable short-circuit), got {second:?}"
+        );
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row.state, "pr_opened", "still pr_opened after re-run");
+    }
+
+    #[tokio::test]
+    async fn open_pr_preconditions_run_before_follow_up_classification() {
+        // Ordering (D11 before D6): a not-reviewable job with a blocking
+        // follow-up still fails the precondition FIRST (Err), it is NOT
+        // reported as BlockedByFollowUp.
+        let blocking = "{\"kind\":\"blocking\",\"title\":\"dep\",\"body\":\"x\",\"labels\":[],\"blocks_current_job\":true}";
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture(blocking).await;
+        state
+            .set_job_state("job-50", "executing", "execute", "2026-05-17T00:01:00Z")
+            .await
+            .unwrap();
+        let res = run_open_pr(&state, &store, &wt, &bin, &gh_log).await;
+        assert!(res.is_err(), "precondition fails before classification");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("reviewable"),
+            "the precondition, not the follow-up: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_missing_worktree_dir_is_an_error() {
+        // D11: claimed + reviewable but worktree_path points nowhere ->
+        // loud Err naming run-lane; no side-effect.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("s.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let mut row = job_row();
+        row.worktree_path = Some("/no/such/lane/worktree".into());
+        state.claim_job(&row).await.unwrap();
+        let res = open_pr(
+            50,
+            std::path::Path::new("/no/such/lane/worktree"),
+            "Ciscodefran/overmind",
+            "main",
+            &store,
+            &state,
+        )
+        .await;
+        assert!(res.is_err(), "missing worktree dir must fail loudly");
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(msg.contains("run-lane"), "points at run-lane: {msg}");
+    }
+
+    #[tokio::test]
+    async fn write_pr_workpad_upserts_through_the_public_workpad_seam() {
+        // The module-private write_pr_workpad mirrors the SHAPE of
+        // plan_gate::write_workpad but is built ONLY on the PUBLIC
+        // `workpad` API (WorkpadClaim + render_workpad_body +
+        // WORKPAD_HEADING + the WorkpadStore find/create/update
+        // contract) — NO plan_gate reach-in (D1: plan_gate.rs is
+        // byte-UNCHANGED). Asserts the documented exactly-one contract:
+        // find-None -> create; find-Some -> update (one comment, body
+        // changed); the body starts with WORKPAD_HEADING; and a blocked
+        // reason tuple is carried into the claim.
+        let store = FakeWorkpadStore::new();
+        let job = job_row(); // issue_number == 50
+
+        // find returned None -> create exactly one Workpad.
+        write_pr_workpad(&store, &job, WorkpadState::PrOpened, "verify", None)
+            .await
+            .expect("first write creates");
+        assert_eq!(store.comment_count(50), 1, "exactly one Workpad created");
+        let first = store.find(50).await.unwrap().unwrap();
+        assert!(
+            first.body.starts_with(WORKPAD_HEADING),
+            "the rendered body starts with WORKPAD_HEADING"
+        );
+        let v1: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&first.body).unwrap()).unwrap();
+        assert_eq!(v1["state"], "pr_opened");
+        assert_eq!(v1["stage"], "verify");
+        assert_eq!(v1["issue_number"], 50);
+        assert!(
+            v1.get("reason").is_none(),
+            "no blocked block on a clean write"
+        );
+
+        // find returned Some -> UPDATE in place (still exactly one
+        // comment, same id, body now reflects the blocked reason tuple).
+        write_pr_workpad(
+            &store,
+            &job,
+            WorkpadState::Blocked,
+            "verify",
+            Some((
+                ReasonCode::BlockingDependencyUnresolved.as_str(),
+                "a blocking follow-up request".to_string(),
+                "Resolve the blocking dependency.".to_string(),
+            )),
+        )
+        .await
+        .expect("second write updates");
+        assert_eq!(
+            store.comment_count(50),
+            1,
+            "still exactly one Workpad (updated, not duplicated)"
+        );
+        let second = store.find(50).await.unwrap().unwrap();
+        assert_eq!(
+            second.id, first.id,
+            "updated the SAME comment (exactly-one contract)"
+        );
+        assert!(second.body.starts_with(WORKPAD_HEADING));
+        let v2: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&second.body).unwrap()).unwrap();
+        assert_eq!(v2["state"], "blocked");
+        assert_eq!(v2["reason"], "blocking_dependency_unresolved");
+        assert_eq!(v2["offending"], "a blocking follow-up request");
+        assert_eq!(v2["human_action"], "Resolve the blocking dependency.");
     }
 }

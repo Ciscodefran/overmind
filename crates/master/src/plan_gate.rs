@@ -323,6 +323,217 @@ impl StageRunner for FakeStageRunner {
     }
 }
 
+use crate::state::StateStore;
+use crate::workflow::{self, RenderVars, WorkflowError};
+use crate::workpad::{
+    render_workpad_body, BlockedInfo, WorkpadClaim, WorkpadState, WorkpadStore, WORKPAD_HEADING,
+};
+
+fn now() -> String {
+    // Millis to match the crate's other RFC3339 producers
+    // (protocol.rs / submit.rs / claim.rs) so durable timestamps are
+    // uniform.
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// A short human action line for the Workpad summary on a non-proceed
+/// outcome. Derived only from the typed reason code (never from prose).
+fn human_action(g: &GateOutcome) -> String {
+    match g {
+        GateOutcome::Proceed => "Plan accepted; advancing toward Execute.".into(),
+        GateOutcome::Pending(c) => format!(
+            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+            c.as_str()
+        ),
+        GateOutcome::Blocked(c) => format!(
+            "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
+            c.as_str()
+        ),
+        GateOutcome::Failed(c) => format!(
+            "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
+            c.as_str()
+        ),
+    }
+}
+
+/// Write (find-or-update) the single Workpad with `body`. Mirrors the
+/// #45 claim upsert: update if one exists, else create — guarantees
+/// exactly one Workpad per issue.
+async fn upsert_workpad(store: &dyn WorkpadStore, issue: u64, body: &str) -> Result<String> {
+    match store.find(issue).await.context("finding Workpad")? {
+        Some(existing) => {
+            store
+                .update(issue, &existing.id, body)
+                .await
+                .context("updating Workpad")?;
+            Ok(existing.id)
+        }
+        None => {
+            let c = store
+                .create(issue, body)
+                .await
+                .context("creating Workpad")?;
+            Ok(c.id)
+        }
+    }
+}
+
+/// Render + write the Workpad for `state`/`stage`, carrying the reason
+/// code (and human action) when the outcome is not a clean proceed.
+async fn write_workpad(
+    store: &dyn WorkpadStore,
+    job: &crate::state::JobRow,
+    state: WorkpadState,
+    stage: &str,
+    reason: Option<(&str, String, String)>,
+) -> Result<()> {
+    let claim = WorkpadClaim {
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        issue_number: job.issue_number as u64,
+        state,
+        workflow_ref: job.workflow_ref.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        account: job.account.clone(),
+        lane: job.lane.clone(),
+        stage: stage.to_string(),
+        updated_at: now(),
+        blocked: reason.map(|(code, offending, action)| BlockedInfo {
+            reason: code.to_string(),
+            offending,
+            human_action: action,
+        }),
+    };
+    let body = render_workpad_body(&claim);
+    debug_assert!(body.starts_with(WORKPAD_HEADING));
+    upsert_workpad(store, job.issue_number as u64, &body).await?;
+    Ok(())
+}
+
+/// Run the Plan stage for a previously-claimed issue and apply the Plan
+/// Gate. Steps:
+/// 1. Find the claimed `JobRow` (no row → a clear `Err`; the caller
+///    maps it to a "no claimed job" exit, never a silent proceed).
+/// 2. Re-load + re-render the Workflow Manifest with `RenderVars`
+///    rebuilt faithfully from the durable `JobRow` plus the resolved
+///    repo slug + default branch the caller passes in (so the plan
+///    stage renders identically to claim time — a `{{ repo }}` template
+///    re-renders to the SAME real slug, never to an empty string).
+///    Workflow problems are infra `Err` here — #45's claim gate already
+///    validated the manifest; a regression is not a Plan-stage outcome.
+/// 3. Transition the Workpad + jobs row to `planning`.
+/// 4. Run the `plan` `RenderedStage` via the injected `StageRunner`.
+/// 5. Apply `gate_plan`; transition the Workpad + jobs row to the
+///    outcome (`planning`/proceed stays planning; else pending/blocked/
+///    failed) with the Reason Code.
+///
+/// `repo` is the GitHub slug the caller already resolved (`gh`
+/// before the runtime, mirroring `run_claim_issue`); `default_branch`
+/// is `repo_default_branch(repo_path)`. They are NOT persisted on the
+/// `JobRow`, so the caller (the `plan-issue` handler) threads them in.
+///
+/// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
+/// (no claimed job, workflow regression, gh/sqlite/io).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_plan_stage(
+    issue_number: u64,
+    repo_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    runner: &dyn StageRunner,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // 1. The claimed Lane Claim must exist (set by #45's claim-issue).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+
+    // 2. Re-load + re-render the manifest. RenderVars are rebuilt from
+    //    the durable row (the snapshot hash is the recorded one).
+    let workflow_path = repo_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = match workflow::load(&workflow_path) {
+        Ok(l) => l,
+        Err(WorkflowError::Io { path, source }) => {
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "workflow regressed since claim ({}): {}",
+                e.reason_code(),
+                e.detail()
+            ))
+        }
+    };
+    let branch_name = format!("overmind/issue-{issue_number}");
+    // Rebuild RenderVars from the durable JobRow + the caller-resolved
+    // slug/branch so the plan stage renders identically to claim time.
+    // A `{{ repo }}` plan template that #45's claim render expanded to
+    // the real slug MUST expand to that SAME slug here — an empty
+    // string would silently corrupt the rendered command, not fail.
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name,
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let plan_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "plan")
+        .with_context(|| "rendered workflow has no `plan` stage (invariant)")?;
+
+    // 3. Transition to planning (the stage is about to run).
+    state
+        .set_job_state(&job.job_id, "planning", "plan", &now())
+        .await
+        .context("advancing job to planning")?;
+    write_workpad(store, &job, WorkpadState::Planning, "plan", None).await?;
+
+    // 4. Run the plan stage via the provider-agnostic runner.
+    let output = runner
+        .run_stage("plan", plan_stage)
+        .await
+        .context("running the plan stage")?;
+
+    // 5. The gate decides — purely on status + Reason Code + the
+    //    blocking-follow-up override (never the provider).
+    let outcome = gate_plan(&output);
+    let (wp_state, job_state) = match outcome {
+        GateOutcome::Proceed => (WorkpadState::Planning, "planning"),
+        GateOutcome::Pending(_) => (WorkpadState::Pending, "pending"),
+        GateOutcome::Blocked(_) => (WorkpadState::Blocked, "blocked"),
+        GateOutcome::Failed(_) => (WorkpadState::Failed, "failed"),
+    };
+    state
+        .set_job_state(&job.job_id, job_state, "plan", &now())
+        .await
+        .with_context(|| format!("transitioning job to {job_state}"))?;
+    // `offending` carries the real diagnostic — the runner's
+    // `error.message` (which includes the fallback sentinel hint when
+    // the artifact was absent/unparseable), NOT the opaque summary.
+    let reason = outcome.reason().map(|code| {
+        let offending = output
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| output.summary.clone());
+        (code, offending, human_action(&outcome))
+    });
+    write_workpad(store, &job, wp_state, "plan", reason).await?;
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;
@@ -712,5 +923,216 @@ mod runner_tests {
             .await
             .expect("fake ok");
         assert_eq!(out, injected);
+    }
+}
+
+#[cfg(test)]
+mod orchestration_tests {
+    use super::*;
+    use crate::stage::{ReasonCode, StageError, StageId, StageOutput, StageStatus};
+    use crate::state::{JobRow, StateStore};
+    use crate::workpad::{extract_json_block, FakeWorkpadStore, WorkpadStore};
+    use std::io::Write;
+
+    const VALID_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test --workspace\"\n---\n# docs\n";
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        repo_path: std::path::PathBuf,
+        store: FakeWorkpadStore,
+        state: StateStore,
+    }
+
+    async fn fixture() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        let mut f = std::fs::File::create(repo_path.join("OVERMIND_WORKFLOW.md")).unwrap();
+        f.write_all(VALID_WF.as_bytes()).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        // Seed a claimed JobRow + a claimed Workpad (what #45 leaves).
+        let row = JobRow {
+            job_id: "job-46".into(),
+            attempt_id: "job-46-1".into(),
+            issue_number: 46,
+            state: "claimed".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(46, "## Overmind Workpad\nclaimed")
+            .await
+            .unwrap();
+        Fx {
+            _dir: dir,
+            repo_path,
+            store,
+            state,
+        }
+    }
+
+    fn injected(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Plan,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    async fn run(fx: &Fx, runner: &dyn StageRunner) -> GateOutcome {
+        // The slug/branch are what the CLI handler resolves via `gh`
+        // before the runtime; the fake workflow's templates do not
+        // reference {{ repo }}, but we still thread real values so the
+        // call site matches the production signature exactly.
+        run_plan_stage(
+            46,
+            &fx.repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            runner,
+            &fx.store,
+            &fx.state,
+        )
+        .await
+        .expect("infra ok")
+    }
+
+    async fn workpad_json(fx: &Fx) -> serde_json::Value {
+        let wp = fx.store.find(46).await.unwrap().expect("workpad");
+        serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn plannable_issue_proceeds_and_workpad_is_planning() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(StageStatus::Success, None));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Proceed);
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "planning");
+        assert_eq!(v["stage"], "plan");
+        assert!(v.get("reason").is_none(), "no reason on a clean proceed");
+        // Durable jobs row advanced to planning, still exactly one Workpad.
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "planning");
+        assert_eq!(row.stage, "plan");
+        assert_eq!(fx.store.comment_count(46), 1);
+    }
+
+    #[tokio::test]
+    async fn ambiguous_issue_is_pending_with_the_reason_code() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(
+            StageStatus::Pending,
+            Some(ReasonCode::AmbiguousRequirements),
+        ));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Pending(ReasonCode::AmbiguousRequirements));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "pending");
+        assert_eq!(v["reason"], "ambiguous_requirements");
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn oversized_policy_issue_is_blocked_with_the_reason_code() {
+        let fx = fixture().await;
+        let runner = FakeStageRunner::new(injected(
+            StageStatus::Blocked,
+            Some(ReasonCode::RepoPolicyDenied),
+        ));
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Blocked(ReasonCode::RepoPolicyDenied));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "repo_policy_denied");
+        assert!(
+            v["human_action"]
+                .as_str()
+                .unwrap()
+                .contains("repo_policy_denied")
+                || !v["human_action"].as_str().unwrap().is_empty()
+        );
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "blocked");
+    }
+
+    #[tokio::test]
+    async fn absent_artifact_is_failed_invalid_stage_output() {
+        // The real LocalStageRunner with a shell stage that writes
+        // nothing → failed/invalid_stage_output end to end.
+        let fx = fixture().await;
+        let runner = LocalStageRunner::new(fx.repo_path.clone());
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["reason"], "invalid_stage_output");
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn blocking_follow_up_forces_blocked_even_on_success() {
+        let fx = fixture().await;
+        let mut o = injected(StageStatus::Success, None);
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        let runner = FakeStageRunner::new(o);
+        let g = run(&fx, &runner).await;
+        assert_eq!(
+            g,
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+        let v = workpad_json(&fx).await;
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "blocking_dependency_unresolved");
+    }
+
+    #[tokio::test]
+    async fn no_claimed_job_is_an_error_not_a_silent_proceed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), VALID_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = FakeStageRunner::new(injected(StageStatus::Success, None));
+        // Issue 999 was never claimed → a clear Err, no Workpad, no row.
+        let res = run_plan_stage(
+            999,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(res.is_err(), "planning an unclaimed issue must fail loudly");
+        assert!(store.find(999).await.unwrap().is_none());
     }
 }

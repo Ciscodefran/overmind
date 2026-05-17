@@ -25,6 +25,12 @@ use crate::state::{RuntimeFields, StateStore};
 use crate::workflow;
 use crate::workpad::WorkpadStore;
 use anyhow::{Context, Result};
+use bollard::container::{
+    Config, CreateContainerOptions, StartContainerOptions, WaitContainerOptions,
+};
+use bollard::image::CreateImageOptions;
+use bollard::Docker;
+use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 
 /// A single-account, single-lane runtime: the worktree it owns, the
@@ -414,6 +420,103 @@ pub async fn run_lane(
     Ok(outcome)
 }
 
+/// The Ubuntu image agent-runner stages execute inside. Phase 2a is
+/// Ubuntu-only (PRD #40). An immutable-ish pinned tag; bollard's pull
+/// is a cheap manifest check when the local digest is current (mirrors
+/// the worker `DockerSpawner::ensure_image` rationale).
+pub const LANE_IMAGE: &str = "ubuntu:24.04";
+
+/// The outcome of one container run: the id (persisted as the durable
+/// `container_id`) + the exit code.
+#[derive(Debug, Clone)]
+pub struct LaneContainerOutcome {
+    pub container_id: String,
+    pub exit_code: i64,
+}
+
+/// A provider-agnostic `bollard` `ubuntu:24.04` backing for agent
+/// runners inside the lane. It depends ONLY on the stage id + a command
+/// (the StageRunner contract boundary); it NEVER branches on
+/// Claude/Codex/Gemini to decide an outcome — the gate decides the
+/// stage outcome from the artifact (#46). Implemented + opt-in-tested
+/// (`OVERMIND_DOCKER_TESTS=1`); the default lane path uses the shell
+/// `LocalStageRunner` so CI without Docker stays green. #48 wires this
+/// into the agent-runner stage; #47 only proves it spawns Ubuntu.
+pub struct LaneContainer {
+    client: Docker,
+}
+
+impl LaneContainer {
+    /// Connect to the local Docker daemon (`/var/run/docker.sock`),
+    /// mirroring the worker `DockerSpawner::connect`.
+    pub fn connect() -> Result<Self> {
+        let client =
+            Docker::connect_with_unix_defaults().context("connecting to /var/run/docker.sock")?;
+        Ok(Self { client })
+    }
+
+    async fn ensure_image(&self) -> Result<()> {
+        // Pull is a cheap manifest check when the local digest is
+        // current (LAN/local). Always attempt — mirrors the worker
+        // ensure_image rationale for mutable-ish tags.
+        let opts = CreateImageOptions {
+            from_image: LANE_IMAGE.to_string(),
+            ..Default::default()
+        };
+        let mut stream = self.client.create_image(Some(opts), None, None);
+        while let Some(chunk) = stream.next().await {
+            chunk.with_context(|| format!("pulling image {LANE_IMAGE}"))?;
+        }
+        Ok(())
+    }
+
+    /// Run `command` (as `sh -c`) inside a fresh `ubuntu:24.04`
+    /// container and wait for it to exit. `_stage_id` is reserved for
+    /// #48 tracing — it is NOT used to branch on a provider. Returns
+    /// the container id + exit code; the STAGE outcome is still the
+    /// gate's call from the artifact (#46), never decided here.
+    pub async fn run_in_ubuntu(
+        &self,
+        _stage_id: &str,
+        command: &str,
+    ) -> Result<LaneContainerOutcome> {
+        self.ensure_image().await?;
+        let config = Config::<String> {
+            image: Some(LANE_IMAGE.to_string()),
+            cmd: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                command.to_string(),
+            ]),
+            ..Default::default()
+        };
+        let created = self
+            .client
+            .create_container::<String, String>(None::<CreateContainerOptions<String>>, config)
+            .await
+            .context("creating ubuntu:24.04 lane container")?;
+        let container_id = created.id;
+        // Subscribe to wait BEFORE start so a fast exit is not missed
+        // (the documented bollard pattern, as in the worker wrapper).
+        let mut wait_stream = self
+            .client
+            .wait_container::<String>(&container_id, None::<WaitContainerOptions<String>>);
+        self.client
+            .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
+            .await
+            .context("starting lane container")?;
+        let msg = wait_stream
+            .next()
+            .await
+            .context("wait_container stream closed before a result")?
+            .context("waiting for lane container exit")?;
+        Ok(LaneContainerOutcome {
+            container_id,
+            exit_code: msg.status_code,
+        })
+    }
+}
+
 #[cfg(test)]
 mod lane_tests {
     use super::*;
@@ -786,6 +889,41 @@ mod lane_tests {
         assert!(
             !lane.worktree_path.join("junk.txt").exists(),
             "stale non-worktree dir was cleaned up"
+        );
+    }
+
+    /// Mirrors `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention
+    /// (an early `return` is a passing skip in libtest): workstations
+    /// without Docker aren't broken; CI/local with Docker exports
+    /// OVERMIND_DOCKER_TESTS=1 to opt in.
+    fn docker_or_skip() -> bool {
+        std::env::var("OVERMIND_DOCKER_TESTS").is_ok()
+    }
+
+    #[tokio::test]
+    async fn lane_container_runs_a_shell_in_ubuntu_when_docker_optin() {
+        if !docker_or_skip() {
+            eprintln!(
+                "lane_container_runs_a_shell_in_ubuntu_when_docker_optin: \
+                 skipped (set OVERMIND_DOCKER_TESTS=1 to run)"
+            );
+            return;
+        }
+        let lc = match LaneContainer::connect() {
+            Ok(lc) => lc,
+            Err(e) => {
+                eprintln!("skipped: cannot connect to docker.sock: {e:#}");
+                return;
+            }
+        };
+        let out = lc
+            .run_in_ubuntu("plan", "echo overmind-lane-ok")
+            .await
+            .expect("ubuntu:24.04 container runs the command");
+        assert_eq!(out.exit_code, 0, "the shell ran in ubuntu:24.04");
+        assert!(
+            !out.container_id.is_empty(),
+            "a real container id was returned"
         );
     }
 }

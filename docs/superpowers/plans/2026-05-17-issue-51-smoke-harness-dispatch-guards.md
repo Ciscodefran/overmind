@@ -1324,7 +1324,7 @@ The AC5 **Reconciliation State** CONTEXT term was already landed in Task 1 (the 
 
 - [ ] **Step 1: Write the AC5 reconciliation-seed assertion test**
 
-In `crates/master/src/dispatch_guard.rs`, inside `mod dispatch_guard_tests`, add this test AFTER `guard_dispatch_uses_the_most_recent_row_for_the_issue` (still inside the `mod`). It simulates the full Phase-2a write path (claim → `set_job_runtime` the 7 runtime cols → `set_job_state` advance) and asserts the durable `JobRow` carries every reconciliation-critical field, documenting the Phase-2c-seed contract inline:
+In `crates/master/src/dispatch_guard.rs`, inside `mod dispatch_guard_tests`, add this test AFTER `guard_dispatch_uses_the_most_recent_row_for_the_issue` (still inside the `mod`). It simulates the full Phase-2a write path (claim → `set_job_runtime` the 7 runtime cols → `set_job_state` advance) and asserts the durable `JobRow` carries every reconciliation-critical field, documenting the Phase-2c-seed contract inline. The claim-time row is built INLINE (struct-update over `job_row(...)`) with all 7 runtime cols explicitly `None`, to model what `claim_issue` actually persists — the shared `job_row()` helper (Task 2) sets `worktree_path`/etc. to `Some(...)` for classify_dispatch tests, so a bare `job_row("claimed", None, None)` would leave those cols `Some` and the claim-time `== None` assertion would fail:
 
 ```rust
     use crate::state::RuntimeFields;
@@ -1345,8 +1345,23 @@ In `crates/master/src/dispatch_guard.rs`, inside `mod dispatch_guard_tests`, add
         let url = format!("sqlite://{}", dir.path().join("state.db").display());
         let store = StateStore::open(&url).await.unwrap();
 
-        // 1. claim-issue: the Lane Claim row (runtime cols NULL).
-        store.claim_job(&job_row("claimed", None, None)).await.unwrap();
+        // 1. claim-issue: the Lane Claim row (runtime cols NULL). Use a
+        // bare claim-time row (worktree_path/container_id/
+        // stage_output_path/branch_name/pr_number/pr_url/
+        // last_heartbeat_at all None) to model what claim_issue actually
+        // persists — the shared job_row() helper sets worktree_path/etc.
+        // for classify_dispatch tests, so we build the claim row inline.
+        let claim_row = JobRow {
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+            ..job_row("claimed", None, None)
+        };
+        store.claim_job(&claim_row).await.unwrap();
         let claimed = store.find_job_by_issue(51).await.unwrap().unwrap();
         assert_eq!(claimed.worktree_path, None, "runtime cols NULL at claim");
 
@@ -2153,3 +2168,7 @@ Task 2 (correctly) clippy-synced `dispatch_guard.rs` to `use anyhow::Result;` (`
 ### Task 4 — AC2 running line + pre-existing summary line: latent `extract_json_block` false-fence risk ([MAJ]; plan==code synced; scope expansion controller-approved)
 
 The plan's Task-4 `render_workpad_body` embedded `BlockedInfo.reason`/`offending`/`human_action` as unescaped plain text BEFORE the ` ```json ` fence in BOTH (a) the new AC2 `running` line and (b) the pre-existing `summary` line (which renders EARLIER than the AC2 block). A `\n```json\n…\n```\n` in `human_action` would make `extract_json_block` latch a FALSE fence opening on the first ` ```json\n` it encounters — returning the injected fenced object instead of the real `WorkpadClaim` JSON, thereby corrupting the machine-parsed Workpad contract that the slice51 e2e and the #42 reconciliation seam depend on. This was not triggered by any current static `human_action` value (all are newline-free and fence-free), and the pre-existing `json_block_survives_a_fenced_snippet_in_a_string_value` test only exercised a ` ```yaml ` fence (which `extract_json_block`'s ` ```json\n ` opener never matches), so the risk was never caught. Resolution: collapse BOTH the `summary` and the AC2 `running` values to a single fence-safe line (`\n` → space) — behavior-preserving for all current static strings, also satisfies D4's deterministic-single-line-greppable requirement, and net-CLOSES the pre-existing latent risk; +1 regression test (`ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence` — injects a ` ```json ` fence + newlines into `human_action`, asserts `extract_json_block` still returns the REAL `WorkpadClaim` JSON with `state=="blocked"` and no injected object, and all five AC2 labels stay single-line); +1 clarifying comment (`// Pending = waiting for a human decision: can keep waiting AND human input required.` above the `Pending` assert in `human_intervention_for_is_exhaustive_over_the_closed_8`). The `summary`-line flattening is a deliberate, controller-approved minimal scope expansion beyond the literal AC2 block — same defect class, same file, zero struct/helper/JSON/enum/gate change — because the contract-soundness the slice51 e2e and the new AC2 test require is unsatisfiable without it. No residual #42 deferral for THIS specific risk (broader Workpad-vs-DB reconciliation remains #42 as before). Caught by the Task-4 code-quality review; committed `087e7e3`; no locked decision weakened (D4/D8 intact: still one `WorkpadClaim` field, no new `WorkpadState`/`ReasonCode`, no migration, gate logic byte-unchanged); cumulative re-synced to `480 passed, 1 ignored` (Task-4 +7, not +6).
+
+### Task 5 — AC5 claim-time-row construction: shared `job_row()` helper sets runtime cols `Some`, causing the claim-time `== None` assertion to fail (plan==code synced)
+
+The plan's Task-5 verbatim AC5 test constructed the claim-time row as `store.claim_job(&job_row("claimed", None, None))` and then asserted `claimed.worktree_path == None` ("runtime cols NULL at claim"). However, the shared Task-2 `job_row()` helper (committed in `dispatch_guard.rs`) sets `worktree_path: Some("/tmp/overmind-lanes-abc/issue-51".into())` and the other 6 runtime cols to `Some(...)` — those are the values `claim_job` persists verbatim, so the post-claim `find_job_by_issue` row has `worktree_path` non-NULL, and the `== None` assertion fails. The implementer applied the minimal zero-behavior fix: build the claim-time row INLINE with all 7 runtime cols (`worktree_path`, `container_id`, `stage_output_path`, `branch_name`, `pr_number`, `pr_url`, `last_heartbeat_at`) explicitly `None` via struct-update over `job_row("claimed", None, None)` — this models what `claim_issue` actually persists at claim time (NULL runtime cols), preserving the assertion's semantic intent exactly. Zero behavior/semantic change: the AC5 assertion (the post-pipeline durable `JobRow` IS the Phase-2c reconciliation seed, carrying every reconciliation-critical field after the full claim→runtime-persist→state-advance pipeline) is preserved byte-for-byte; only the claim-time row construction changes. No production/struct/enum/migration/#42/Phase-2c change; test-construction-only. Caught by the Task-5 implementer; committed `f31eae3`; cumulative `480 passed, 1 ignored` unchanged; no locked decision weakened (D3/D7/D8 intact — still assert+document the existing `JobRow`, no migration/new type).

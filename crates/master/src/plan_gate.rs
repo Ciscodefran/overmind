@@ -57,13 +57,16 @@ impl GateOutcome {
     }
 }
 
-/// Pure Plan Gate: map a parsed Stage Output to a `GateOutcome`. No
-/// I/O. The only decision authority for the Plan stage.
+/// Pure Stage Gate: map a parsed Stage Output to a `GateOutcome`. No
+/// I/O. The only decision authority for a stage. `expected` is the
+/// stage id this artifact must carry (Rule 1) — the ONLY thing that
+/// varies between the Plan and Execute gates; Rules 2–5 are identical.
 ///
 /// Rules (fail closed):
-/// 1. The artifact must be a Plan artifact (`stage == plan`); else
-///    `Failed(invalid_stage_output)` — a misrouted Execute/Verify
-///    artifact is never silently accepted.
+/// 1. The artifact must be for `expected` (`stage == expected`); else
+///    `Failed(invalid_stage_output)` — a misrouted artifact (e.g. a
+///    Plan artifact fed to the Execute gate, or vice versa) is never
+///    silently accepted.
 /// 2. A `blocking` follow-up OR any `blocks_current_job` follow-up
 ///    forces `Blocked(blocking_dependency_unresolved)` regardless of
 ///    `status` — a blocking dependency is unresolved by definition.
@@ -73,9 +76,10 @@ impl GateOutcome {
 /// 5. `failed` requires `error` present; its code is reported as-is.
 ///
 /// Any contract violation → `Failed(invalid_stage_output)`.
-pub fn gate_plan(o: &StageOutput) -> GateOutcome {
-    // Rule 1: id-based validation (never provider-based).
-    if o.stage != StageId::Plan {
+pub fn gate_stage(expected: StageId, o: &StageOutput) -> GateOutcome {
+    // Rule 1: id-based validation (never provider-based). The ONLY
+    // stage-specific rule — parameterized by `expected`.
+    if o.stage != expected {
         return GateOutcome::Failed(ReasonCode::InvalidStageOutput);
     }
     // Rule 2: a blocking follow-up overrides everything.
@@ -110,6 +114,23 @@ pub fn gate_plan(o: &StageOutput) -> GateOutcome {
             None => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
         },
     }
+}
+
+/// The Plan Gate: `gate_stage` specialized to the `plan` stage. A thin
+/// behaviour-preserving wrapper — every existing #46 `gate_tests` and
+/// `run_plan_stage` call site is byte-for-byte identical in behaviour
+/// (D1). The Plan stage's only decision authority.
+pub fn gate_plan(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Plan, o)
+}
+
+/// The Execute Gate: `gate_stage` specialized to the `execute` stage
+/// (D1, Issue #48). Same Rules 2–5 as the Plan Gate; Rule 1 requires
+/// the artifact to be `stage: "execute"`. The Execute stage's only
+/// decision authority — never the runner provider, never the container
+/// exit code.
+pub fn gate_execute(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Execute, o)
 }
 
 use crate::workflow::{RenderedStage, Runner};
@@ -376,21 +397,49 @@ fn now() -> String {
 
 /// A short human action line for the Workpad summary on a non-proceed
 /// outcome. Derived only from the typed reason code (never from prose).
-fn human_action(g: &GateOutcome) -> String {
+/// `stage` is the stage id string ("plan", "execute", …) used to
+/// parameterize the Failed arm's log reference. The Proceed arm for
+/// `stage=="plan"` is byte-identical to the original string (preserving
+/// the existing green `orchestration_tests`).
+fn human_action(g: &GateOutcome, stage: &str) -> String {
     match g {
-        GateOutcome::Proceed => "Plan accepted; advancing toward Execute.".into(),
-        GateOutcome::Pending(c) => format!(
-            "Human decision required (reason `{}`): resolve and re-run the plan stage.",
-            c.as_str()
-        ),
+        GateOutcome::Proceed => {
+            if stage == "plan" {
+                "Plan accepted; advancing toward Execute.".to_string()
+            } else {
+                format!("{stage} stage accepted; advancing.")
+            }
+        }
+        GateOutcome::Pending(c) => {
+            if stage == "plan" {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the plan stage.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "Human decision required (reason `{}`): resolve and re-run the {stage} stage.",
+                    c.as_str()
+                )
+            }
+        }
         GateOutcome::Blocked(c) => format!(
             "Blocked (reason `{}`): resolve the blocking condition before this issue can proceed.",
             c.as_str()
         ),
-        GateOutcome::Failed(c) => format!(
-            "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
-            c.as_str()
-        ),
+        GateOutcome::Failed(c) => {
+            if stage == "plan" {
+                format!(
+                    "Plan stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/plan.log.",
+                    c.as_str()
+                )
+            } else {
+                format!(
+                    "{stage} stage produced no valid Stage Output (reason `{}`): inspect .overmind/logs/{stage}.log.",
+                    c.as_str()
+                )
+            }
+        }
     }
 }
 
@@ -565,11 +614,294 @@ pub async fn run_plan_stage(
             .as_ref()
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
-        (code, offending, human_action(&outcome))
+        (code, offending, human_action(&outcome, "plan"))
     });
     write_workpad(store, &job, wp_state, "plan", reason).await?;
 
     Ok(outcome)
+}
+
+/// Run the Execute stage for a previously-claimed issue whose lane
+/// worktree already exists, and apply the Execute Gate. Mirrors
+/// `run_plan_stage`'s 6 steps; the differences are all D4-mandated:
+///
+/// - The lane worktree MUST already exist: the durable `JobRow`'s
+///   `worktree_path` must be set by a prior `run-lane`. Absence is a
+///   loud `Err` (the caller maps it to a "run `run-lane` first" exit 2),
+///   never a silent proceed — mirrors `run_plan_stage` requiring a
+///   claimed job. `worktree_path` IS the `repo_path` analogue (the
+///   worktree holds the committed `OVERMIND_WORKFLOW.md`, exactly as
+///   `run-lane` ran the plan stage with the worktree as `repo_path`).
+/// - The `execute` `RenderedStage` is found by id (`.find(|s| s.id ==
+///   "execute")`) — the stage count is never hard-coded.
+/// - The Workpad + jobs row transition to `executing` BEFORE the runner.
+/// - `gate_execute` (= `gate_stage(StageId::Execute, …)`) decides the
+///   outcome from the artifact's `status` + Reason Code only.
+/// - `GateOutcome::workpad_state()` is plan-specific (`Proceed →
+///   "planning"`), so `Proceed` is mapped to `WorkpadState::Executing`
+///   / `"executing"` EXPLICITLY here; Pending/Blocked/Failed map to
+///   their own states. `workpad_state()` itself is NOT changed.
+///
+/// #48 produces DRAFT artifacts only — it runs NO `git commit`/`push`/
+/// `gh pr create`. Writing the pr drafts + `execute.json` is the stage
+/// command's / agent's job (D3); this function never writes them.
+///
+/// `repo`/`default_branch` are the caller-resolved gh values (mirrors
+/// `run_plan_stage`); they are threaded into `RenderVars` so a
+/// `{{ repo }}` execute template re-renders to the SAME real slug.
+///
+/// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
+/// (no claimed job, no lane worktree, workflow regression, gh/sqlite/
+/// io).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_execute_stage(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    runner: &dyn StageRunner,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // 1. The claimed Lane Claim must exist (set by #45's claim-issue).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+
+    // 1b. D4 precondition: the lane worktree must already exist (a prior
+    //     `run-lane` persisted it). Absence is a loud Err BEFORE any
+    //     state mutation — never a silent proceed.
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+
+    // 2. Re-load + re-render the manifest from the worktree (it holds
+    //    the committed OVERMIND_WORKFLOW.md). RenderVars are rebuilt
+    //    from the durable row + the caller-resolved slug/branch so the
+    //    execute stage renders identically to claim time.
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = match workflow::load(&workflow_path) {
+        Ok(l) => l,
+        Err(WorkflowError::Io { path, source }) => {
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "workflow regressed since claim ({}): {}",
+                e.reason_code(),
+                e.detail()
+            ))
+        }
+    };
+    // The durable `JobRow.branch_name` (persisted by #45/#47 `run-lane`)
+    // is the source of truth; fall back to the canonical format only if
+    // it was never persisted, so the execute stage renders against the
+    // ACTUAL lane branch, not a reconstructed guess.
+    let branch_name = job
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name,
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let execute_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "execute")
+        .with_context(|| "rendered workflow has no `execute` stage (invariant)")?;
+
+    // 3. Transition to executing (the stage is about to run).
+    state
+        .set_job_state(&job.job_id, "executing", "execute", &now())
+        .await
+        .context("advancing job to executing")?;
+    write_workpad(store, &job, WorkpadState::Executing, "execute", None).await?;
+
+    // 4. Run the execute stage via the provider-agnostic runner. For a
+    //    shell stage the command writes the pr drafts + execute.json;
+    //    for an agent runner the runner reads execute.json (the
+    //    LaneContainer spawn is wired in by the execute-issue handler /
+    //    Task 5 — the gate still decides from the artifact).
+    let output = runner
+        .run_stage("execute", execute_stage)
+        .await
+        .context("running the execute stage")?;
+
+    // 5. The gate decides — purely on status + Reason Code + the
+    //    blocking-follow-up override (never the provider/exit code).
+    let outcome = gate_execute(&output);
+    // D4: Proceed is execute-specific -> Executing (NOT the plan-gate's
+    // hard-coded "planning"); Pending/Blocked/Failed map to their own
+    // states. `GateOutcome::workpad_state()` is left unchanged.
+    let (wp_state, job_state) = match outcome {
+        GateOutcome::Proceed => (WorkpadState::Executing, "executing"),
+        GateOutcome::Pending(_) => (WorkpadState::Pending, "pending"),
+        GateOutcome::Blocked(_) => (WorkpadState::Blocked, "blocked"),
+        GateOutcome::Failed(_) => (WorkpadState::Failed, "failed"),
+    };
+    state
+        .set_job_state(&job.job_id, job_state, "execute", &now())
+        .await
+        .with_context(|| format!("transitioning job to {job_state}"))?;
+    let reason = outcome.reason().map(|code| {
+        let offending = output
+            .error
+            .as_ref()
+            .map(|e| e.message.clone())
+            .unwrap_or_else(|| output.summary.clone());
+        (code, offending, human_action(&outcome, "execute"))
+    });
+    write_workpad(store, &job, wp_state, "execute", reason).await?;
+
+    Ok(outcome)
+}
+
+/// Run the Execute stage choosing the runner from the stage's declared
+/// Runner (D5). A shell execute stage runs via #46's LocalStageRunner in
+/// the worktree (the command writes the pr drafts + execute.json —
+/// UNCHANGED #46 behaviour). An agent runner (claude/codex/gemini) spawns
+/// #47's real ubuntu:24.04 LaneContainer (run_in_ubuntu("execute",
+/// rendered_command)) which produces those artifacts; then the SAME
+/// LocalStageRunner agent arm only READS execute.json (the
+/// #46-documented boundary) and the gate decides the outcome from the
+/// artifact — NEVER from the provider or the container exit code.
+///
+/// On the agent path the resulting `container_id` is persisted via a
+/// FULL `set_job_runtime` rebuilt from the durable `JobRow`: the
+/// #47-persisted `worktree_path`/`branch_name`/`stage_output_path`/
+/// `pr_number`/`pr_url` are carried forward unchanged and
+/// `last_heartbeat_at` is refreshed to `now()`; only `container_id`
+/// is added. `set_job_runtime` is a full overwrite, so a partial
+/// would NULL the lane's fields; we rebuild the complete set.
+/// On the shell path no container is spawned and `container_id` stays
+/// whatever it was (NULL after #47).
+///
+/// This is the `execute-issue` handler's entry point. It does NOT run
+/// any git operation (D3: #48 is draft-only).
+pub async fn run_execute_via_container(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // Resolve the claimed job + the lane worktree precondition + the
+    // execute stage's declared runner up front (loud Err on absence —
+    // mirrors run_execute_stage; no premature state mutation).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = workflow::load(&workflow_path)
+        .map_err(|e| anyhow::anyhow!("loading workflow for execute: {}", e.detail()))?;
+    let artifact_dir = loaded.manifest.artifact_dir_resolved().to_string();
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        // Durable JobRow.branch_name is the source of truth (see
+        // run_execute_stage); reconstruct only if it was never persisted.
+        branch_name: job
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| format!("overmind/issue-{issue_number}")),
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let exec_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "execute")
+        .with_context(|| "rendered workflow has no `execute` stage (invariant)")?;
+
+    // D5: for an agent runner, spawn #47's LaneContainer to actually
+    // produce the artifacts inside ubuntu:24.04, persist the
+    // container_id FULL (rebuilt from the JobRow), THEN run the standard
+    // run_execute_stage whose agent arm only READS execute.json (the
+    // gate still decides from the artifact). For a shell runner there is
+    // no container — run_execute_stage runs the command directly.
+    if matches!(
+        exec_stage.runner,
+        Runner::Claude | Runner::Codex | Runner::Gemini
+    ) {
+        let command = exec_stage.rendered.clone().unwrap_or_default();
+        // `_stage_id` is for tracing only — NEVER a provider branch for
+        // the OUTCOME (D5). The container runs the agent's rendered
+        // command in the worktree-equivalent; in production the
+        // worktree is bind-mounted (Phase 2c) — Phase 2a proves the
+        // wiring + the durable container_id.
+        let lc = crate::lane::LaneContainer::connect()
+            .context("connecting to Docker for the execute LaneContainer")?;
+        let run = lc
+            .run_in_ubuntu("execute", &command)
+            .await
+            .context("spawning the execute LaneContainer")?;
+        // FULL set_job_runtime rebuilt from the durable JobRow: the #47
+        // fields are carried forward UNCHANGED, only container_id is
+        // added. A partial would NULL worktree_path/branch_name etc.
+        let rt = crate::state::RuntimeFields {
+            worktree_path: job.worktree_path.clone(),
+            container_id: Some(run.container_id.clone()),
+            stage_output_path: job.stage_output_path.clone(),
+            branch_name: job.branch_name.clone(),
+            pr_number: job.pr_number.clone(),
+            pr_url: job.pr_url.clone(),
+            last_heartbeat_at: Some(now()),
+        };
+        state
+            .set_job_runtime(&job.job_id, &rt)
+            .await
+            .context("persisting the execute container_id (full RuntimeFields)")?;
+    }
+
+    // Either way the SAME run_execute_stage applies (its shell arm runs
+    // the command; its agent arm only READS execute.json — the
+    // #46-documented LocalStageRunner boundary). The gate decides the
+    // outcome from execute.json, never the provider/exit code.
+    let runner = LocalStageRunner::with_artifact_dir(worktree_path.to_path_buf(), &artifact_dir);
+    run_execute_stage(
+        issue_number,
+        worktree_path,
+        repo,
+        default_branch,
+        &runner,
+        store,
+        state,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -741,6 +1073,110 @@ mod gate_tests {
         assert_eq!(
             GateOutcome::Failed(ReasonCode::InvalidStageOutput).reason(),
             Some("invalid_stage_output")
+        );
+    }
+
+    fn out_exec(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Execute,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn gate_execute_proceeds_on_success_with_execute_stage() {
+        let g = gate_execute(&out_exec(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn gate_execute_rejects_a_plan_artifact_as_invalid_stage_output() {
+        // A misrouted plan artifact fed to the execute gate is a hard
+        // failure (Rule 1 with expected = Execute), never silently
+        // accepted — the mirror of gate_plan rejecting an execute
+        // artifact.
+        let g = gate_execute(&out(StageStatus::Success, None)); // out() is StageId::Plan
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_execute_pending_blocked_failed_carry_their_codes() {
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Pending,
+                Some(ReasonCode::AmbiguousRequirements)
+            )),
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements)
+        );
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Blocked,
+                Some(ReasonCode::RepoPolicyDenied)
+            )),
+            GateOutcome::Blocked(ReasonCode::RepoPolicyDenied)
+        );
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Failed,
+                Some(ReasonCode::InvalidStageOutput)
+            )),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    #[test]
+    fn gate_execute_blocking_follow_up_forces_blocked_even_on_success() {
+        let mut o = out_exec(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_execute(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn gate_plan_still_rejects_an_execute_artifact_unchanged() {
+        // Regression pin for D1: the wrapper preserves gate_plan's
+        // behaviour exactly — a misrouted execute artifact fed to
+        // gate_plan is STILL Failed(invalid_stage_output).
+        let g = gate_plan(&out_exec(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_stage_is_id_parameterized_for_both_stages() {
+        // The generalized core: a plan artifact gates clean for
+        // expected=Plan and fails for expected=Execute; symmetric for an
+        // execute artifact. Rules 2-5 are identical for both.
+        let plan_art = out(StageStatus::Success, None);
+        let exec_art = out_exec(StageStatus::Success, None);
+        assert_eq!(gate_stage(StageId::Plan, &plan_art), GateOutcome::Proceed);
+        assert_eq!(
+            gate_stage(StageId::Execute, &plan_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Execute, &exec_art),
+            GateOutcome::Proceed
+        );
+        assert_eq!(
+            gate_stage(StageId::Plan, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
         );
     }
 }
@@ -1229,5 +1665,509 @@ mod orchestration_tests {
         .await;
         assert!(res.is_err(), "planning an unclaimed issue must fail loudly");
         assert!(store.find(999).await.unwrap().is_none());
+    }
+
+    /// A shell `execute` stage that modifies a tracked file AND writes
+    /// the three PR drafts + a schema-valid execute.json under
+    /// `.overmind/`. This is the provider-agnostic stand-in for what an
+    /// agent does in the container (D3/D5): the COMMAND owns writing the
+    /// artifacts; run_execute_stage/the runner never write them.
+    const EXEC_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages .overmind/pr && echo changed > tracked.txt && printf 'T' > .overmind/pr/title.md && printf 'B' > .overmind/pr/body.md && printf 'C' > .overmind/pr/commit_message.md && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"impl done\\\",\\\"evidence\\\":[\\\"changed-files: tracked.txt\\\",\\\"risk-notes: none\\\"],\\\"next_action\\\":\\\"open PR\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+
+    /// Seed a claimed job whose worktree_path is already set (what a
+    /// prior run-lane persists) plus a claimed Workpad, in `repo_path`
+    /// (which doubles as the lane worktree for the test). EXEC_WF is the
+    /// committed manifest. Returns (state, store, repo_path tempdir).
+    async fn exec_fixture() -> (StateStore, FakeWorkpadStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "orig\n").unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            // A prior run-lane persisted these (D4 precondition).
+            worktree_path: Some(repo_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-48".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(48, "## Overmind Workpad\nplanning")
+            .await
+            .unwrap();
+        (state, store, dir)
+    }
+
+    #[tokio::test]
+    async fn execute_stage_proceeds_and_workpad_is_executing() {
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        // Workpad is `executing` (NOT `planning` — Proceed maps to
+        // Executing explicitly in run_execute_stage's caller-side map).
+        let wp = store.find(48).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "executing");
+        assert_eq!(v["stage"], "execute");
+        assert!(v.get("reason").is_none(), "no reason on a clean proceed");
+        // Durable jobs row advanced to executing on the execute stage.
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "executing");
+        assert_eq!(row.stage, "execute");
+        // The execute stage modified a TRACKED file + wrote the 3 PR
+        // drafts + execute.json (the COMMAND's job, D3).
+        assert_eq!(
+            std::fs::read_to_string(wt.join("tracked.txt")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/title.md")).unwrap(),
+            "T"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/body.md")).unwrap(),
+            "B"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".overmind/pr/commit_message.md")).unwrap(),
+            "C"
+        );
+        assert!(wt.join(".overmind/stages/execute.json").is_file());
+        // container_id stays None on the shell path (D5).
+        assert_eq!(row.container_id, None);
+    }
+
+    #[tokio::test]
+    async fn execute_stage_requires_a_prior_run_lane_worktree() {
+        // D4 precondition: a claimed job whose worktree_path is NULL
+        // (run-lane never ran) -> loud Err, no executing transition.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: None, // run-lane NOT run
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_execute_stage(
+            48,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "execute without a prior run-lane worktree must fail loudly"
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("run-lane") || msg.contains("worktree"),
+            "error must point at the missing lane worktree: {msg}"
+        );
+        // No executing transition happened (the precondition is checked
+        // BEFORE any state mutation).
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "planning", "no premature transition");
+    }
+
+    #[tokio::test]
+    async fn execute_stage_no_claimed_job_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_execute_stage(
+            777,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "executing an unclaimed issue must fail loudly"
+        );
+        assert!(store.find(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_stage_missing_execute_json_is_failed_no_pr_side_effects() {
+        // D3 negative: the execute command writes NOTHING (no
+        // execute.json, no pr drafts). The gate fails closed
+        // (Failed/invalid_stage_output); the Workpad/job are `failed`;
+        // NO pr drafts exist; #48 ran no git ops.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // Overwrite the manifest with an execute stage that does nothing.
+        let noop_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), noop_wf).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok (a missing artifact is a gate Failed, not an Err)");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        let wp = store.find(48).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["reason"], "invalid_stage_output");
+        // NO PR side-effects: the pr/ drafts were never written and no
+        // git commit/branch happened (#48 writes no git state).
+        assert!(!wt.join(".overmind/pr/title.md").exists());
+        assert!(!wt.join(".overmind/pr/body.md").exists());
+        assert!(!wt.join(".overmind/pr/commit_message.md").exists());
+        assert!(!wt.join(".overmind/stages/execute.json").exists());
+    }
+
+    #[tokio::test]
+    async fn execute_json_is_schema_validated_via_reused_parse_stage_output() {
+        // AC5: master schema-validates execute.json before advancing.
+        // The reused read_artifact -> parse_stage_output is the single
+        // validator. A syntactically-broken execute.json (extra unknown
+        // top-level key) must gate Failed/invalid_stage_output even
+        // though the file exists and the command exited 0.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // execute command writes an execute.json with an UNKNOWN extra
+        // field -> parse_stage_output (deny_unknown_fields) rejects it.
+        let bad_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"x\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null,\\\"sneaky\\\":1}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), bad_wf).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(
+            g,
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput),
+            "an unknown top-level key is rejected by the reused parse_stage_output"
+        );
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn execute_stage_misrouted_plan_artifact_is_failed() {
+        // The execute command writes a VALID StageOutput but with
+        // stage:"plan" -> gate_execute Rule 1 (expected=Execute) rejects
+        // it as invalid_stage_output. No PR proceed on a misrouted
+        // artifact.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let wrong = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages && printf '%s' '{\\\"stage\\\":\\\"plan\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"x\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), wrong).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[tokio::test]
+    async fn execute_stage_carries_changed_files_and_risk_in_evidence_no_schema_change() {
+        // AC3 / D1: changed-files + risk-notes ride in the EXISTING
+        // evidence[] strings (and the opaque workpad_update) — NO
+        // StageOutput schema change. The proceed path's parsed output
+        // round-trips them through the reused parser.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        // Re-parse the persisted execute.json with the SAME public
+        // parser the gate path uses (AC5 single validator) and assert
+        // the changed-files/risk-notes evidence survived round-trip.
+        let txt = std::fs::read_to_string(wt.join(".overmind/stages/execute.json")).unwrap();
+        let parsed = crate::stage::parse_stage_output(&txt).expect("schema-valid");
+        assert_eq!(parsed.stage, crate::stage::StageId::Execute);
+        assert!(parsed
+            .evidence
+            .iter()
+            .any(|e| e.contains("changed-files: tracked.txt")));
+        assert!(parsed.evidence.iter().any(|e| e.contains("risk-notes")));
+    }
+
+    #[tokio::test]
+    async fn execute_artifact_dir_stays_git_excluded_tracked_change_visible() {
+        // D3: the pr drafts + execute.json live under the #47-excluded
+        // .overmind/ tree and never appear in `git status`; the tracked
+        // file the execute stage modified DOES. Build a real git repo +
+        // worktree so the #47 per-worktree exclude is in effect.
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+            assert!(st.success(), "git {a:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        // Create the lane worktree + #47 exclude exactly as run-lane
+        // would, reusing the merged lane helpers.
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 48, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-48".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(48, "## Overmind Workpad\nplanning")
+            .await
+            .unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(lane.worktree_path.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &lane.worktree_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        let porcelain = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&lane.worktree_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string();
+        // The .overmind/ tree (pr drafts + execute.json) is excluded.
+        assert!(
+            !porcelain.contains(".overmind"),
+            "artifact dir must stay git-excluded (status clean for it): {porcelain:?}"
+        );
+        // The tracked file the execute stage modified IS visible.
+        assert!(
+            porcelain.contains("tracked.txt"),
+            "the tracked-file modification must show in git status: {porcelain:?}"
+        );
+        // The drafts really exist on disk (just git-excluded).
+        assert!(lane.worktree_path.join(".overmind/pr/title.md").is_file());
+        assert!(lane.worktree_path.join(".overmind/pr/body.md").is_file());
+        assert!(lane
+            .worktree_path
+            .join(".overmind/pr/commit_message.md")
+            .is_file());
+        assert!(lane
+            .worktree_path
+            .join(".overmind/stages/execute.json")
+            .is_file());
+    }
+
+    /// Mirrors #47's `lane_tests::docker_or_skip` / `docker.rs`'s
+    /// `OVERMIND_DOCKER_TESTS` env-gate convention (an early `return` is
+    /// a passing libtest skip): CI/local without Docker stays green; opt
+    /// in with OVERMIND_DOCKER_TESTS=1.
+    fn docker_or_skip() -> bool {
+        std::env::var("OVERMIND_DOCKER_TESTS").is_ok()
+    }
+
+    #[tokio::test]
+    async fn execute_via_lane_container_persists_container_id_when_docker_optin() {
+        if !docker_or_skip() {
+            eprintln!(
+                "execute_via_lane_container_persists_container_id_when_docker_optin: \
+                 skipped (set OVERMIND_DOCKER_TESTS=1 to run)"
+            );
+            return;
+        }
+        // The execute stage's agent command, run inside ubuntu:24.04 via
+        // #47's LaneContainer. Phase 2a: the ubuntu:24.04 lane container
+        // has auto_remove=true and NO host bind mount (that is Phase 2c).
+        // The agent command's execute.json never reaches the host worktree,
+        // so the gate Fails closed (invalid_stage_output). This test pins
+        // the container_id wiring + the honest fail-closed outcome — NOT
+        // a green pipeline.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // An "agent" runner stage whose rendered command an agent would
+        // run; here we run it via LaneContainer (the D5 seam). EXEC_WF's
+        // execute stage is `shell`; override with a `claude` runner +
+        // the same artifact-producing command so run_execute_via_container
+        // takes the agent arm.
+        let agent_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"mkdir -p .overmind/stages .overmind/pr && echo changed > tracked.txt && printf 'T' > .overmind/pr/title.md && printf 'B' > .overmind/pr/body.md && printf 'C' > .overmind/pr/commit_message.md && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"done\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}'\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), agent_wf).unwrap();
+        let g = run_execute_via_container(48, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("LaneContainer execute infra ok");
+        // Phase 2a: the ubuntu:24.04 lane container has auto_remove=true and NO host bind mount (that is Phase 2c). The agent command's execute.json never reaches the host worktree, so the gate Fails closed (invalid_stage_output). This test pins the container_id wiring + the honest fail-closed outcome — NOT a green pipeline.
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        // The container_id was persisted FULL (rebuilt from the JobRow:
+        // worktree_path/branch_name/stage_output_path preserved, NOT
+        // cleared to NULL — set_job_runtime is a full overwrite).
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert!(
+            row.container_id
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "container_id persisted from the LaneContainer run"
+        );
+        assert!(
+            row.worktree_path.is_some(),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
+        );
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref()),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
+        );
+        assert_eq!(row.branch_name.as_deref(), Some("overmind/issue-48"));
+    }
+
+    #[tokio::test]
+    async fn shell_execute_path_persists_no_container_id() {
+        // D5: the shell path is unaffected by the agent wiring —
+        // container_id stays None (re-pin of the Task-3 assertion at the
+        // run_execute_via_container boundary).
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let g = run_execute_via_container(48, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(
+            row.container_id, None,
+            "the shell execute path spawns no container"
+        );
+        // The rebuilt RuntimeFields preserved the #47-persisted fields.
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(row.stage_output_path.as_deref(), Some(".overmind/stages"));
     }
 }

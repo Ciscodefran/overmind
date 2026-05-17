@@ -104,6 +104,18 @@ _Avoid_: artifact path, .overmind constant, output root
 The master's durable row for a job's runtime: the existing **Lane Claim** columns plus the seven runtime fields `worktree_path`, `container_id`, `stage_output_path`, `branch_name`, `pr_number`, `pr_url`, `last_heartbeat_at`. Persists all twelve PRD-listed fields for Phase 2c recovery (Phase 2a only writes the record; it does not auto-recover from it).
 _Avoid_: lane state, job cache, recovery blob, runtime struct
 
+**Execute Stage**:
+The Phase 2a **Stage** that runs *after* the **Plan Gate** proceeds, inside the same single-account **Lane** worktree the **Plan Stage** ran in. It modifies tracked files (and runs implementation-local checks when applicable), then writes the **PR Draft Artifacts** and a schema-valid `execute.json` **Stage Output** (`stage: "execute"`). It NEVER creates the PR or runs `git commit`/`git push` — that is the master-owned PR lifecycle (#50). The reused, generalized **Execute Gate** decides its outcome from `status` + the **Reason Code** only, never the runner provider or the container exit code.
+_Avoid_: execute step, code-gen phase, build stage, commit stage
+
+**PR Draft Artifacts**:
+The three text files the **Execute Stage** writes under the **Artifact Dir**'s `pr/` directory: `title.md` (the PR title), `body.md` (the PR body), and `commit_message.md` (the draft commit message — a TEXT artifact, NOT a `git commit`). They are drafts only; #50 reads them and performs the actual `git add`/`commit`/`push` + `gh pr create`. They live inside the git-excluded **Artifact Tree** and are never committed by #48.
+_Avoid_: the PR, the commit, pr metadata, git draft
+
+**Execute Gate**:
+The generalized **Plan Gate**: `gate_stage(expected, output)` validates that a **Stage Output**'s `stage` equals the expected id (Rule 1, parameterized) and applies the same Rules 2–5 the **Plan Gate** always did. `gate_plan` is now the thin `gate_stage(Plan, …)` wrapper (behaviour unchanged) and `gate_execute` is `gate_stage(Execute, …)`. The gate is the only outcome authority for the **Execute Stage**; it derives the transition only from `status` + the **Reason Code**, never the provider, the prose, or the container exit code.
+_Avoid_: execute checker, second gate, verdict parser v2
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -127,6 +139,9 @@ _Avoid_: lane state, job cache, recovery blob, runtime struct
 - The master runs the Plan **Stage** inside a single-account **Lane** that owns a git **worktree**, the resolved **Artifact Dir**, and the **Runtime Durable Record**; the lane reuses the provider-agnostic **Stage Runner** + **Plan Gate** unchanged, passing the worktree as the working directory — it never reimplements the gate and never branches on the runner provider.
 - The **Lane** scaffolds the **Artifact Tree** (`issue.json`, `workflow.json`, empty `stages/`,`logs/`,`pr/`), git-excludes the **Artifact Dir** via a genuinely per-worktree `core.excludesFile` (`extensions.worktreeConfig` + `git config --worktree` → a per-worktree `<gitdir>/overmind-exclude` file; never the shared `.git/info/exclude` — which git commondir-redirects for linked worktrees — never the tracked `.gitignore`), and persists the **Runtime Durable Record** before the stage runs. Execute/Verify/PR artifact contents are later slices (#48/#49/#50).
 - A real Ubuntu (`ubuntu:24.04`) container backs agent runners inside the **Lane** (implemented + opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`); the default tests and the slice47 smoke prove the lane pipeline with a provider-agnostic shell stage, mirroring #46.
+- After the **Plan Gate** proceeds, the master runs the **Execute Stage** inside the SAME single-account **Lane** worktree (the persisted `worktree_path` from a prior `run-lane`; absence is a loud operator error, never a silent proceed). The Execute Stage modifies tracked files and writes the **PR Draft Artifacts** + a schema-valid `execute.json`; the reused generalized **Execute Gate** (`gate_stage`/`gate_execute`) transitions the **Overmind Workpad** to `executing` and then to the gate outcome, deriving the transition only from `status` + the **Reason Code** — never the runner provider, the prose, or the container exit code.
+- #48 produces DRAFT artifacts only: it NEVER runs `git commit`/`git push`/`gh pr create`. The actual PR lifecycle (reading the **PR Draft Artifacts** + `branch_name` and doing `git add`/`commit`/`push` + `gh pr create`) is the master-owned later slice (#50). Verify (#49) and the duplicate-dispatch guard (#51) are also later slices; the **Execute Stage** never hard-codes the stage count (it finds `execute` by id, exactly as the lane finds `plan`).
+- For agent runners (`claude`/`codex`/`gemini`) the **Execute Stage** spawns #47's real `ubuntu:24.04` **Lane** container (`LaneContainer::run_in_ubuntu`), persisting the resulting container id in the **Runtime Durable Record** (a full `set_job_runtime` rebuilt from the durable row); the gate still decides the outcome from `execute.json`, never from the provider or the container exit code. The default tests + the slice48 smoke prove the pipeline with a provider-agnostic shell `execute` stage (the container path is opt-in-tested behind `OVERMIND_DOCKER_TESTS=1`, mirroring #47).
 
 ## Example Dialogue
 

@@ -116,6 +116,216 @@ pub fn gate_plan(o: &StageOutput) -> GateOutcome {
     }
 }
 
+use crate::workflow::{RenderedStage, Runner};
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+/// The relative artifact path a stage writes its Stage Output to. #46
+/// keeps the `.overmind/` tree minimal: just this file + the log it
+/// needs (the fuller artifact tree / durable-state expansion is #47).
+const STAGE_JSON_REL: &str = ".overmind/stages";
+const STAGE_LOG_REL: &str = ".overmind/logs";
+
+/// Documented natural-language sentinels. FALLBACK DIAGNOSTIC ONLY:
+/// scanned only when the structured artifact is absent/unparseable, and
+/// only to enrich the `invalid_stage_output` message. They never
+/// produce a `success`/`pending`/`blocked` transition.
+const SENTINELS: [&str; 3] = [
+    "OVERMIND_STAGE_BLOCKED:",
+    "OVERMIND_STAGE_PENDING:",
+    "OVERMIND_STAGE_FAILED:",
+];
+
+/// The fixed framing prefix the fallback sentinel hint is wrapped in.
+/// A test pins this exact string so the fallback-diagnostic path is
+/// asserted, not an incidental substring of the sentinel text.
+const SENTINEL_HINT_FRAMING: &str = "log sentinel: ";
+
+/// The provider-agnostic Stage Runner seam. Executes one rendered Stage
+/// Spec and yields a `StageOutput`. `Err` is reserved for genuine
+/// infrastructure failure (cannot create the work dir, cannot spawn the
+/// subprocess at all); a missing/invalid artifact is NOT an `Err` — it
+/// is a `failed`/`invalid_stage_output` `StageOutput` (fail closed).
+#[async_trait::async_trait]
+pub trait StageRunner: Send + Sync {
+    async fn run_stage(
+        &self,
+        stage_id: &str,
+        stage: &RenderedStage,
+    ) -> Result<StageOutput>;
+}
+
+/// Build a `failed`/`invalid_stage_output` Stage Output. The single
+/// place the fail-closed default is constructed.
+fn invalid_stage_output(message: impl Into<String>) -> StageOutput {
+    StageOutput {
+        stage: crate::stage::StageId::Plan,
+        status: StageStatus::Failed,
+        summary: "stage produced no valid structured output".into(),
+        evidence: vec![],
+        next_action: "inspect .overmind/logs and the stage command".into(),
+        follow_up_requests: vec![],
+        workpad_update: serde_json::Value::Null,
+        error: Some(StageError {
+            code: crate::stage::ReasonCode::InvalidStageOutput,
+            message: message.into(),
+        }),
+    }
+}
+
+/// Scan a log for the first documented sentinel line. FALLBACK ONLY:
+/// the caller uses this purely to enrich the diagnostic message — it
+/// never changes the outcome away from `invalid_stage_output`.
+fn sentinel_hint(log: &str) -> Option<String> {
+    for line in log.lines() {
+        let t = line.trim();
+        if SENTINELS.iter().any(|s| t.starts_with(s)) {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Read + parse `.overmind/stages/plan.json` under `workdir`. Absent,
+/// unreadable, or schema-invalid → `invalid_stage_output` (the log, if
+/// any, is scanned for a sentinel purely to enrich the message).
+fn read_artifact(workdir: &Path, stage_id: &str) -> StageOutput {
+    let artifact = workdir.join(STAGE_JSON_REL).join(format!("{stage_id}.json"));
+    let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let hint = || match sentinel_hint(&log) {
+        Some(s) => format!(" ({SENTINEL_HINT_FRAMING}{s})"),
+        None => String::new(),
+    };
+    let text = match std::fs::read_to_string(&artifact) {
+        Ok(t) => t,
+        Err(e) => {
+            return invalid_stage_output(format!(
+                "no readable {} ({e}){}",
+                artifact.display(),
+                hint()
+            ))
+        }
+    };
+    match parse_stage_output(&text) {
+        Ok(o) => o,
+        Err(e) => invalid_stage_output(format!(
+            "{} is not a valid Stage Output: {e}{}",
+            artifact.display(),
+            hint()
+        )),
+    }
+}
+
+/// Production Stage Runner. A `shell` stage is run as a local
+/// subprocess in `workdir` (it is responsible for producing
+/// `.overmind/stages/<stage>.json`); its combined stdout+stderr is
+/// captured to `.overmind/logs/<stage>.log`. For agent runners
+/// (`claude`/`codex`/`gemini`) #46 only READS an already-present
+/// artifact — spawning the agent/container is #47. Either way the
+/// runner is provider-agnostic: it never branches on the provider to
+/// decide the outcome, only on shell-vs-agent for *how it obtains* the
+/// artifact.
+pub struct LocalStageRunner {
+    workdir: PathBuf,
+}
+
+impl LocalStageRunner {
+    pub fn new(workdir: PathBuf) -> Self {
+        Self { workdir }
+    }
+}
+
+#[async_trait::async_trait]
+impl StageRunner for LocalStageRunner {
+    async fn run_stage(
+        &self,
+        stage_id: &str,
+        stage: &RenderedStage,
+    ) -> Result<StageOutput> {
+        let workdir = self.workdir.clone();
+        let stage_id = stage_id.to_string();
+        let runner = stage.runner;
+        let rendered = stage.rendered.clone();
+        tokio::task::spawn_blocking(move || -> Result<StageOutput> {
+            std::fs::create_dir_all(workdir.join(STAGE_LOG_REL))
+                .with_context(|| format!("creating {STAGE_LOG_REL} under work dir"))?;
+            let log_path = workdir.join(STAGE_LOG_REL).join(format!("{stage_id}.log"));
+            match runner {
+                Runner::Shell => {
+                    let cmd = rendered.unwrap_or_default();
+                    // Run the stage command in the work dir; capture
+                    // combined output to the stage log. A non-zero exit
+                    // is NOT an Err — the gate fails closed via the
+                    // (absent) artifact + the captured log.
+                    let out = std::process::Command::new("sh")
+                        .arg("-c")
+                        .arg(&cmd)
+                        .current_dir(&workdir)
+                        .output()
+                        .with_context(|| format!("spawning shell stage `{cmd}`"))?;
+                    let mut log = Vec::new();
+                    log.extend_from_slice(&out.stdout);
+                    log.extend_from_slice(&out.stderr);
+                    std::fs::write(&log_path, &log)
+                        .with_context(|| format!("writing {}", log_path.display()))?;
+                    let parsed = read_artifact(&workdir, &stage_id);
+                    // If the command failed AND no valid artifact, make
+                    // the non-zero exit visible in the diagnostic (still
+                    // invalid_stage_output — fallback enrichment only).
+                    if !out.status.success() && parsed.status == StageStatus::Failed {
+                        let code = out.status.code().unwrap_or(-1);
+                        return Ok(invalid_stage_output(format!(
+                            "shell stage exited {code}; see {}",
+                            log_path.display()
+                        )));
+                    }
+                    Ok(parsed)
+                }
+                Runner::Claude | Runner::Codex | Runner::Gemini => {
+                    // #46 boundary: the agent/container that produces the
+                    // artifact is #47. Here we only read the artifact it
+                    // is expected to have left. Ensure the log file
+                    // exists so read_artifact's sentinel scan is uniform.
+                    if !log_path.exists() {
+                        std::fs::write(&log_path, b"")
+                            .with_context(|| format!("touching {}", log_path.display()))?;
+                    }
+                    Ok(read_artifact(&workdir, &stage_id))
+                }
+            }
+        })
+        .await
+        .context("spawn_blocking run_stage")?
+    }
+}
+
+/// In-memory `StageRunner` for tests: returns an injected `StageOutput`
+/// and never touches the filesystem or spawns anything.
+#[cfg(test)]
+pub struct FakeStageRunner {
+    out: StageOutput,
+}
+
+#[cfg(test)]
+impl FakeStageRunner {
+    pub fn new(out: StageOutput) -> Self {
+        Self { out }
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl StageRunner for FakeStageRunner {
+    async fn run_stage(
+        &self,
+        _stage_id: &str,
+        _stage: &RenderedStage,
+    ) -> Result<StageOutput> {
+        Ok(self.out.clone())
+    }
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;
@@ -286,5 +496,205 @@ mod gate_tests {
             GateOutcome::Failed(ReasonCode::InvalidStageOutput).reason(),
             Some("invalid_stage_output")
         );
+    }
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+    use crate::stage::{ReasonCode, StageId, StageStatus};
+    use crate::workflow::{RenderedStage, Runner};
+
+    fn shell_stage(cmd: &str) -> RenderedStage {
+        RenderedStage {
+            id: "plan".into(),
+            runner: Runner::Shell,
+            rendered: Some(cmd.to_string()),
+            skills: vec![],
+        }
+    }
+
+    fn agent_stage() -> RenderedStage {
+        RenderedStage {
+            id: "plan".into(),
+            runner: Runner::Claude,
+            rendered: Some("Plan the issue.".into()),
+            skills: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_runner_writes_and_reads_a_success_plan_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().to_path_buf();
+        let json = r#"{"stage":"plan","status":"success","summary":"ok",
+            "evidence":[],"next_action":"go","follow_up_requests":[],
+            "workpad_update":{},"error":null}"#;
+        // The shell stage's job is to PRODUCE the artifact. Use a
+        // portable heredoc-free command (printf) to write it.
+        let cmd = format!(
+            "mkdir -p .overmind/stages && printf '%s' '{}' > .overmind/stages/plan.json",
+            json
+        );
+        let runner = LocalStageRunner::new(workdir.clone());
+        let out = runner
+            .run_stage("plan", &shell_stage(&cmd))
+            .await
+            .expect("runner ok");
+        assert_eq!(out.stage, StageId::Plan);
+        assert_eq!(out.status, StageStatus::Success);
+        // The artifact and the log both exist under .overmind/.
+        assert!(workdir.join(".overmind/stages/plan.json").is_file());
+        assert!(workdir.join(".overmind/logs/plan.log").is_file());
+    }
+
+    #[tokio::test]
+    async fn shell_runner_missing_artifact_is_invalid_stage_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // A shell command that succeeds but writes NO artifact.
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &shell_stage("true"))
+            .await
+            .expect("runner ok (the gate, not the runner, fails closed)");
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.expect("carries an error");
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn shell_runner_nonzero_exit_is_invalid_stage_output_with_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage("echo boom-marker 1>&2; exit 3"),
+            )
+            .await
+            .expect("runner returns a failed StageOutput, not Err");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+        // The log captured stderr; the diagnostic message mentions the
+        // non-zero exit (fallback diagnostic only — does NOT change the
+        // outcome away from invalid_stage_output).
+        let log = std::fs::read_to_string(
+            dir.path().join(".overmind/logs/plan.log"),
+        )
+        .unwrap();
+        assert!(log.contains("boom-marker"), "log captured stderr");
+    }
+
+    #[tokio::test]
+    async fn nl_sentinel_in_log_only_enriches_message_never_changes_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        // The stage prints a "pending" sentinel but writes NO plan.json.
+        // Sentinels are FALLBACK diagnostics: the outcome MUST stay
+        // failed/invalid_stage_output, never pending.
+        let out = runner
+            .run_stage(
+                "plan",
+                &shell_stage("echo 'OVERMIND_STAGE_PENDING: scope unclear'"),
+            )
+            .await
+            .expect("runner ok");
+        // The outcome is fail-closed — NOT pending — even though the
+        // log carried an OVERMIND_STAGE_PENDING sentinel.
+        assert_eq!(out.status, StageStatus::Failed);
+        let e = out.error.unwrap();
+        assert_eq!(e.code, ReasonCode::InvalidStageOutput);
+        // The message went through the fixed fallback framing, pinning
+        // the sentinel-fallback path (not an incidental substring).
+        assert!(
+            e.message.contains("log sentinel:"),
+            "message used the fixed sentinel-hint framing: {}",
+            e.message
+        );
+        // The sentinel text itself is also surfaced for the human.
+        assert!(
+            e.message.contains("scope unclear")
+                || e.message.contains("OVERMIND_STAGE_PENDING"),
+            "sentinel text enriched the diagnostic message: {}",
+            e.message
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_runner_reads_a_preexisting_artifact_only() {
+        // For agent runners (#47 spawns the agent; #46 only reads the
+        // artifact it leaves), a present plan.json is parsed; nothing
+        // is spawned.
+        let dir = tempfile::tempdir().unwrap();
+        let stages = dir.path().join(".overmind/stages");
+        std::fs::create_dir_all(&stages).unwrap();
+        std::fs::write(
+            stages.join("plan.json"),
+            r#"{"stage":"plan","status":"pending","summary":"ambig",
+               "evidence":[],"next_action":"ask","follow_up_requests":[],
+               "workpad_update":{},
+               "error":{"code":"ambiguous_requirements","message":"x"}}"#,
+        )
+        .unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Pending);
+        assert_eq!(
+            out.error.unwrap().code,
+            ReasonCode::AmbiguousRequirements
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_runner_absent_artifact_is_invalid_stage_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_artifact_is_invalid_stage_output() {
+        // AC3 edge: a plan.json that is not valid UTF-8 fails the
+        // runner's read_to_string and yields failed/invalid_stage_output
+        // (never a forward transition).
+        let dir = tempfile::tempdir().unwrap();
+        let stages = dir.path().join(".overmind/stages");
+        std::fs::create_dir_all(&stages).unwrap();
+        std::fs::write(stages.join("plan.json"), [0xff, 0xfe, 0x00]).unwrap();
+        let runner = LocalStageRunner::new(dir.path().to_path_buf());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("runner ok (the gate fails closed, not the runner)");
+        assert_eq!(out.status, StageStatus::Failed);
+        assert_eq!(out.error.unwrap().code, ReasonCode::InvalidStageOutput);
+    }
+
+    #[tokio::test]
+    async fn fake_runner_returns_injected_output() {
+        let injected = crate::stage::StageOutput {
+            stage: StageId::Plan,
+            status: StageStatus::Success,
+            summary: "injected".into(),
+            evidence: vec![],
+            next_action: "go".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: None,
+        };
+        let runner = FakeStageRunner::new(injected.clone());
+        let out = runner
+            .run_stage("plan", &agent_stage())
+            .await
+            .expect("fake ok");
+        assert_eq!(out, injected);
     }
 }

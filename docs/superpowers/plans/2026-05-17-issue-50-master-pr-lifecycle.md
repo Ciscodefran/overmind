@@ -2648,7 +2648,7 @@ In `crates/master/src/main.rs`, locate the match's last arm by content — `Some
 
 - [ ] **Step 3: Add the `run_open_pr_issue` handler**
 
-In `crates/master/src/main.rs`, at END OF FILE (immediately AFTER `run_verify_issue`'s closing `}` — `run_verify_issue` is the last fn; anchor by its final `    })\n}` and append after it), insert (this is `run_verify_issue` transcribed verbatim with `verify`→`open_pr`, plus the NEW reviewable precondition exit-2 check and the three-outcome stdout):
+In `crates/master/src/main.rs`, at END OF FILE (immediately AFTER `run_verify_issue`'s closing `}` — `run_verify_issue` is the last fn; anchor by its final `    })\n}` and append after it), insert (this is `run_verify_issue` transcribed verbatim with `verify`→`open_pr`, plus the NEW reviewable precondition exit-2 check gated on `&& job.pr_number.is_none()` (D11/D3 reconciliation — see WHY comment in code; a bare `state != "reviewable"` would preempt `open_pr`'s D3-step-1 idempotent short-circuit on a `pr_opened` job) and the three-outcome stdout):
 
 ```rust
 
@@ -2726,7 +2726,20 @@ fn run_open_pr_issue(
                 return ExitCode::from(2);
             }
         }
-        if job.state != "reviewable" {
+        // D11 / D3 reconciliation: this mirrors `open_pr`'s D3-step-1
+        // durable short-circuit, which precedes its own internal
+        // `reviewable` `ensure!`. An idempotent re-run on an
+        // already-opened job has durable `state == "pr_opened"` (not
+        // `"reviewable"`), so a bare `state != "reviewable"` exit-2
+        // would wrongly block the idempotent `already_open`.
+        // `pr_number`/`pr_url` are set atomically by `persist_pr_opened`
+        // (one `set_job_runtime` rebuild before the `pr_opened`
+        // `set_job_state`), so `pr_number.is_none()` correctly
+        // distinguishes the fresh path (still exit 2 "verify-issue
+        // first" for a genuine not-reviewable job with no PR) from the
+        // idempotent path (defer to `open_pr`'s D3-step-1 short-circuit,
+        // which returns `already_open`).
+        if job.state != "reviewable" && job.pr_number.is_none() {
             let _ = writeln!(
                 io::stderr(),
                 "error: issue {issue_number} is not reviewable (state: {}); run `verify-issue {issue_number}` first",
@@ -3072,7 +3085,7 @@ for H in "## Issue" "## Plan" "## Changes" "## Verification" "## Smoke Test" "##
   grep -qF "$H" "$OVERMIND_PR_BODY" || fail "PR body missing section: $H"
 done
 grep -qF "Closes #50" "$OVERMIND_PR_BODY" || fail "PR body missing issue linkage Closes #50"
-grep -qF "- issue number: 50" "$OVERMIND_PR_BODY" || fail "Smoke Test missing issue number"
+grep -qF -- "- issue number: 50" "$OVERMIND_PR_BODY" || fail "Smoke Test missing issue number"
 grep -qF "OVERMIND_WORKFLOW.md@" "$OVERMIND_PR_BODY" || fail "Smoke Test missing workflow ref"
 grep -qE "completion status: plan=success execute=success verify=success" "$OVERMIND_PR_BODY" \
   || fail "Smoke Test missing Plan->Execute->Verify completion status"
@@ -3517,3 +3530,15 @@ _(Any divergence found while implementing a task is recorded here — mirroring 
 **Defect:** The plan's Task 4 D4-step-2 block used `git rev-list --count HEAD` (counts ALL commits reachable from HEAD, i.e. the entire base-branch history) with the guard `prior_commits > 1`. In any real repo — and in the fixture, where `main` already has at least one seed commit — this count is always ≥ 2, so the `anyhow::ensure!(prior_commits > 1, …)` guard was permanently satisfied and the defensive Err ("empty change set AND no prior overmind commit") could never fire. The intent was to distinguish "lane branch already has an overmind commit → idempotent skip" from "lane branch has NO overmind commit and an empty porcelain → defensive Err (a reviewable job must have staged something)". The `rev-list HEAD` count does not achieve this — it counts the base-branch history, not the lane's own commits above the fork point. The #47 workflow forks the lane branch from the prepared repo HEAD (= the default branch), so `rev-list HEAD` before any lane commit is already ≥ 2, permanently bypassing the defensive guard. Additionally, the companion test `open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again` (as authored) ran a simple second `run_open_pr` call that hit the D3-step-1 durable short-circuit (`pr_number Some` → `AlreadyOpen`) BEFORE ever reaching D4 step 2 — so the D4 empty-porcelain `else` skip branch was never actually exercised by the test suite. The [MAJ] was plan-verbatim (faithfully transcribed from the authored plan) and was caught by the Task-4 code-quality review.
 
 **Resolution (plan==code):** The D4-step-2 block was corrected to count only lane-local commits via `git rev-list --count <default_branch>..HEAD` (two-dot range), stored as `lane_commits: u64`, with the guard changed to `lane_commits > 0`. Semantics: in the fixture, `main..HEAD` = 0 before the overmind commit and 1 after; in production it counts only the lane's own commits above the default-branch fork point. An unresolvable `default_branch` ref returns a non-zero exit → `run_git` returns `Err` → `.ok()` gives `None` → `.unwrap_or(0)` → 0 → loud defensive `Err` (fail-closed, the safe direction). `open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again` was mutated in place to genuinely exercise the D4 empty-porcelain `else` skip branch: after the first run (commit + push + pr create + persist), a simulated crash-after-create-before-persist clears durable `pr_number`/`pr_url` (→ `None`) via a FULL `set_job_runtime` rebuild and resets state → `"reviewable"`, so the second run bypasses the D3-step-1 short-circuit (`pr_number None`) AND satisfies the `reviewable` precondition, reaches D4 step 2 with an empty porcelain, finds the existing PR via `gh pr list` (gh shim `OVERMIND_PR_EXISTS=1`), and returns `AlreadyOpen` without creating a second commit or PR. Additional fixes in the same commit: first-non-empty-line-only PR title (`title_text` via `.ok().and_then(|s| s.lines()…find…)`) instead of a whole-file `.trim()`; representative-path existence check via `wt.join(&candidate).is_file()` (worktree-relative) instead of `std::path::Path::new(&candidate).is_file()` (process-cwd-relative); stale "Task-3 behaviour (pre-T4)…Task 4 MUTATES" comment in `open_pr_fresh_creates_and_persists_pr_opened` replaced with accurate happy-path comment; added `row.pr_url.as_deref() == Some(…)` assert in `open_pr_adopts_an_existing_pr_from_gh_list_never_creating_a_second`. This is the seam-logic correctness + test-coverage class (distinct from the Task-3 ordering defect and the Task-4 test-harness-concurrency defect). No locked decision weakened (D3/D4/D10/D1 intact, `plan_gate.rs` byte-unchanged); cumulative `453 passed, 1 ignored` unchanged (in-place test mutation, no net test-count change). Synced to committed code a960fc0 (workspace `453 passed, 1 ignored`, `plan_gate.rs` byte-unchanged, fmt+clippy clean).
+
+### Task 5 — `run_open_pr_issue` reviewable exit-2 preempted `open_pr`'s D3-step-1 idempotent short-circuit
+
+**Defect:** The plan-verbatim CLI handler `run_open_pr_issue` used `if job.state != "reviewable"` as the reviewable exit-2 precondition. After a successful first `open-pr-issue`, the durable `job.state` is `"pr_opened"` (set by `persist_pr_opened`), not `"reviewable"`. So an idempotent second `open-pr-issue` call hit this bare `state != "reviewable"` guard and exited 2 ("not reviewable — run verify-issue first") BEFORE ever reaching `open_pr`, which houses the D3-step-1 durable short-circuit (`pr_number.is_some()` → `AlreadyOpen`). This broke AC6/AC7 idempotency at the CLI layer. The defect is the exact CLI analog of the Task-3 D3-step-1-before-reviewable ordering defect; the Task-5 combined review's blind spot (it reviewed the scaffold and precondition ordering but did not trace the second-run state transition `reviewable` → `pr_opened` through the CLI guard). Caught by the Task-6 `slice50_e2e.sh` idempotency assertion (second `open-pr-issue` must print `already_open`, not exit 2). The defect was plan-verbatim (faithfully transcribed from the authored plan).
+
+**Resolution (plan==code):** Gate the reviewable exit-2 on `&& job.pr_number.is_none()`: `if job.state != "reviewable" && job.pr_number.is_none()`. With a ~12-line WHY comment directly above it (see `run_open_pr_issue` in `crates/master/src/main.rs` post-2ea3f39): a `pr_opened` job has `pr_number Some`, so it falls through this guard and calls `open_pr`, which hits its own D3-step-1 durable short-circuit and returns `AlreadyOpen`. A genuine fresh not-reviewable job with no PR (e.g. `claimed` or `worktree_ready` state, `pr_number None`) still exits 2 "verify-issue first" — D2/D11 preserved. `pr_number`/`pr_url` are set atomically by `persist_pr_opened` (one `set_job_runtime` rebuild before the `pr_opened` `set_job_state`), so the `pr_number.is_none()` discriminant is reliable. No locked decision weakened (D2/D11 honored — the early operator exit-2 still fires for the real not-reviewable case; reconciled with D3 exactly as Task-3 reconciled `open_pr`'s internal ordering); `plan_gate.rs`/`pr_lifecycle.rs` byte-UNCHANGED; cumulative `453 passed, 1 ignored` unchanged (no new tests — the fix is covered by the slice50 e2e idempotency assertion). Committed 2ea3f39. Plan synced: Task-5 Step 3 code block (`run_open_pr_issue`) updated to include the WHY comment + refined condition byte-identical to the committed code; Step 3 prose updated to note the `&& pr_number.is_none()` refinement and WHY.
+
+### Task 6 — `slice50_e2e.sh` grep option-vs-pattern portability failure on GNU grep 3.11
+
+**Defect:** The plan-verbatim `slice50_e2e.sh` used `grep -qF "- issue number: 50"` to assert the Smoke Test minimum field in the composed PR body. On GNU grep 3.11 a pattern beginning with `-` is parsed as an option (not a literal string), causing grep to fail with a "invalid option" error regardless of the file contents. This broke the e2e script unconditionally on the CI host. The only grep in the script whose pattern starts with `-` is this one (line 237 in the committed script; all other `grep -qF` patterns start with `"` enclosing a non-`-` character). The defect was plan-verbatim (faithfully transcribed from the authored plan) and was caught during Task-6 e2e execution.
+
+**Resolution (plan==code):** `grep -qF -- "- issue number: 50"` (POSIX `--` end-of-options marker before the pattern; the `--` instructs grep to treat everything following as a non-option argument). Test-script-only change; no `open_pr` / `plan_gate.rs` / `pr_lifecycle.rs` / locked-decision change. No new unit tests (the e2e is opt-in `OVERMIND_E2E=1`). Committed 5479e42; cumulative `453 passed, 1 ignored` unchanged. Plan synced: Task-6 Step 1 code block (`slice50_e2e.sh`) updated to `grep -qF -- "- issue number: 50"` byte-identical to the committed script.

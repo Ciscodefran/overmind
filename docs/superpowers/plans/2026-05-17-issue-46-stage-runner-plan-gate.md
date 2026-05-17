@@ -1983,7 +1983,7 @@ Expected: PASS — all 6 `orchestration_tests` green.
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **354 + 6 = 360 passed, 1 ignored**.
+Expected: all tests PASS — **355 + 6 = 361 passed, 1 ignored**.
 
 - [ ] **Step 6: Commit**
 

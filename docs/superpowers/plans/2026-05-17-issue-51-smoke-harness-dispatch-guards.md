@@ -245,7 +245,7 @@ Create `crates/master/src/dispatch_guard.rs` with this exact content (the stub `
 //!    — BOTH out of #51.
 
 use crate::state::{JobRow, StateStore};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 /// The pre-dispatch decision. The allow/deny is BINARY on prior-row
 /// presence (see [`classify_dispatch`]); the variant is chosen ONLY for
@@ -282,6 +282,7 @@ pub enum DispatchVerdict {
 ///  2. active state set                      → `RejectActiveJob`  (AC3 job)
 ///  3. {pending, blocked, pr_opened}         → `RejectWorkpadOccupied` (AC3 wp)
 ///  4. else (incl. `failed`/unknown)         → `SurfaceAmbiguous` (AC4)
+///
 /// Total: the `else` catch-all guarantees no panic on any string.
 pub fn classify_dispatch(existing: Option<&JobRow>) -> DispatchVerdict {
     let row = match existing {
@@ -2048,3 +2049,7 @@ EOF
 ## Execution-discovered plan defect
 
 _(Any divergence found while implementing a task is recorded here — mirroring the #45/#46/#47/#48/#49/#50 plans — not silently changed. Each item is detailed inline at its task; this is the consolidated index. Empty at plan-authoring time; the executor appends here if the in-tree reality diverges from a transcribed signature/anchor.)_
+
+### Task 2 — two zero-behavior clippy-cleanliness adjustments to the plan-verbatim `dispatch_guard.rs` (plan==code synced)
+
+The plan's verbatim Task-2 `dispatch_guard.rs` code triggered `cargo clippy --workspace --all-targets -- -D warnings`, which the plan's gate requires clean (same class as #46 Task-3 `doc_lazy_continuation` / #48 Task-5 / #50 Task-2 unused-`Context`): (i) `use anyhow::{Context, Result};` — `Context` is unused in Task-2 scope (`classify_dispatch` is pure; the `guard_dispatch` stub has no `?`/`.context(...)`), so it tripped `unused_imports`; the implementer used `use anyhow::Result;`. (ii) the `classify_dispatch` doc-comment's numbered list immediately followed by the `/// Total: …` continuation tripped `doc_lazy_continuation`; the implementer inserted a bare `///` line between item 4 and the `Total:` line. Both are zero-behavior (no logic/spec/signature/test change — spec-compliance review confirmed `classify_dispatch` is still provably `Allow`-iff-`None`, D2/D1/D6/D8 intact, 12 tests + `465 passed, 1 ignored` unchanged). The committed plan's Task-2 code block was synced to match the committed `dispatch_guard.rs` (the `use anyhow::Result;` line + the bare `///` doc line) so plan==code holds. Caught by the Task-2 spec-compliance review (commit 4bf6866). Recorded per the plan==code discipline; no locked decision weakened; cumulative `465 passed, 1 ignored` unchanged.

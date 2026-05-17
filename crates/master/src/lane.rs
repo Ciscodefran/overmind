@@ -29,6 +29,7 @@ use bollard::container::{
     Config, CreateContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::image::CreateImageOptions;
+use bollard::models::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
@@ -475,6 +476,13 @@ impl LaneContainer {
     /// #48 tracing — it is NOT used to branch on a provider. Returns
     /// the container id + exit code; the STAGE outcome is still the
     /// gate's call from the artifact (#46), never decided here.
+    ///
+    /// The container is ephemeral: `HostConfig.auto_remove = true` so
+    /// the Docker daemon removes it on exit (mirrors the worker
+    /// `DockerSpawner` `run` path — no dead containers leaked per run).
+    /// The `wait_container` stream is subscribed BEFORE `start_container`
+    /// (the documented bollard pattern) so the ordering is preserved even
+    /// with auto_remove.
     pub async fn run_in_ubuntu(
         &self,
         _stage_id: &str,
@@ -488,6 +496,10 @@ impl LaneContainer {
                 "-c".to_string(),
                 command.to_string(),
             ]),
+            host_config: Some(HostConfig {
+                auto_remove: Some(true),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let created = self

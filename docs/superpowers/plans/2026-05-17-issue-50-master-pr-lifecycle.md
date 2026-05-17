@@ -1391,11 +1391,9 @@ Insert the following INSIDE `mod pr_lifecycle_tests`, immediately before that mo
 
     #[tokio::test]
     async fn open_pr_fresh_creates_and_persists_pr_opened() {
-        // Task-3 behaviour (pre-T4): the T4 seam returns a placeholder
-        // Opened; the persist path runs FULL set_job_runtime rebuild +
-        // set_job_state("pr_opened") + Workpad PrOpened. Task 4 MUTATES
-        // this test in place to assert the real `gh pr create` (#777)
-        // via the PATH shim (see the test-ownership note).
+        // Happy-path integration: the real `gh pr create` (PATH shim ->
+        // PR #777) is invoked; persist runs the FULL set_job_runtime
+        // rebuild + set_job_state("pr_opened") + Workpad PrOpened.
         let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
         let out = run_open_pr(&state, &store, &wt, &bin, &gh_log)
             .await
@@ -1949,32 +1947,36 @@ with:
     // commit on the branch -> SKIP the commit. Empty change set with NO
     // prior commit -> defensive Err (a reviewable job MUST have a change
     // set; #49 final-check (e) guaranteed it).
+    //
+    // `lane_commits` = commits the lane added above `default_branch`
+    // (two-dot range). In the fixture: main..HEAD is 0 before the
+    // overmind commit and 1 after. In production it counts only the
+    // lane's own commits above the default-branch fork point. An
+    // unresolvable `default_branch` ref resolves to 0 -> loud defensive
+    // Err (fail-closed, the safe direction).
     let porcelain = run_git(wt, &["status", "--porcelain"])
         .context("git status --porcelain in the lane worktree")?;
     let tracked_dirty = !porcelain.trim().is_empty();
-    let prior_commits: u64 = run_git(wt, &["rev-list", "--count", "HEAD"])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+    let lane_commits: u64 = run_git(
+        wt,
+        &["rev-list", "--count", &format!("{default_branch}..HEAD")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse().ok())
+    .unwrap_or(0);
     if tracked_dirty {
-        let msg_file = wt
-            .join(&artifact_dir)
-            .join("pr")
-            .join("commit_message.md");
+        let msg_file = wt.join(&artifact_dir).join("pr").join("commit_message.md");
         anyhow::ensure!(
             msg_file.is_file(),
             "the PR draft commit message {} is missing (the #48 \
              execute stage must have written it)",
             msg_file.display()
         );
-        run_git(
-            wt,
-            &["commit", "-F", msg_file.to_str().unwrap()],
-        )
-        .context("git commit -F pr/commit_message.md")?;
+        run_git(wt, &["commit", "-F", msg_file.to_str().unwrap()])
+            .context("git commit -F pr/commit_message.md")?;
     } else {
         anyhow::ensure!(
-            prior_commits > 1,
+            lane_commits > 0,
             "the lane worktree has an empty change set and no prior \
              overmind commit — a reviewable job must have a change set \
              (defensive; #49 final-check (e) guaranteed it)"
@@ -2045,7 +2047,7 @@ with:
         .unwrap_or_else(|_| "(diffstat unavailable)".to_string());
     let representative_path = {
         let candidate = format!("scripts/test/slice{issue_number}_e2e.sh");
-        if std::path::Path::new(&candidate).is_file() {
+        if wt.join(&candidate).is_file() {
             format!("OVERMIND_E2E=1 bash {candidate}")
         } else {
             "issue → reviewable-PR pipeline (claim → run-lane → execute \
@@ -2053,11 +2055,15 @@ with:
                 .to_string()
         }
     };
-    let title_text = std::fs::read_to_string(
-        wt.join(&artifact_dir).join("pr").join("title.md"),
-    )
-    .map(|s| s.trim().to_string())
-    .unwrap_or_else(|_| format!("Issue {issue_number}"));
+    let title_text = std::fs::read_to_string(wt.join(&artifact_dir).join("pr").join("title.md"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.to_string())
+        })
+        .unwrap_or_else(|| format!("Issue {issue_number}"));
     let body = compose_pr_body(&PrBodyInputs {
         issue: IssueMeta {
             number: issue_number,
@@ -2259,6 +2265,10 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         let row = state.find_job_by_issue(50).await.unwrap().unwrap();
         assert_eq!(row.state, "pr_opened");
         assert_eq!(row.pr_number.as_deref(), Some("424"));
+        assert_eq!(
+            row.pr_url.as_deref(),
+            Some("https://github.com/Ciscodefran/overmind/pull/424")
+        );
         let wp = store.find(50).await.unwrap().unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
@@ -2325,13 +2335,50 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
 
     #[tokio::test]
     async fn open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again() {
-        // D4 step 2 idempotency: after a successful open, a SECOND run
-        // (durable short-circuit) does NOT create a 2nd commit or PR.
+        // D4 step 2 idempotency + D3 step 2 adopt (partial-failure
+        // recovery): exercises the D4 empty-porcelain SKIP branch + the
+        // gh-list adopt path in a single realistic scenario.
+        //
+        // Scenario: first run succeeds (commit + push + pr create +
+        // persist). Then a simulated crash-after-create-before-persist
+        // clears durable pr_number/pr_url (-> None) and resets state ->
+        // "reviewable". The second run must therefore BYPASS the D3
+        // step-1 short-circuit (pr_number None) AND the reviewable
+        // precondition (state == reviewable again), reach D4 step 2 with
+        // an EMPTY porcelain (nothing new to stage), find the existing PR
+        // via gh pr list (gh shim OVERMIND_PR_EXISTS=1), and return
+        // AlreadyOpen WITHOUT creating a second commit or a second PR.
         let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+
+        // ---- Step 1: first run -> real commit + push + gh pr create + persist ----
         run_open_pr(&state, &store, &wt, &bin, &gh_log)
             .await
-            .expect("first open");
-        let c1 = String::from_utf8(
+            .expect("first open succeeds");
+
+        // ---- Step 2: simulate crash-after-create-before-persist ----
+        // Durably clear pr_number/pr_url (-> None) via a FULL
+        // set_job_runtime rebuild, carrying all other fields forward.
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        let rt = crate::state::RuntimeFields {
+            worktree_path: row.worktree_path.clone(),
+            container_id: row.container_id.clone(),
+            stage_output_path: row.stage_output_path.clone(),
+            branch_name: row.branch_name.clone(),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some(now()),
+        };
+        state.set_job_runtime("job-50", &rt).await.unwrap();
+        // Reset durable state -> "reviewable" so neither the D3-step-1
+        // short-circuit (pr_number None now) NOR the reviewable
+        // precondition Err fires on the 2nd run.
+        state
+            .set_job_state("job-50", "reviewable", "verify", &now())
+            .await
+            .unwrap();
+
+        // Capture commit count BEFORE the 2nd run.
+        let commits_before = String::from_utf8(
             Command::new("git")
                 .args(["-C", wt.to_str().unwrap(), "rev-list", "--count", "HEAD"])
                 .output()
@@ -2342,10 +2389,35 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         .trim()
         .parse::<u64>()
         .unwrap();
-        run_open_pr(&state, &store, &wt, &bin, &gh_log)
-            .await
-            .expect("second open idempotent");
-        let c2 = String::from_utf8(
+
+        // ---- Step 3: second run with OVERMIND_PR_EXISTS=1 ----
+        // The gh shim's `pr list --head` returns the existing PR #424 so
+        // the adopt path fires; gh pr create must NOT be called again.
+        let second = run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_EXISTS", Some("1"))],
+        )
+        .await
+        .expect("second run (adopt) is success");
+
+        // ---- Assertions ----
+        // D3 step 2 adopt: AlreadyOpen with the adopted PR's number/url.
+        assert_eq!(
+            second,
+            PrOutcome::AlreadyOpen {
+                number: "424".into(),
+                url: "https://github.com/Ciscodefran/overmind/pull/424".into()
+            },
+            "2nd run adopts via gh pr list, got {second:?}"
+        );
+
+        // D4 else skip branch ran: commit count is UNCHANGED (empty
+        // porcelain + lane_commits > 0 -> no new commit).
+        let commits_after = String::from_utf8(
             Command::new("git")
                 .args(["-C", wt.to_str().unwrap(), "rev-list", "--count", "HEAD"])
                 .output()
@@ -2356,7 +2428,22 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         .trim()
         .parse::<u64>()
         .unwrap();
-        assert_eq!(c1, c2, "no second commit on the idempotent re-run");
+        assert_eq!(
+            commits_before, commits_after,
+            "D4 else skip: no second commit on the 2nd run"
+        );
+
+        // Exactly ONE gh pr create across BOTH runs.
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        let creates = log.matches("pr create").count();
+        assert_eq!(
+            creates, 1,
+            "exactly one gh pr create across both runs (adopt not create): {log}"
+        );
+
+        // Durable state = pr_opened after the adopt.
+        let row2 = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row2.state, "pr_opened", "state -> pr_opened after adopt");
     }
 
     #[test]
@@ -3424,3 +3511,9 @@ _(Any divergence found while implementing a task is recorded here — mirroring 
 2. Added `async fn run_open_pr_env(state, store, wt, bin, gh_log, extra_env: &[(&str, Option<&str>)]) -> Result<PrOutcome>`: acquires `ENV_LOCK`; snapshots + sets `PATH`/`OVERMIND_GH_LOG` and each `extra_env` var within the lock; runs `open_pr`; restores `PATH` and `OVERMIND_GH_LOG` (properly: `Some(v) => set_var` / `None => remove_var` for `OVERMIND_GH_LOG`); restores `extra_env` vars in reverse order. This replaces the ad-hoc `set_var`/`remove_var` pattern scattered across test bodies.
 3. Made `run_open_pr` a thin wrapper: `run_open_pr_env(state, store, wt, bin, gh_log, &[]).await` — signature unchanged, all existing call sites unmodified.
 4. The 3 test bodies that previously set `OVERMIND_PR_EXISTS`/`OVERMIND_PR_BODY_OUT` via global `std::env::set_var` + manual `remove_var` now pass them via the `extra_env` parameter: `open_pr_adopts_an_existing_pr_from_gh_list_never_creating_a_second` (passes `&[("OVERMIND_PR_EXISTS", Some("1"))]`), `open_pr_body_file_contains_all_eight_sections` (passes `&[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))]`), `open_pr_non_blocking_follow_up_continues_to_pr_and_links_it` (same). This is a test-infrastructure fix only: no change to `open_pr`, no change to the seam logic, no change to any locked decision (D1–D12 all preserved), `plan_gate.rs` byte-unchanged, cumulative test count `453 passed, 1 ignored` unchanged (the 2 mutated + 6 net-new Task-4 tally is unaffected — the harness change is infrastructure, not new tests). Synced to committed code e3fc891 (workspace `453 passed, 1 ignored`, `plan_gate.rs` byte-unchanged, fmt+clippy clean). The Task-3 `run_open_pr` code block (plan Step 1) and the three Task-4 test bodies in Step 3(c) were updated to match byte-faithfully.
+
+### Task 4 — D4-step-2 commit-skip detection: `git rev-list --count HEAD` counted the entire base-branch history, making the defensive Err permanently dead
+
+**Defect:** The plan's Task 4 D4-step-2 block used `git rev-list --count HEAD` (counts ALL commits reachable from HEAD, i.e. the entire base-branch history) with the guard `prior_commits > 1`. In any real repo — and in the fixture, where `main` already has at least one seed commit — this count is always ≥ 2, so the `anyhow::ensure!(prior_commits > 1, …)` guard was permanently satisfied and the defensive Err ("empty change set AND no prior overmind commit") could never fire. The intent was to distinguish "lane branch already has an overmind commit → idempotent skip" from "lane branch has NO overmind commit and an empty porcelain → defensive Err (a reviewable job must have staged something)". The `rev-list HEAD` count does not achieve this — it counts the base-branch history, not the lane's own commits above the fork point. The #47 workflow forks the lane branch from the prepared repo HEAD (= the default branch), so `rev-list HEAD` before any lane commit is already ≥ 2, permanently bypassing the defensive guard. Additionally, the companion test `open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again` (as authored) ran a simple second `run_open_pr` call that hit the D3-step-1 durable short-circuit (`pr_number Some` → `AlreadyOpen`) BEFORE ever reaching D4 step 2 — so the D4 empty-porcelain `else` skip branch was never actually exercised by the test suite. The [MAJ] was plan-verbatim (faithfully transcribed from the authored plan) and was caught by the Task-4 code-quality review.
+
+**Resolution (plan==code):** The D4-step-2 block was corrected to count only lane-local commits via `git rev-list --count <default_branch>..HEAD` (two-dot range), stored as `lane_commits: u64`, with the guard changed to `lane_commits > 0`. Semantics: in the fixture, `main..HEAD` = 0 before the overmind commit and 1 after; in production it counts only the lane's own commits above the default-branch fork point. An unresolvable `default_branch` ref returns a non-zero exit → `run_git` returns `Err` → `.ok()` gives `None` → `.unwrap_or(0)` → 0 → loud defensive `Err` (fail-closed, the safe direction). `open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again` was mutated in place to genuinely exercise the D4 empty-porcelain `else` skip branch: after the first run (commit + push + pr create + persist), a simulated crash-after-create-before-persist clears durable `pr_number`/`pr_url` (→ `None`) via a FULL `set_job_runtime` rebuild and resets state → `"reviewable"`, so the second run bypasses the D3-step-1 short-circuit (`pr_number None`) AND satisfies the `reviewable` precondition, reaches D4 step 2 with an empty porcelain, finds the existing PR via `gh pr list` (gh shim `OVERMIND_PR_EXISTS=1`), and returns `AlreadyOpen` without creating a second commit or PR. Additional fixes in the same commit: first-non-empty-line-only PR title (`title_text` via `.ok().and_then(|s| s.lines()…find…)`) instead of a whole-file `.trim()`; representative-path existence check via `wt.join(&candidate).is_file()` (worktree-relative) instead of `std::path::Path::new(&candidate).is_file()` (process-cwd-relative); stale "Task-3 behaviour (pre-T4)…Task 4 MUTATES" comment in `open_pr_fresh_creates_and_persists_pr_opened` replaced with accurate happy-path comment; added `row.pr_url.as_deref() == Some(…)` assert in `open_pr_adopts_an_existing_pr_from_gh_list_never_creating_a_second`. This is the seam-logic correctness + test-coverage class (distinct from the Task-3 ordering defect and the Task-4 test-harness-concurrency defect). No locked decision weakened (D3/D4/D10/D1 intact, `plan_gate.rs` byte-unchanged); cumulative `453 passed, 1 ignored` unchanged (in-place test mutation, no net test-count change). Synced to committed code a960fc0 (workspace `453 passed, 1 ignored`, `plan_gate.rs` byte-unchanged, fmt+clippy clean).

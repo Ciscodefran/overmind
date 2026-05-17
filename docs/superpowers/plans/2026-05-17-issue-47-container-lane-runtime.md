@@ -2709,7 +2709,9 @@ grep -Eq '"state":[[:space:]]*"planning"' "$OVERMIND_WP_FILE" \
 # The deterministic worktree was created with the right branch.
 # Compute the lane_base the same way lane_base() does: SHA-256 of the
 # canonicalized git common-dir, first 4 bytes as 8 hex digits.
-COMMON_DIR="$(realpath "$(git -C "$REPO" rev-parse --git-common-dir)")"
+_CDR="$(git -C "$REPO" rev-parse --git-common-dir)"
+if [[ "$_CDR" = /* ]]; then COMMON_DIR="$(realpath "$_CDR")"
+else COMMON_DIR="$(realpath "$REPO/$_CDR")"; fi
 HEX8="$(printf '%s' "$COMMON_DIR" | sha256sum | cut -c1-8)"
 WT_BASE="${TMPDIR:-/tmp}/overmind-lanes-${HEX8}"
 WT="$WT_BASE/issue-$ISSUE"
@@ -3013,3 +3015,7 @@ git -C <main-repo> status --porcelain  →  ?? .overmind/  (STILL DIRTY — no s
 **B1/B2 + other tasks:** Unchanged. The other 7 lane_tests (ensure_worktree_is_idempotent_and_deterministic, scaffold_artifact_tree_writes_only_the_47_skeleton, run_lane_creates_lane_persists_runtime_and_proceeds, run_lane_no_claimed_job_is_an_error, run_lane_works_when_repo_path_is_itself_a_worktree, ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) are unaffected.
 
 **Cumulative test counts:** Unchanged (still 8 lane_tests for Task 5 → final 385 passed for the workspace at Task 5 commit; Task 6 adds 1 more → 386 total). The count stays correct because the rewritten test is a 1-for-1 replacement of the original test.
+
+## Execution-discovered plan defect (Task 8, 2026-05-17)
+
+The plan's Task 8 smoke literal recomputed the lane worktree base by `realpath`-ing the raw `git rev-parse --git-common-dir` output directly: `COMMON_DIR="$(realpath "$(git -C "$REPO" rev-parse --git-common-dir)")"`. However, `git rev-parse --git-common-dir` returns a path that is relative to `$REPO` (not to the script's CWD) when the repo is a linked worktree; running `realpath` from the script's CWD resolved it against the wrong directory and produced a hash that did not match the binary's `lane_base()` → the WT-path assertion would false-fail. Resolved by mirroring `lane_base()`'s logic in the smoke: check whether the raw common-dir is absolute; if not, resolve it against `$REPO` before calling `realpath`, then pipe through `sha256sum | cut -c1-8` as before. Test-infrastructure only; no product code changed; no test-count change (the smoke is opt-in shell, not a unit test); all 8 smoke assertions + `ALL OK` pass. Plan Task 8 Step 1 literal corrected so plan==code.

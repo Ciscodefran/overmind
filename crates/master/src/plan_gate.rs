@@ -226,8 +226,10 @@ fn read_artifact(workdir: &Path, artifact_root: &str, stage_id: &str) -> StageOu
 
 /// Production Stage Runner. A `shell` stage is run as a local
 /// subprocess in `workdir` (it is responsible for producing
-/// `.overmind/stages/<stage>.json`); its combined stdout+stderr is
-/// captured to `.overmind/logs/<stage>.log`. For agent runners
+/// `<artifact_root>/stages/<stage>.json`); its combined stdout+stderr
+/// is captured to `<artifact_root>/logs/<stage>.log`, where
+/// `artifact_root` defaults to `.overmind` (#46) or the workflow
+/// `artifact_dir` override (#47 D3). For agent runners
 /// (`claude`/`codex`/`gemini`) #46 only READS an already-present
 /// artifact — spawning the agent/container is #47. Either way the
 /// runner is provider-agnostic: it never branches on the provider to
@@ -276,7 +278,7 @@ impl StageRunner for LocalStageRunner {
             // creating its own artifact stages dir.
             let log_dir = workdir.join(std::path::Path::new(&artifact_root).join(LOGS_SUBDIR));
             std::fs::create_dir_all(&log_dir)
-                .with_context(|| "creating logs dir under work dir")?;
+                .with_context(|| format!("creating {} under work dir", log_dir.display()))?;
             let log_path = log_dir.join(format!("{stage_id}.log"));
             match runner {
                 Runner::Shell => {

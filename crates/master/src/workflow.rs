@@ -283,7 +283,11 @@ pub fn load(path: &Path) -> Result<LoadedWorkflow, WorkflowError> {
 }
 
 /// Enforce the fixed Phase 2a shape. Validates by stage id + the
-/// one-action-per-stage contract, never by provider.
+/// one-action-per-stage contract, never by provider. Also validates
+/// `artifact_dir` when present: rejects empty, absolute, or
+/// `..`-escaping paths so `workdir.join(artifact_dir)` can never
+/// escape the worktree (PathBuf::join on an absolute component
+/// silently discards the base).
 fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError> {
     if m.version != SUPPORTED_VERSION {
         return Err(WorkflowError::UnsupportedShape {
@@ -313,6 +317,26 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
                 detail: format!(
                     "stage `{}` must declare exactly one of prompt_template | command | skills (found {actions})",
                     s.id
+                ),
+            });
+        }
+    }
+    // M1: validate artifact_dir is a safe relative path inside the
+    // worktree. PathBuf::join on an absolute component silently discards
+    // the base, so an absolute or `..`-containing path would escape the
+    // worktree. Reject before any caller (lane or runner) can misuse it.
+    if let Some(d) = &m.artifact_dir {
+        let p = std::path::Path::new(d);
+        let is_bad = d.is_empty()
+            || p.is_absolute()
+            || d.starts_with('~')
+            || p.components().any(|c| c == std::path::Component::ParentDir);
+        if is_bad {
+            return Err(WorkflowError::Schema {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "artifact_dir must be a relative path inside the worktree \
+                     (no absolute path, no `..`): {d:?}"
                 ),
             });
         }
@@ -740,5 +764,64 @@ mod artifact_dir_tests {
             json_none.get("artifact_dir").is_none(),
             "None artifact_dir is skipped: {json_none}"
         );
+    }
+
+    // M1: safety validation — artifact_dir must be a relative path
+    // inside the worktree (no absolute, no `..`, no empty).
+
+    #[test]
+    fn absolute_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"/etc\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("absolute artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(
+                    detail.contains("artifact_dir"),
+                    "detail names artifact_dir: {detail}"
+                );
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parent_escaping_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"../escape\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err(".. artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(
+                    detail.contains("artifact_dir"),
+                    "detail names artifact_dir: {detail}"
+                );
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_artifact_dir_is_rejected() {
+        let body = "---\nversion: 1\nartifact_dir: \"\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("empty artifact_dir must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(
+                    detail.contains("artifact_dir"),
+                    "detail names artifact_dir: {detail}"
+                );
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_relative_artifact_dir_is_accepted() {
+        let body = "---\nversion: 1\nartifact_dir: \".overmind/sub\"\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let loaded = load(f.path()).expect("nested relative artifact_dir is valid");
+        assert_eq!(loaded.manifest.artifact_dir_resolved(), ".overmind/sub");
     }
 }

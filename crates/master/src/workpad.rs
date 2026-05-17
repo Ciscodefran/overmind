@@ -146,6 +146,14 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
             c.workflow_ref
         ),
     };
+    // Fence-safe: the summary likewise embeds BlockedInfo.reason/
+    // offending/human_action as plain (NOT JSON-encoded) text BEFORE
+    // the ```json fence and renders EARLIER than the AC2 block, so a
+    // `\n` + ```` ```json ```` here would let `extract_json_block`
+    // latch a false fence first. Same newline->space flattening as the
+    // AC2 running value; behavior-preserving for every current static
+    // human_action (none contain newlines).
+    let summary = summary.replace('\n', " ");
     // AC2 (#51) Workpad Liveness Exposure: a deterministic, e2e- and
     // unit-greppable status block exposing the five AC2 items WHEN THE
     // WORKPAD IS OBSERVED. Phase-2a stages run synchronously (no
@@ -161,6 +169,16 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
         Some(b) => format!("{} — {}", b.reason, b.human_action),
         None => format!("stage {} running", c.stage),
     };
+    // Fence-safe + D4 single-line: the running value is embedded as
+    // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n` +
+    // ```` ```json ```` inside reason/human_action would let
+    // `extract_json_block` latch a FALSE fence and corrupt the
+    // machine-parsed Workpad contract (#42 reconcile / slice51 e2e).
+    // Collapsing every newline to a space keeps this AC2 label
+    // deterministic and single-line-greppable (D4) and is
+    // behavior-preserving for all current static human_action values
+    // (none contain newlines).
+    let running = running.replace('\n', " ");
     let liveness = format!(
         "**Workpad Liveness (AC2):**\n\
          - current stage: `{}`\n\
@@ -555,6 +573,7 @@ mod workpad_tests {
     fn human_intervention_for_is_exhaustive_over_the_closed_8() {
         assert!(human_intervention_for(WorkpadState::Blocked));
         assert!(human_intervention_for(WorkpadState::Failed));
+        // Pending = waiting for a human decision: can keep waiting AND human input required.
         assert!(human_intervention_for(WorkpadState::Pending));
         assert!(!human_intervention_for(WorkpadState::Claimed));
         assert!(!human_intervention_for(WorkpadState::Planning));
@@ -633,5 +652,78 @@ mod workpad_tests {
         let v: serde_json::Value =
             serde_json::from_str(&extract_json_block(&body_some).unwrap()).unwrap();
         assert_eq!(v["last_heartbeat_at"], "2026-05-18T01:02:03.000Z");
+    }
+
+    #[test]
+    fn ac2_running_line_is_fence_safe_when_human_action_contains_a_json_fence() {
+        // Regression ([MAJ] Task-4 review): the AC2 running-command /
+        // wait-condition value embeds BlockedInfo.reason/human_action as
+        // plain (NOT JSON-encoded) text BEFORE the ```json fence. A `\n`
+        // + ```` ```json ```` in human_action would let
+        // extract_json_block latch that FALSE fence and return the
+        // INJECTED object instead of the real WorkpadClaim — corrupting
+        // the machine-parsed Workpad contract (#42 reconcile / slice51
+        // e2e). The fix collapses newlines to spaces so the only
+        // `\n```json` is the true fence. Mirrors
+        // json_block_survives_a_fenced_snippet_in_a_string_value.
+        let mut c = claim();
+        c.state = WorkpadState::Blocked;
+        c.stage = "-".into();
+        c.blocked = Some(BlockedInfo {
+            reason: "invalid_workflow".into(),
+            offending: "OVERMIND_WORKFLOW.md".into(),
+            human_action: "Fix it:\n```json\n{\"injected\":true}\n```\nthen retry.".into(),
+        });
+        let body = render_workpad_body(&c);
+        // (a) extract_json_block returns the REAL WorkpadClaim JSON, not
+        // the injected fenced object.
+        let json = extract_json_block(&body).expect("json block present");
+        let v: serde_json::Value =
+            serde_json::from_str(&json).expect("still valid json despite the fence");
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["reason"], "invalid_workflow");
+        assert!(
+            v.get("injected").is_none(),
+            "the injected fenced object must NOT be what extract_json_block returns"
+        );
+        // (b) the AC2 running line is genuinely single-line: the
+        // `\n```json\n` in human_action got flattened to spaces, so no
+        // false ```json OPENER (the exact `\`\`\`json\n` literal
+        // extract_json_block searches for) appears before the real
+        // fence. A bare, newline-less "```json " substring is harmless
+        // (and is exactly the expected flattened content), so we assert
+        // against the opener extract_json_block actually matches, not
+        // the bare substring.
+        let real_fence = body.find("```json\n").expect("real json fence present");
+        assert!(
+            !body[..real_fence].contains("```json\n"),
+            "no false ```json\\n opener may precede the real machine block"
+        );
+        // The five AC2 labels are each still on their own single line.
+        for label in [
+            "- current stage: `",
+            "- last heartbeat: `",
+            "- running command / wait condition: ",
+            "- continue waiting: `",
+            "- human intervention needed: `",
+        ] {
+            let at = body
+                .find(label)
+                .unwrap_or_else(|| panic!("label {label:?} present"));
+            let line_end = body[at..].find('\n').map(|n| at + n).unwrap_or(body.len());
+            // The line for each AC2 label contains no embedded newline
+            // (single-line-greppable per D4).
+            assert!(
+                !body[at..line_end].contains('\n'),
+                "AC2 label {label:?} must stay on a single line"
+            );
+        }
+        // The running value specifically flattened the fence to spaces.
+        assert!(
+            body.contains(
+                "- running command / wait condition: invalid_workflow — Fix it: ```json {\"injected\":true} ``` then retry."
+            ),
+            "running value must be the newline-flattened single line"
+        );
     }
 }

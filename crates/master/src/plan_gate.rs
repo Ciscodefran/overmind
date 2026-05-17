@@ -965,6 +965,13 @@ mod orchestration_tests {
             workpad_comment_id: "1001".into(),
             created_at: "2026-05-17T00:00:00Z".into(),
             updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
         };
         state.claim_job(&row).await.unwrap();
         let store = FakeWorkpadStore::new();

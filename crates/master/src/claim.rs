@@ -186,6 +186,13 @@ pub async fn claim_issue(
             workpad_comment_id: comment_id.clone(),
             created_at: ts.clone(),
             updated_at: ts,
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
         })
         .await
         .context("persisting Lane Claim")?;

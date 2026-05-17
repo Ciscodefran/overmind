@@ -1253,22 +1253,22 @@ In `crates/master/src/plan_gate.rs`, immediately AFTER `run_execute_stage`'s clo
 
 ```rust
 /// Run the Execute stage choosing the runner from the stage's declared
-/// `Runner` (D5): a `shell` execute stage runs via #46's
-/// `LocalStageRunner` in the worktree (the command writes the pr drafts
-/// + execute.json — UNCHANGED #46 behaviour); an agent runner
-/// (`claude`/`codex`/`gemini`) spawns #47's real `ubuntu:24.04`
-/// `LaneContainer` (`run_in_ubuntu("execute", rendered_command)`) which
-/// produces those artifacts, then the SAME `LocalStageRunner` agent arm
-/// only READS `execute.json` (the #46-documented boundary) and the gate
-/// decides the outcome from the artifact — NEVER from the provider or
-/// the container exit code.
+/// Runner (D5). A shell execute stage runs via #46's LocalStageRunner in
+/// the worktree (the command writes the pr drafts + execute.json —
+/// UNCHANGED #46 behaviour). An agent runner (claude/codex/gemini) spawns
+/// #47's real ubuntu:24.04 LaneContainer (run_in_ubuntu("execute",
+/// rendered_command)) which produces those artifacts; then the SAME
+/// LocalStageRunner agent arm only READS execute.json (the
+/// #46-documented boundary) and the gate decides the outcome from the
+/// artifact — NEVER from the provider or the container exit code.
 ///
 /// On the agent path the resulting `container_id` is persisted via a
-/// FULL `set_job_runtime` rebuilt from the durable `JobRow` (the
+/// FULL `set_job_runtime` rebuilt from the durable `JobRow`: the
 /// #47-persisted `worktree_path`/`branch_name`/`stage_output_path`/
-/// `last_heartbeat_at` are carried forward unchanged, only
-/// `container_id` is added — `set_job_runtime` is a full overwrite, so a
-/// partial would NULL the lane's fields; we rebuild the complete set).
+/// `pr_number`/`pr_url` are carried forward unchanged and
+/// `last_heartbeat_at` is refreshed to `now()`; only `container_id`
+/// is added. `set_job_runtime` is a full overwrite, so a partial
+/// would NULL the lane's fields; we rebuild the complete set.
 /// On the shell path no container is spawned and `container_id` stays
 /// whatever it was (NULL after #47).
 ///
@@ -1382,6 +1382,8 @@ pub async fn run_execute_via_container(
 ```
 
 (`crate::lane::LaneContainer` is the merged #47 type at `crates/master/src/lane.rs:446` with `connect() -> Result<Self>` (line 453) and `run_in_ubuntu(&self, _stage_id: &str, command: &str) -> Result<LaneContainerOutcome>` (line 486); `LaneContainerOutcome{container_id: String, exit_code: i64}` at line 433. `crate::state::RuntimeFields` is the merged #47 struct at `crates/master/src/state.rs:131` (7 `Option<String>` fields); `set_job_runtime(&str, &RuntimeFields)` at line 493 is a full overwrite. `Runner` is imported via `use crate::workflow::{RenderedStage, Runner};` at `crates/master/src/plan_gate.rs:115`. No new `use` is needed. There is NO import cycle: `lane.rs` already does `use crate::plan_gate::{run_plan_stage, GateOutcome, LocalStageRunner};` and `plan_gate.rs` referencing `crate::lane::LaneContainer` by full path is a sibling reference within the same crate — Rust resolves both at the crate level, no cycle.)
+
+> **Execution-discovered plan defects (Task 5, fixed):** two issues in the original Step 3 doc-comment were found during execution and the doc-comment above is the corrected, in-sync version: **(1)** the original doc-comment opened with backtick-prefixed continuation lines (`` /// `Runner` (D5)… ``) that clippy's `doc_lazy_continuation` lint (run under the Step 5 `-D warnings` gate) reads as a malformed list item — the same lint that bit #46 Task 3. The first paragraph was reworded to plain prose (no leading backtick/list token; all semantic claims preserved). **(2)** the original second paragraph listed `last_heartbeat_at` among the fields "carried forward unchanged", but the Step 3 code (correctly, per the `set_job_runtime` full-overwrite contract) sets `last_heartbeat_at: Some(now())` and also carries `pr_number`/`pr_url`. The prose now accurately says `worktree_path`/`branch_name`/`stage_output_path`/`pr_number`/`pr_url` are carried forward unchanged while `last_heartbeat_at` is refreshed to `now()`. Both were committed as follow-through on top of the Task 5 commit `51742ae` (doc-only fix `313187a`); behaviour is unchanged and pinned by `shell_execute_path_persists_no_container_id` + the Docker-opt-in test.
 
 - [ ] **Step 4: Run the shell-path test to verify it passes**
 

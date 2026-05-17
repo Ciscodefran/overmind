@@ -115,6 +115,20 @@ enum Commands {
         #[arg(long, value_name = "LANE", default_value = "0")]
         lane: String,
     },
+    /// Phase 2a Plan gate: run the `plan` stage for a previously
+    /// claimed issue and apply the executability gate — Workpad
+    /// `planning`, then `proceed`/`pending`/`blocked`/`failed` with a
+    /// typed reason code. The issue must already be claimed
+    /// (`claim-issue`).
+    PlanIssue {
+        /// Issue number whose claimed job to plan.
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        /// Prepared local repo containing OVERMIND_WORKFLOW.md and the
+        /// `.overmind/` artifact dir.
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -168,6 +182,10 @@ fn main() -> ExitCode {
             account,
             lane,
         }) => run_claim_issue(&cli.config, issue_number, &repo_path, &account, &lane),
+        Some(Commands::PlanIssue {
+            issue_number,
+            repo_path,
+        }) => run_plan_issue(&cli.config, issue_number, &repo_path),
     }
 }
 
@@ -617,4 +635,107 @@ fn repo_default_branch(repo_path: &std::path::Path) -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "main".to_string())
+}
+
+fn run_plan_issue(
+    config_path: &std::path::Path,
+    issue_number: u64,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    // Resolve the gh-backed store synchronously BEFORE the runtime —
+    // shells out to `gh` (blocking), mirroring run_claim_issue. Keeps
+    // no blocking subprocess on the current-thread runtime.
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    // Reuse the slug the store already resolved (no second `gh repo
+    // view`) and resolve the default branch synchronously BEFORE the
+    // runtime — both shell out to `gh` (blocking), mirroring
+    // run_claim_issue. These reconstruct RenderVars faithfully so the
+    // plan stage renders identically to claim time (a `{{ repo }}`
+    // template re-renders to the SAME real slug, never to empty).
+    let repo_slug = store.slug().to_string();
+    let default_branch = repo_default_branch(repo_path);
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let repo_path = repo_path.to_path_buf();
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // No claimed job is an operator error (config-class): exit 2
+        // with a clear message, never a silent proceed. Presence-only
+        // check — run_plan_stage re-reads the row itself.
+        match state.find_job_by_issue(issue_number as i64).await {
+            Ok(Some(_)) => { /* proceed */ }
+            Ok(None) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no claimed job; run `claim-issue {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: looking up claimed job: {e:#}");
+                return ExitCode::from(1);
+            }
+        }
+        let runner = overmind::plan_gate::LocalStageRunner::new(repo_path.clone());
+        match overmind::plan_gate::run_plan_stage(
+            issue_number,
+            &repo_path,
+            &repo_slug,
+            &default_branch,
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                // All gate outcomes exit 0 with a loud stdout line (no
+                // silent fallback) — the Workpad carries the detail.
+                let reason = outcome
+                    .reason()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                println!(
+                    "plan-issue {issue_number}: {}{reason} (see Overmind Workpad)",
+                    outcome.workpad_state()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: plan-issue infrastructure failure: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
 }

@@ -782,7 +782,14 @@ pub async fn run_execute_stage(
             ))
         }
     };
-    let branch_name = format!("overmind/issue-{issue_number}");
+    // The durable `JobRow.branch_name` (persisted by #45/#47 `run-lane`)
+    // is the source of truth; fall back to the canonical format only if
+    // it was never persisted, so the execute stage renders against the
+    // ACTUAL lane branch, not a reconstructed guess.
+    let branch_name = job
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
     let vars = RenderVars {
         issue_number,
         repo: repo.to_string(),
@@ -1313,7 +1320,12 @@ pub async fn run_execute_via_container(
         job_id: job.job_id.clone(),
         attempt_id: job.attempt_id.clone(),
         workflow_hash: job.workflow_hash.clone(),
-        branch_name: format!("overmind/issue-{issue_number}"),
+        // Durable JobRow.branch_name is the source of truth (see
+        // run_execute_stage); reconstruct only if it was never persisted.
+        branch_name: job
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| format!("overmind/issue-{issue_number}")),
     };
     let rendered = workflow::render(&loaded, &vars)
         .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
@@ -2111,7 +2123,9 @@ _(Any divergence found while implementing a task is recorded here — mirroring 
 - **Task 3 — Step 5 expected count internally inconsistent.** Step 5's "`17 passed`" was the pre-Task-3 count, contradicting Step 1 of the same task adding 4 `orchestration_tests`; corrected to "`21 passed`" (11 `runner_tests` + 10 `orchestration_tests`) with the preservation rationale spelled out (no behaviour impact — the preservation proof is the 11 runner + 6 pre-existing orchestration staying green). Plan synced in `7ecc842`.
 - **Task 5 — Step 3 doc-comment triggered clippy `doc_lazy_continuation` + a `last_heartbeat_at` prose inaccuracy.** (1) The original doc-comment's backtick-prefixed first paragraph reads as a malformed list item under the Step 5 `-D warnings` gate (same lint as #46 Task 3) — reworded to plain prose, claims preserved. (2) It listed `last_heartbeat_at` among the fields "carried forward unchanged", but the code (correctly, per the `set_job_runtime` full-overwrite contract) refreshes it to `Some(now())` and also carries `pr_number`/`pr_url`. Fixed in code commit `313187a` (on top of Task 5 `51742ae`); plan synced in `0035aa6`. Detail: inline note before Task 5 Step 4.
 
-All four were behaviour-neutral on every pre-existing path (proven by the unchanged-green #45/#46/#47 suite + the 16 new tests), are pinned by tests, and the committed plan now byte-matches the committed code.
+- **Tasks 3 & 5 — render against the durable `JobRow.branch_name`, not a hardcoded format string (PR #55 gemini-code-assist, 2 medium, accepted).** Both `run_execute_stage` (Task 3 Step 3c) and `run_execute_via_container` (Task 5 Step 3) built `RenderVars.branch_name` via `format!("overmind/issue-{n}")` instead of the durable `JobRow.branch_name` persisted by #45/#47 `run-lane`. Use `job.branch_name` as the source of truth with the canonical format only as a `None` fallback — renders the execute stage against the ACTUAL lane branch, consistent with the plan's own durable-record-is-truth principle (the same principle the RuntimeFields full-rebuild defends). `run_plan_stage`'s branch_name is intentionally LEFT unchanged to preserve #46 behaviour-parity (D1) — aligning it belongs to a `run_plan_stage`-touching slice. Fixed + plan-synced in code commit `81a0e65`; behaviour-identical for all tests (fixtures seed `branch_name` == the format string), workspace 402/1 unchanged, clippy `-D warnings` clean. The other 4 gemini comments were evaluated and declined as out-of-#48-contract (2 HIGH = #47's run-to-completion+auto_remove `LaneContainer` reused unchanged per D5 → live container_id recovery + executing-before-container are Phase 2c concerns; 2 MEDIUM = the CLI re-check gives distinct early operator messages mirroring `run_plan_issue`, and `run_execute_stage` is the Task-3-locked self-contained reusable unit) — rationale recorded on the PR.
+
+All five were behaviour-neutral on every pre-existing path (proven by the unchanged-green #45/#46/#47 suite + the 16 new tests), are pinned by tests, and the committed plan now byte-matches the committed code.
 
 ---
 

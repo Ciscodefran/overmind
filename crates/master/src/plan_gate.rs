@@ -1753,4 +1753,199 @@ mod orchestration_tests {
         assert!(!wt.join(".overmind/pr/commit_message.md").exists());
         assert!(!wt.join(".overmind/stages/execute.json").exists());
     }
+
+    #[tokio::test]
+    async fn execute_json_is_schema_validated_via_reused_parse_stage_output() {
+        // AC5: master schema-validates execute.json before advancing.
+        // The reused read_artifact -> parse_stage_output is the single
+        // validator. A syntactically-broken execute.json (extra unknown
+        // top-level key) must gate Failed/invalid_stage_output even
+        // though the file exists and the command exited 0.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        // execute command writes an execute.json with an UNKNOWN extra
+        // field -> parse_stage_output (deny_unknown_fields) rejects it.
+        let bad_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"x\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null,\\\"sneaky\\\":1}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), bad_wf).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(
+            g,
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput),
+            "an unknown top-level key is rejected by the reused parse_stage_output"
+        );
+        let row = state.find_job_by_issue(48).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+    }
+
+    #[tokio::test]
+    async fn execute_stage_misrouted_plan_artifact_is_failed() {
+        // The execute command writes a VALID StageOutput but with
+        // stage:"plan" -> gate_execute Rule 1 (expected=Execute) rejects
+        // it as invalid_stage_output. No PR proceed on a misrouted
+        // artifact.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let wrong = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages && printf '%s' '{\\\"stage\\\":\\\"plan\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"x\\\",\\\"evidence\\\":[],\\\"next_action\\\":\\\"n\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), wrong).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[tokio::test]
+    async fn execute_stage_carries_changed_files_and_risk_in_evidence_no_schema_change() {
+        // AC3 / D1: changed-files + risk-notes ride in the EXISTING
+        // evidence[] strings (and the opaque workpad_update) — NO
+        // StageOutput schema change. The proceed path's parsed output
+        // round-trips them through the reused parser.
+        let (state, store, dir) = exec_fixture().await;
+        let wt = dir.path().to_path_buf();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        // Re-parse the persisted execute.json with the SAME public
+        // parser the gate path uses (AC5 single validator) and assert
+        // the changed-files/risk-notes evidence survived round-trip.
+        let txt =
+            std::fs::read_to_string(wt.join(".overmind/stages/execute.json")).unwrap();
+        let parsed = crate::stage::parse_stage_output(&txt).expect("schema-valid");
+        assert_eq!(parsed.stage, crate::stage::StageId::Execute);
+        assert!(parsed
+            .evidence
+            .iter()
+            .any(|e| e.contains("changed-files: tracked.txt")));
+        assert!(parsed.evidence.iter().any(|e| e.contains("risk-notes")));
+    }
+
+    #[tokio::test]
+    async fn execute_artifact_dir_stays_git_excluded_tracked_change_visible() {
+        // D3: the pr drafts + execute.json live under the #47-excluded
+        // .overmind/ tree and never appear in `git status`; the tracked
+        // file the execute stage modified DOES. Build a real git repo +
+        // worktree so the #47 per-worktree exclude is in effect.
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+            assert!(st.success(), "git {a:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), EXEC_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        // Create the lane worktree + #47 exclude exactly as run-lane
+        // would, reusing the merged lane helpers.
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 48, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-48".into(),
+            attempt_id: "job-48-1".into(),
+            issue_number: 48,
+            state: "planning".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-48".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(48, "## Overmind Workpad\nplanning")
+            .await
+            .unwrap();
+        let runner =
+            LocalStageRunner::with_artifact_dir(lane.worktree_path.clone(), ".overmind");
+        let g = run_execute_stage(
+            48,
+            &lane.worktree_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        let porcelain = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&lane.worktree_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .to_string();
+        // The .overmind/ tree (pr drafts + execute.json) is excluded.
+        assert!(
+            !porcelain.contains(".overmind"),
+            "artifact dir must stay git-excluded (status clean for it): {porcelain:?}"
+        );
+        // The tracked file the execute stage modified IS visible.
+        assert!(
+            porcelain.contains("tracked.txt"),
+            "the tracked-file modification must show in git status: {porcelain:?}"
+        );
+        // The drafts really exist on disk (just git-excluded).
+        assert!(lane.worktree_path.join(".overmind/pr/title.md").is_file());
+        assert!(lane.worktree_path.join(".overmind/pr/body.md").is_file());
+        assert!(lane
+            .worktree_path
+            .join(".overmind/pr/commit_message.md")
+            .is_file());
+        assert!(lane
+            .worktree_path
+            .join(".overmind/stages/execute.json")
+            .is_file());
+    }
 }

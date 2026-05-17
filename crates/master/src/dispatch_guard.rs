@@ -449,4 +449,100 @@ mod dispatch_guard_tests {
             }
         );
     }
+
+    use crate::state::RuntimeFields;
+
+    #[tokio::test]
+    async fn ac5_post_pipeline_jobrow_is_the_phase2c_reconciliation_seed() {
+        // AC5 (D3): the EXISTING durable JobRow IS the minimal
+        // reconciliation state that supports Phase-2c recovery WITHOUT
+        // implementing any 2c behavior. Phase 2a only WRITES this
+        // record (claim → run-lane set_job_runtime → execute/verify/
+        // open-pr set_job_state); it NEVER auto-recovers from it.
+        // Dead-container/stale-job/lease/replay/orphan recovery +
+        // Workpad-vs-DB reconciliation are Phase-2c / #42 (OUT). This
+        // test pins the assert+document half of AC5 (the CONTEXT term
+        // is Task 1; the full-pipeline e2e assertion is slice51_e2e.sh)
+        // — NO migration (schema stays 3), NO new struct/table.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+
+        // 1. claim-issue: the Lane Claim row (runtime cols NULL). Use a
+        // bare claim-time row (worktree_path/container_id/
+        // stage_output_path/branch_name/pr_number/pr_url/
+        // last_heartbeat_at all None) to model what claim_issue actually
+        // persists — the shared job_row() helper sets worktree_path/etc.
+        // for classify_dispatch tests, so we build the claim row inline.
+        let claim_row = JobRow {
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+            ..job_row("claimed", None, None)
+        };
+        store.claim_job(&claim_row).await.unwrap();
+        let claimed = store.find_job_by_issue(51).await.unwrap().unwrap();
+        assert_eq!(claimed.worktree_path, None, "runtime cols NULL at claim");
+
+        // 2. run-lane: set_job_runtime persists the 7 runtime cols.
+        let rt = RuntimeFields {
+            worktree_path: Some("/tmp/overmind-lanes-abc/issue-51".into()),
+            container_id: Some("ctr-deadbeef".into()),
+            stage_output_path: Some("/tmp/overmind-lanes-abc/issue-51/.overmind".into()),
+            branch_name: Some("overmind/issue-51".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-18T00:01:00.000Z".into()),
+        };
+        store.set_job_runtime("job-xyz", &rt).await.unwrap();
+
+        // 3. open-pr: pr_number/pr_url persisted + state advanced.
+        let rt_pr = RuntimeFields {
+            pr_number: Some("777".into()),
+            pr_url: Some("https://github.com/o/r/pull/777".into()),
+            ..rt.clone()
+        };
+        store.set_job_runtime("job-xyz", &rt_pr).await.unwrap();
+        store
+            .set_job_state("job-xyz", "pr_opened", "verify", "2026-05-18T00:09:00.000Z")
+            .await
+            .unwrap();
+
+        // The post-pipeline durable JobRow carries EVERY
+        // reconciliation-critical field a Phase-2c recovery would seed
+        // from. find_job_by_issue is the single shared read (state.rs
+        // already names it "the duplicate-dispatch seed for #51 and the
+        // reconciliation seed for #42").
+        let seed = store.find_job_by_issue(51).await.unwrap().unwrap();
+        assert_eq!(
+            seed.worktree_path.as_deref(),
+            Some("/tmp/overmind-lanes-abc/issue-51")
+        );
+        assert_eq!(seed.branch_name.as_deref(), Some("overmind/issue-51"));
+        assert_eq!(
+            seed.stage_output_path.as_deref(),
+            Some("/tmp/overmind-lanes-abc/issue-51/.overmind")
+        );
+        assert_eq!(seed.container_id.as_deref(), Some("ctr-deadbeef"));
+        assert_eq!(seed.pr_number.as_deref(), Some("777"));
+        assert_eq!(
+            seed.pr_url.as_deref(),
+            Some("https://github.com/o/r/pull/777")
+        );
+        assert_eq!(
+            seed.last_heartbeat_at.as_deref(),
+            Some("2026-05-18T00:01:00.000Z")
+        );
+        assert_eq!(seed.state, "pr_opened");
+        assert_eq!(seed.stage, "verify");
+        // Identity fields (account/lane for a future multi-account
+        // lease recovery — Phase 2c, NOT implemented here) are durable.
+        assert_eq!(seed.account, "acct-1");
+        assert_eq!(seed.lane, "lane-0");
+        assert_eq!(seed.job_id, "job-xyz");
+    }
 }

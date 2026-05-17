@@ -93,6 +93,7 @@ async fn block_invalid_workflow(
         lane: "-".to_string(),
         stage: "-".to_string(),
         updated_at: now(),
+        last_heartbeat_at: None,
         blocked: Some(BlockedInfo {
             reason: err.reason_code().to_string(),
             // `detail()` (not `offending_field()`): for Template errors
@@ -166,6 +167,7 @@ pub async fn claim_issue(
         lane: req.lane.clone(),
         stage: "plan".to_string(),
         updated_at: ts.clone(),
+        last_heartbeat_at: None,
         blocked: None,
     };
     let body = render_workpad_body(&claim);

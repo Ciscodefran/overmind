@@ -777,11 +777,12 @@ pub async fn run_execute_stage(
 /// artifact — NEVER from the provider or the container exit code.
 ///
 /// On the agent path the resulting `container_id` is persisted via a
-/// FULL `set_job_runtime` rebuilt from the durable `JobRow` (the
+/// FULL `set_job_runtime` rebuilt from the durable `JobRow`: the
 /// #47-persisted `worktree_path`/`branch_name`/`stage_output_path`/
-/// `last_heartbeat_at` are carried forward unchanged, only
-/// `container_id` is added — `set_job_runtime` is a full overwrite, so a
-/// partial would NULL the lane's fields; we rebuild the complete set).
+/// `pr_number`/`pr_url` are carried forward unchanged and
+/// `last_heartbeat_at` is refreshed to `now()`; only `container_id`
+/// is added. `set_job_runtime` is a full overwrite, so a partial
+/// would NULL the lane's fields; we rebuild the complete set.
 /// On the shell path no container is spawned and `container_id` stays
 /// whatever it was (NULL after #47).
 ///

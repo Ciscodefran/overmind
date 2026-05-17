@@ -133,6 +133,18 @@ pub fn gate_execute(o: &StageOutput) -> GateOutcome {
     gate_stage(StageId::Execute, o)
 }
 
+/// The Verify Gate: `gate_stage` specialized to the `verify` stage (D1,
+/// Issue #49). Same Rules 2–5 as the Plan/Execute Gate; Rule 1 requires
+/// the artifact to be `stage: "verify"`. The Verify stage's only gate
+/// decision authority — never the runner provider, never the container
+/// exit code. The master's additional evidence validation lives in the
+/// separate `final_transition_check` (invoked only when this returns
+/// `Proceed`); `gate_stage` itself is NOT extended for #49 (it stays a
+/// pure 5-rule function shared by all three stages).
+pub fn gate_verify(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Verify, o)
+}
+
 use crate::workflow::{RenderedStage, Runner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -773,6 +785,415 @@ pub async fn run_execute_stage(
     Ok(outcome)
 }
 
+/// Run the Verify stage for a previously-claimed issue whose lane
+/// worktree already exists, and apply the Verify Gate. Mirrors
+/// `run_execute_stage`'s 6 steps verbatim; the differences are all
+/// D1/D4-mandated:
+///
+/// - The lane worktree MUST already exist: the durable `JobRow`'s
+///   `worktree_path` must be set by a prior `run-lane`. Absence is a
+///   loud `Err` (the caller maps it to a "run `run-lane` first" exit 2),
+///   never a silent proceed.
+/// - The `verify` `RenderedStage` is found by id (`.find(|s| s.id ==
+///   "verify")`) — the stage count is never hard-coded.
+/// - The Workpad + jobs row transition to `verifying` BEFORE the runner.
+/// - `gate_verify` (= `gate_stage(StageId::Verify, …)`) decides the
+///   outcome from the artifact's `status` + Reason Code only.
+/// - `GateOutcome::workpad_state()` is plan-specific (`Proceed →
+///   "planning"`), so `Proceed` is mapped to `WorkpadState::Verifying`
+///   / `"verifying"` EXPLICITLY here; Pending/Blocked/Failed map to
+///   their own states. `workpad_state()` itself is NOT changed.
+/// - On `gate_verify` `Proceed` the master runs the separate
+///   `final_transition_check` (Task 4 wires it into the marked seam
+///   below) before marking the durable job `"reviewable"`; #49 produces
+///   NO PR / NO commit (that is #50).
+///
+/// `repo`/`default_branch` are the caller-resolved gh values (mirrors
+/// `run_execute_stage`); threaded into `RenderVars` so a `{{ repo }}`
+/// verify template re-renders to the SAME real slug.
+///
+/// Returns the `GateOutcome`. `Err` is genuine infrastructure failure
+/// (no claimed job, no lane worktree, workflow regression, gh/sqlite/
+/// io).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_verify_stage(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    runner: &dyn StageRunner,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // 1. The claimed Lane Claim must exist (set by #45's claim-issue).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+
+    // 1b. D4 precondition: the lane worktree must already exist (a prior
+    //     `run-lane` persisted it). Absence is a loud Err BEFORE any
+    //     state mutation — never a silent proceed.
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+
+    // 2. Re-load + re-render the manifest from the worktree (it holds
+    //    the committed OVERMIND_WORKFLOW.md). RenderVars are rebuilt
+    //    from the durable row + the caller-resolved slug/branch so the
+    //    verify stage renders identically to claim time.
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = match workflow::load(&workflow_path) {
+        Ok(l) => l,
+        Err(WorkflowError::Io { path, source }) => {
+            return Err(anyhow::Error::new(source).context(format!("reading {}", path.display())))
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "workflow regressed since claim ({}): {}",
+                e.reason_code(),
+                e.detail()
+            ))
+        }
+    };
+    // The durable `JobRow.branch_name` (persisted by #45/#47 `run-lane`)
+    // is the source of truth; fall back to the canonical format only if
+    // it was never persisted, so the verify stage renders against the
+    // ACTUAL lane branch, not a reconstructed guess.
+    let branch_name = job
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        branch_name,
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let verify_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "verify")
+        .with_context(|| "rendered workflow has no `verify` stage (invariant)")?;
+
+    // 3. Transition to verifying (the stage is about to run).
+    state
+        .set_job_state(&job.job_id, "verifying", "verify", &now())
+        .await
+        .context("advancing job to verifying")?;
+    write_workpad(store, &job, WorkpadState::Verifying, "verify", None).await?;
+
+    // 4. Run the verify stage via the provider-agnostic runner. For a
+    //    shell stage the command writes verify.json; for an agent runner
+    //    the runner reads verify.json (the LaneContainer spawn is wired
+    //    in by the verify-issue handler / Task 5 — the gate still
+    //    decides from the artifact).
+    let output = runner
+        .run_stage("verify", verify_stage)
+        .await
+        .context("running the verify stage")?;
+
+    // 5. The gate decides — purely on status + Reason Code + the
+    //    blocking-follow-up override (never the provider/exit code).
+    let mut outcome = gate_verify(&output);
+
+    // D5/D8: on a clean Verify Gate Proceed, run the master's separate
+    // Final Transition Check over the persisted lane worktree + resolved
+    // artifact dir BEFORE marking the durable job `"reviewable"`. A
+    // check failure CONVERTS Proceed into Failed(invalid_stage_output)
+    // (D6: the existing catch-all code; the failing sub-check rides in
+    // the Workpad reason text + verify.log). #49 marks reviewable only —
+    // NO PR / NO commit (that is #50). `verify_cmd` is the rendered
+    // verify command (the workflow-required validation command); `None`
+    // for a skill-chain verify stage (sub-check (b) is then skipped).
+    let mut final_check_detail: Option<String> = None;
+    let mut reviewable = false;
+    if outcome == GateOutcome::Proceed {
+        let artifact_dir = loaded.manifest.artifact_dir_resolved().to_string();
+        let verify_cmd = verify_stage.rendered.as_deref();
+        match final_transition_check(worktree_path, &artifact_dir, &output, verify_cmd) {
+            Ok(()) => {
+                reviewable = true;
+            }
+            Err((code, detail)) => {
+                outcome = GateOutcome::Failed(code);
+                final_check_detail = Some(detail);
+            }
+        }
+    }
+
+    // D1/D2/D4: Proceed is verify-specific. On a passing final check the
+    // durable job.state is the free-form `"reviewable"` marker while the
+    // Workpad stays `WorkpadState::Verifying` and REFLECTS the reviewable
+    // outcome in its body text (Reviewable is NOT a 9th WorkpadState).
+    // Pending/Blocked/Failed map to their own states. A final-check
+    // failure is `failed`/`invalid_stage_output`, never reviewable.
+    // `GateOutcome::workpad_state()` is left unchanged.
+    let (wp_state, job_state) = match outcome {
+        GateOutcome::Proceed => {
+            debug_assert!(reviewable, "Proceed only survives a passing final check");
+            (WorkpadState::Verifying, "reviewable")
+        }
+        GateOutcome::Pending(_) => (WorkpadState::Pending, "pending"),
+        GateOutcome::Blocked(_) => (WorkpadState::Blocked, "blocked"),
+        GateOutcome::Failed(_) => (WorkpadState::Failed, "failed"),
+    };
+    state
+        .set_job_state(&job.job_id, job_state, "verify", &now())
+        .await
+        .with_context(|| format!("transitioning job to {job_state}"))?;
+    let reason = if reviewable {
+        // Clean reviewable: the Workpad stays `verifying` but its body
+        // REFLECTS the reviewable outcome (D2 — AC2/AC5 read literally).
+        Some((
+            "reviewable",
+            "verify passed the Final Transition Check".to_string(),
+            "Verified — reviewable; master PR creation is deferred to #50.".to_string(),
+        ))
+    } else {
+        outcome.reason().map(|code| {
+            // On a final-check failure surface the failing sub-check
+            // detail; otherwise the gate's offending message/summary.
+            let offending = final_check_detail.clone().unwrap_or_else(|| {
+                output
+                    .error
+                    .as_ref()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_else(|| output.summary.clone())
+            });
+            (code, offending, human_action(&outcome, "verify"))
+        })
+    };
+    write_workpad(store, &job, wp_state, "verify", reason).await?;
+
+    Ok(outcome)
+}
+
+/// The master's Final Transition Check (D5, Issue #49). Run ONLY when
+/// `gate_verify` returns `Proceed`, over the persisted lane worktree +
+/// the resolved artifact dir, BEFORE marking the durable job
+/// `"reviewable"`. Phase-2a relaxed-but-real: it does NOT re-run tests;
+/// it validates evidence coherence. Enforces ALL of:
+///
+/// - (a) success + no error (defensive re-assert; gate Proceed already
+///   implies it).
+/// - (b) the workflow-required validation command is attested: if
+///   `verify_cmd` is `Some(cmd)`, some `evidence[]` string must contain
+///   `cmd` as a substring (the Phase-2a convention `verify-command:
+///   <cmd>`). `None` (skill-chain verify, no rendered command) skips
+///   this sub-check.
+/// - (c) no self-reported non-zero exit token in `evidence[]`
+///   (case-insensitive `exit-code: N` / `exit: N` / `exit code N` /
+///   `exit code: N`, N != 0) — catches an agent claiming success while
+///   self-reporting failure.
+/// - (d) every `evidence[]` string carrying a path token (contains
+///   `.overmind/`, OR ends `.log`/`.json`, OR starts with
+///   `artifact_dir`) names a file that EXISTS under `worktree` (resolve
+///   relative; an absolute path outside `worktree` is itself a
+///   failure). Prose strings with no path token are not path-checked.
+/// - (e) evidence consistent with the change set + PR draft: all three
+///   of `<artifact_dir>/pr/{title,body,commit_message}.md` exist and are
+///   non-empty under `worktree`; `<artifact_dir>/stages/execute.json`
+///   exists and `parse_stage_output` succeeds with `stage == Execute`;
+///   and `git status --porcelain` in `worktree` is NON-empty (a
+///   "success" verify with a zero change set has nothing to review).
+/// - (f) no blocking/pending/blocked conflict: no `follow_up_requests`
+///   entry with `kind == Blocking` or `blocks_current_job == true`
+///   (defensive — already gate-Blocked, never reaches here).
+///
+/// Sub-check (e)'s `git status --porcelain` is a brief synchronous
+/// `std::process::Command` call on the runtime (acceptable for Phase 2a
+/// — a fast read; not wrapped in `spawn_blocking`, consistent with
+/// keeping `final_transition_check` synchronous).
+///
+/// Any failure → `Err((ReasonCode::InvalidStageOutput, detail))` (D6:
+/// the EXISTING catch-all code; the specific sub-check is conveyed in
+/// `detail`, surfaced in the Workpad reason text + verify.log — no new
+/// typed code). #49 marks reviewable only; PR creation is #50.
+fn final_transition_check(
+    worktree: &Path,
+    artifact_dir: &str,
+    verify_out: &StageOutput,
+    verify_cmd: Option<&str>,
+) -> std::result::Result<(), (ReasonCode, String)> {
+    let fail = |msg: String| Err((ReasonCode::InvalidStageOutput, msg));
+
+    // (a) defensive: gate Proceed already implies success + no error.
+    if verify_out.status != crate::stage::StageStatus::Success {
+        return fail(format!(
+            "final-check (a): verify status is not success ({:?})",
+            verify_out.status
+        ));
+    }
+    if verify_out.error.is_some() {
+        return fail("final-check (a): a success verify output must carry no error".to_string());
+    }
+
+    // (b) the workflow-required validation command must be attested in
+    //     evidence[]. Skipped when the verify stage has no rendered
+    //     command (a skill-chain verify stage).
+    if let Some(cmd) = verify_cmd {
+        let cmd = cmd.trim();
+        if !cmd.is_empty() && !verify_out.evidence.iter().any(|e| e.contains(cmd)) {
+            return fail(format!(
+                "final-check (b): no evidence[] string attests the \
+                 workflow-required validation command `{cmd}` (expected a \
+                 `verify-command: {cmd}` evidence entry)"
+            ));
+        }
+    }
+
+    // (c) no self-reported non-zero exit token in evidence[].
+    for e in &verify_out.evidence {
+        let lc = e.to_ascii_lowercase();
+        for tok in ["exit-code:", "exit code:", "exit:", "exit code"] {
+            if let Some(pos) = lc.find(tok) {
+                let rest = lc[pos + tok.len()..]
+                    .trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+                let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !num.is_empty() && num.parse::<i64>().unwrap_or(0) != 0 {
+                    return fail(format!(
+                        "final-check (c): evidence self-reports a non-zero \
+                         exit code: {e:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // (d) every path-token evidence string must reference an existing
+    //     file under `worktree`.
+    for e in &verify_out.evidence {
+        let has_path_token = e.contains(".overmind/")
+            || e.ends_with(".log")
+            || e.ends_with(".json")
+            || e.contains(&format!("{artifact_dir}/"))
+            || e.starts_with(artifact_dir);
+        if !has_path_token {
+            continue;
+        }
+        // Take the last whitespace-separated token as the path (handles
+        // `log: .overmind/logs/verify.log` style prefixes).
+        let raw = e.split_whitespace().last().unwrap_or(e.as_str());
+        let p = std::path::Path::new(raw);
+        let resolved = if p.is_absolute() {
+            // An absolute path must still live under the worktree.
+            if !p.starts_with(worktree) {
+                return fail(format!(
+                    "final-check (d): evidence references an absolute path \
+                     outside the lane worktree: {raw}"
+                ));
+            }
+            p.to_path_buf()
+        } else {
+            worktree.join(raw)
+        };
+        if !resolved.exists() {
+            return fail(format!(
+                "final-check (d): evidence references a path that does not \
+                 exist under the lane worktree: {raw}"
+            ));
+        }
+    }
+
+    // (e) PR drafts + execute.json present/coherent + a non-empty change
+    //     set. Phase-2a relaxed: presence + coherence, not byte-equality.
+    for f in ["title.md", "body.md", "commit_message.md"] {
+        let pr = worktree.join(artifact_dir).join("pr").join(f);
+        match std::fs::metadata(&pr) {
+            Ok(m) if m.len() > 0 => {}
+            _ => {
+                return fail(format!(
+                    "final-check (e): PR draft `{artifact_dir}/pr/{f}` is \
+                     missing or empty (verify is inconsistent with the PR \
+                     draft)"
+                ))
+            }
+        }
+    }
+    let exec_json = worktree
+        .join(artifact_dir)
+        .join("stages")
+        .join("execute.json");
+    let exec_txt = match std::fs::read_to_string(&exec_json) {
+        Ok(t) => t,
+        Err(_) => {
+            return fail(
+                "final-check (e): no execute.json — verify must build on a \
+                 real execute stage"
+                    .to_string(),
+            )
+        }
+    };
+    match crate::stage::parse_stage_output(&exec_txt) {
+        Ok(eo) if eo.stage == StageId::Execute => {}
+        Ok(_) => {
+            return fail(
+                "final-check (e): execute.json is not a `stage: \"execute\"` \
+                 Stage Output"
+                    .to_string(),
+            )
+        }
+        Err(msg) => {
+            return fail(format!(
+                "final-check (e): execute.json is not schema-valid: {msg}"
+            ))
+        }
+    }
+    let porcelain = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(worktree)
+        .output();
+    match porcelain {
+        Ok(o) if o.status.success() => {
+            if String::from_utf8_lossy(&o.stdout).trim().is_empty() {
+                return fail(
+                    "final-check (e): the lane worktree has an empty change \
+                     set — a success verify with nothing to review is \
+                     inconsistent"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return fail(
+                "final-check (e): `git status --porcelain` failed in the \
+                 lane worktree"
+                    .to_string(),
+            )
+        }
+    }
+
+    // (f) defensive: no blocking/pending/blocked follow-up conflict
+    //     (already gate-Blocked, never reaches here).
+    if verify_out
+        .follow_up_requests
+        .iter()
+        .any(|f| f.kind == crate::stage::FollowUpKind::Blocking || f.blocks_current_job)
+    {
+        return fail(
+            "final-check (f): a blocking follow-up conflicts with a \
+             reviewable transition"
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
 /// Run the Execute stage choosing the runner from the stage's declared
 /// Runner (D5). A shell execute stage runs via #46's LocalStageRunner in
 /// the worktree (the command writes the pr drafts + execute.json —
@@ -893,6 +1314,136 @@ pub async fn run_execute_via_container(
     // outcome from execute.json, never the provider/exit code.
     let runner = LocalStageRunner::with_artifact_dir(worktree_path.to_path_buf(), &artifact_dir);
     run_execute_stage(
+        issue_number,
+        worktree_path,
+        repo,
+        default_branch,
+        &runner,
+        store,
+        state,
+    )
+    .await
+}
+
+/// Run the Verify stage choosing the runner from the stage's declared
+/// Runner (D4). A shell verify stage runs via #46's LocalStageRunner in
+/// the worktree (the command writes verify.json — the #46 boundary). An
+/// agent runner (claude/codex/gemini) spawns #47's real ubuntu:24.04
+/// LaneContainer (run_in_ubuntu("verify", rendered_command)) which
+/// produces verify.json; then the SAME LocalStageRunner agent arm only
+/// READS verify.json and the gate decides the outcome from the artifact
+/// — NEVER from the provider or the container exit code.
+///
+/// On the agent path the resulting container_id is persisted via a FULL
+/// set_job_runtime rebuilt from the durable JobRow: the #47/#48-persisted
+/// worktree_path/branch_name/stage_output_path/pr_number/pr_url are
+/// carried forward unchanged and last_heartbeat_at is refreshed to
+/// now(); only container_id is added. set_job_runtime is a full
+/// overwrite, so a partial would NULL the lane's fields; we rebuild the
+/// complete set. On the shell path no container is spawned and
+/// container_id stays whatever it was.
+///
+/// This is the verify-issue handler's entry point. It does NOT run any
+/// git operation (#49 marks reviewable only; the PR lifecycle is #50).
+pub async fn run_verify_via_container(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+) -> Result<GateOutcome> {
+    // Resolve the claimed job + the lane worktree precondition + the
+    // verify stage's declared runner up front (loud Err on absence —
+    // mirrors run_verify_stage; no premature state mutation).
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("looking up the claimed job")?
+        .with_context(|| {
+            format!("issue {issue_number} has no claimed job; run `claim-issue` first")
+        })?;
+    let persisted_worktree = job.worktree_path.clone().with_context(|| {
+        format!("issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first")
+    })?;
+    anyhow::ensure!(
+        std::path::Path::new(&persisted_worktree).is_dir(),
+        "the persisted lane worktree {persisted_worktree} does not exist; \
+         run `run-lane {issue_number}` first"
+    );
+    let workflow_path = worktree_path.join("OVERMIND_WORKFLOW.md");
+    let loaded = workflow::load(&workflow_path)
+        .map_err(|e| anyhow::anyhow!("loading workflow for verify: {}", e.detail()))?;
+    let artifact_dir = loaded.manifest.artifact_dir_resolved().to_string();
+    let vars = RenderVars {
+        issue_number,
+        repo: repo.to_string(),
+        default_branch: default_branch.to_string(),
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        // Durable JobRow.branch_name is the source of truth (see
+        // run_verify_stage); reconstruct only if it was never persisted.
+        branch_name: job
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| format!("overmind/issue-{issue_number}")),
+    };
+    let rendered = workflow::render(&loaded, &vars)
+        .map_err(|e| anyhow::anyhow!("workflow regressed since claim: {}", e.detail()))?;
+    let verify_stage = rendered
+        .stages
+        .iter()
+        .find(|s| s.id == "verify")
+        .with_context(|| "rendered workflow has no `verify` stage (invariant)")?;
+
+    // D4: for an agent runner, spawn #47's LaneContainer to actually
+    // produce verify.json inside ubuntu:24.04, persist the container_id
+    // FULL (rebuilt from the JobRow), THEN run the standard
+    // run_verify_stage whose agent arm only READS verify.json (the gate
+    // still decides from the artifact). For a shell runner there is no
+    // container — run_verify_stage runs the command directly.
+    if matches!(
+        verify_stage.runner,
+        Runner::Claude | Runner::Codex | Runner::Gemini
+    ) {
+        let command = verify_stage.rendered.clone().unwrap_or_default();
+        // `_stage_id` is for tracing only — NEVER a provider branch for
+        // the OUTCOME (D4). The container runs the agent's rendered
+        // command; in production the worktree is bind-mounted (Phase 2c)
+        // — Phase 2a proves the wiring + the durable container_id and
+        // always fails closed (F1).
+        let lc = crate::lane::LaneContainer::connect()
+            .context("connecting to Docker for the verify LaneContainer")?;
+        let run = lc
+            .run_in_ubuntu("verify", &command)
+            .await
+            .context("spawning the verify LaneContainer")?;
+        // FULL set_job_runtime rebuilt from the durable JobRow: the
+        // #47/#48 fields are carried forward UNCHANGED, only container_id
+        // is added. A partial would NULL worktree_path/branch_name etc.
+        let rt = crate::state::RuntimeFields {
+            worktree_path: job.worktree_path.clone(),
+            container_id: Some(run.container_id.clone()),
+            stage_output_path: job.stage_output_path.clone(),
+            branch_name: job.branch_name.clone(),
+            pr_number: job.pr_number.clone(),
+            pr_url: job.pr_url.clone(),
+            last_heartbeat_at: Some(now()),
+        };
+        state
+            .set_job_runtime(&job.job_id, &rt)
+            .await
+            .context("persisting the verify container_id (full RuntimeFields)")?;
+    }
+
+    // Either way the SAME run_verify_stage applies (its shell arm runs
+    // the command; its agent arm only READS verify.json — the
+    // #46-documented LocalStageRunner boundary). The gate + the Final
+    // Transition Check decide the outcome from verify.json + the lane
+    // worktree, never the provider/exit code.
+    let runner = LocalStageRunner::with_artifact_dir(worktree_path.to_path_buf(), &artifact_dir);
+    run_verify_stage(
         issue_number,
         worktree_path,
         repo,
@@ -1176,6 +1727,119 @@ mod gate_tests {
         );
         assert_eq!(
             gate_stage(StageId::Plan, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    fn out_verify(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Verify,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn gate_verify_proceeds_on_success_with_verify_stage() {
+        let g = gate_verify(&out_verify(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn gate_verify_rejects_a_plan_artifact_as_invalid_stage_output() {
+        // A misrouted plan artifact fed to the verify gate is a hard
+        // failure (Rule 1 with expected = Verify), never silently
+        // accepted — the mirror of gate_plan/gate_execute rejecting a
+        // foreign artifact.
+        let g = gate_verify(&out(StageStatus::Success, None)); // out() is StageId::Plan
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_verify_rejects_an_execute_artifact_as_invalid_stage_output() {
+        // Symmetric: a misrouted execute artifact fed to the verify gate
+        // is also Failed(invalid_stage_output).
+        let g = gate_verify(&out_exec(StageStatus::Success, None)); // out_exec() is StageId::Execute
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_verify_pending_blocked_failed_carry_their_codes() {
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Pending,
+                Some(ReasonCode::AmbiguousRequirements)
+            )),
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements)
+        );
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Blocked,
+                Some(ReasonCode::RepoPolicyDenied)
+            )),
+            GateOutcome::Blocked(ReasonCode::RepoPolicyDenied)
+        );
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Failed,
+                Some(ReasonCode::InvalidStageOutput)
+            )),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    #[test]
+    fn gate_verify_blocking_follow_up_forces_blocked_even_on_success() {
+        let mut o = out_verify(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_verify(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn gate_stage_is_id_parameterized_for_verify_too() {
+        // The generalized core extended to the third stage: a verify
+        // artifact gates clean for expected=Verify and fails for
+        // expected=Plan/Execute; symmetric for plan/execute artifacts
+        // against expected=Verify. gate_stage itself is UNCHANGED — this
+        // pins that the existing parameterization already covers Verify.
+        let plan_art = out(StageStatus::Success, None);
+        let exec_art = out_exec(StageStatus::Success, None);
+        let verify_art = out_verify(StageStatus::Success, None);
+        assert_eq!(
+            gate_stage(StageId::Verify, &verify_art),
+            GateOutcome::Proceed
+        );
+        assert_eq!(
+            gate_stage(StageId::Verify, &plan_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Verify, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Plan, &verify_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Execute, &verify_art),
             GateOutcome::Failed(ReasonCode::InvalidStageOutput)
         );
     }
@@ -2169,5 +2833,724 @@ mod orchestration_tests {
             Some(wt.to_string_lossy().as_ref())
         );
         assert_eq!(row.stage_output_path.as_deref(), Some(".overmind/stages"));
+    }
+
+    /// A workflow whose `execute` stage stages a real change set + the
+    /// PR drafts + execute.json, and whose `verify` shell stage runs the
+    /// workflow-required validation command and writes a schema-valid
+    /// verify.json whose evidence attests the command + the verify.log
+    /// path (the Phase-2a evidence convention final_transition_check
+    /// validates). The COMMAND owns writing the artifacts (D3 precedent);
+    /// run_verify_stage / the runner never write them.
+    const VERIFY_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"mkdir -p .overmind/stages .overmind/pr && echo changed > tracked.txt && printf 'T' > .overmind/pr/title.md && printf 'B' > .overmind/pr/body.md && printf 'C' > .overmind/pr/commit_message.md && printf '%s' '{\\\"stage\\\":\\\"execute\\\",\\\"status\\\":\\\"success\\\",\\\"summary\\\":\\\"impl done\\\",\\\"evidence\\\":[\\\"changed-files: tracked.txt\\\"],\\\"next_action\\\":\\\"verify\\\",\\\"follow_up_requests\\\":[],\\\"workpad_update\\\":{},\\\"error\\\":null}' > .overmind/stages/execute.json\"\n  - id: verify\n    runner: shell\n    command: \"echo verifying-now\"\n---\n# docs\n";
+
+    /// Stage the execute artifacts (change set + pr drafts +
+    /// execute.json) into `wt` exactly as a prior #48 execute-issue
+    /// would, so the Final Transition Check (Task 4) has real inputs.
+    /// Idempotent; called by the verify fixtures + the Task-4 negatives.
+    fn stage_execute_artifacts(wt: &std::path::Path) {
+        std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
+        std::fs::create_dir_all(wt.join(".overmind/pr")).unwrap();
+        std::fs::write(wt.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(wt.join(".overmind/pr/title.md"), "T").unwrap();
+        std::fs::write(wt.join(".overmind/pr/body.md"), "B").unwrap();
+        std::fs::write(wt.join(".overmind/pr/commit_message.md"), "C").unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/execute.json"),
+            "{\"stage\":\"execute\",\"status\":\"success\",\"summary\":\"impl done\",\
+             \"evidence\":[\"changed-files: tracked.txt\"],\"next_action\":\"verify\",\
+             \"follow_up_requests\":[],\"workpad_update\":{},\"error\":null}",
+        )
+        .unwrap();
+    }
+
+    /// Write a schema-valid verify.json under `wt/.overmind/stages/`
+    /// whose evidence attests `cmd` + the verify.log path. `status`
+    /// drives the gate; `cmd`/`extra_evidence` let the Task-4 negatives
+    /// perturb a single sub-check. Also touches the referenced
+    /// verify.log so sub-check (d) passes on the positive path.
+    fn write_verify_json(wt: &std::path::Path, status: &str, cmd: &str, extra_evidence: &[&str]) {
+        std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
+        std::fs::create_dir_all(wt.join(".overmind/logs")).unwrap();
+        std::fs::write(wt.join(".overmind/logs/verify.log"), "ok\n").unwrap();
+        let mut ev: Vec<String> = vec![
+            format!("verify-command: {cmd}"),
+            "log: .overmind/logs/verify.log".to_string(),
+        ];
+        for e in extra_evidence {
+            ev.push((*e).to_string());
+        }
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        let err = if status == "failed" {
+            "{\"code\":\"invalid_stage_output\",\"message\":\"m\"}"
+        } else {
+            "null"
+        };
+        std::fs::write(
+            wt.join(".overmind/stages/verify.json"),
+            format!(
+                "{{\"stage\":\"verify\",\"status\":\"{status}\",\"summary\":\"verified\",\
+                 \"evidence\":{ev_json},\"next_action\":\"open PR (deferred to #50)\",\
+                 \"follow_up_requests\":[],\"workpad_update\":{{}},\"error\":{err}}}"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Seed a claimed job with a REAL git worktree (so sub-check (e)'s
+    /// `git status --porcelain` succeeds). `git init -q -b main`, user
+    /// config, OVERMIND_WORKFLOW.md + tracked.txt committed, then a lane
+    /// worktree via `ensure_worktree`, `write_worktree_exclude`, and
+    /// `stage_execute_artifacts` (which overwrites tracked.txt so git
+    /// status is NON-empty). The JobRow is seeded with `worktree_path`
+    /// pointing at the lane worktree and `branch_name:
+    /// Some("overmind/issue-49")`. Returns `(state, store,
+    /// lane_worktree_path, repo_dir, lane_base_dir)` — BOTH TempDirs are
+    /// returned so they are not dropped early.
+    async fn verify_fixture() -> (
+        StateStore,
+        FakeWorkpadStore,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+            assert!(st.success(), "git {a:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 49, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        // stage_execute_artifacts overwrites tracked.txt ("changed\n") so
+        // `git status --porcelain` is NON-empty (sub-check (e) passes).
+        stage_execute_artifacts(&lane.worktree_path);
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-49".into(),
+            attempt_id: "job-49-1".into(),
+            issue_number: 49,
+            state: "executing".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "execute".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-49".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(49, "## Overmind Workpad\nexecuting")
+            .await
+            .unwrap();
+        let wt = lane.worktree_path.clone();
+        (state, store, wt, dir, base)
+    }
+
+    #[tokio::test]
+    async fn verify_stage_proceeds_and_marks_reviewable_workpad_reflects_it() {
+        // Post-T4: a clean gate_verify Proceed + a passing
+        // final_transition_check sets the durable job.state to the
+        // free-form `"reviewable"` marker while the Workpad stays
+        // `verifying` and REFLECTS the reviewable outcome in its body
+        // (Reviewable is NOT a 9th WorkpadState — D2).
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_verify_stage(
+            49,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        // Durable jobs row is the free-form `"reviewable"` marker (D2).
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(row.state, "reviewable");
+        assert_eq!(row.stage, "verify");
+        assert_eq!(row.container_id, None);
+        // The Workpad stays `verifying` but its body REFLECTS reviewable
+        // (state still `verifying`; the reason marker is `reviewable`;
+        // the summary conveys the #50 deferral). Reviewable is NOT a 9th
+        // WorkpadState.
+        let wp = store.find(49).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "verifying");
+        assert_eq!(v["stage"], "verify");
+        assert_eq!(v["reason"], "reviewable");
+        assert!(
+            wp.body.contains("reviewable") && wp.body.contains("#50"),
+            "the Workpad body must reflect the reviewable outcome + the \
+             #50 deferral: {}",
+            wp.body
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_stage_requires_a_prior_run_lane_worktree() {
+        // D4 precondition: a claimed job whose worktree_path is NULL
+        // (run-lane never ran) -> loud Err, no verifying transition.
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-49".into(),
+            attempt_id: "job-49-1".into(),
+            issue_number: 49,
+            state: "executing".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "execute".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: None, // run-lane NOT run
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_verify_stage(
+            49,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "verify without a prior run-lane worktree must fail loudly"
+        );
+        let msg = format!("{:#}", res.unwrap_err());
+        assert!(
+            msg.contains("run-lane") || msg.contains("worktree"),
+            "error must point at the missing lane worktree: {msg}"
+        );
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(row.state, "executing", "no premature transition");
+    }
+
+    #[tokio::test]
+    async fn verify_stage_no_claimed_job_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().to_path_buf();
+        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        let runner = LocalStageRunner::new(repo_path.clone());
+        let res = run_verify_stage(
+            778,
+            &repo_path,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "verifying an unclaimed issue must fail loudly"
+        );
+        assert!(store.find(778).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_stage_missing_verify_json_is_failed() {
+        // A missing verify.json -> gate_verify Failed BEFORE the Final
+        // Transition Check runs: Workpad/job `failed`, NOT reviewable.
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
+        let noop_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), noop_wf).unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_verify_stage(
+            49,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok (a missing artifact is a gate Failed, not an Err)");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_ne!(
+            row.state, "reviewable",
+            "a failed verify is never reviewable"
+        );
+        let wp = store.find(49).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["reason"], "invalid_stage_output");
+    }
+
+    /// A real git repo + lane worktree (the #47 per-worktree exclude in
+    /// effect) seeded with the execute change set + pr drafts +
+    /// execute.json + VERIFY_WF. Returns (state, store, lane worktree,
+    /// the two TempDirs to keep alive).
+    async fn verify_real_worktree_fixture() -> (
+        StateStore,
+        FakeWorkpadStore,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+            assert!(st.success(), "git {a:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 49, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        // The prior execute-issue staged these into the lane worktree.
+        stage_execute_artifacts(&lane.worktree_path);
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-49".into(),
+            attempt_id: "job-49-1".into(),
+            issue_number: 49,
+            state: "executing".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "execute".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-49".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(49, "## Overmind Workpad\nexecuting")
+            .await
+            .unwrap();
+        let wt = lane.worktree_path.clone();
+        (state, store, wt, dir, base)
+    }
+
+    async fn run_verify_real(
+        state: &StateStore,
+        store: &FakeWorkpadStore,
+        wt: &std::path::Path,
+    ) -> GateOutcome {
+        let runner = LocalStageRunner::with_artifact_dir(wt.to_path_buf(), ".overmind");
+        run_verify_stage(
+            49,
+            wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            store,
+            state,
+        )
+        .await
+        .expect("infra ok")
+    }
+
+    #[tokio::test]
+    async fn final_check_full_pass_marks_reviewable_over_a_real_worktree() {
+        // Positive: a real tracked change + pr drafts + execute.json +
+        // a verify.json attesting the rendered command + an existing
+        // log path -> full final-check pass -> durable `reviewable`,
+        // Workpad reflects it.
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Proceed);
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(row.state, "reviewable");
+        let wp = store.find(49).await.unwrap().unwrap();
+        assert!(wp.body.contains("reviewable") && wp.body.contains("#50"));
+    }
+
+    #[tokio::test]
+    async fn final_check_a_defensive_non_success_is_failed_not_reviewable() {
+        // (a) defensive: a verify.json the gate would Proceed on cannot
+        // be non-success (the gate already rejects that). This pins the
+        // defensive re-assert by feeding final_transition_check directly
+        // a non-success output (gate Proceed is structurally implied for
+        // the run_verify_stage path; this exercises the (a) branch).
+        let (_state, _store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        let bad = StageOutput {
+            stage: StageId::Verify,
+            status: StageStatus::Failed,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: None,
+        };
+        let r = final_transition_check(&wt, ".overmind", &bad, Some("echo verifying-now"));
+        let (code, detail) = r.expect_err("non-success must fail the final check");
+        assert_eq!(code, ReasonCode::InvalidStageOutput);
+        assert!(detail.contains("(a)"), "detail: {detail}");
+    }
+
+    #[tokio::test]
+    async fn final_check_b_missing_command_attestation_is_failed() {
+        // (b) negative: verify.json omits the `verify-command:` evidence
+        // for the rendered command -> Failed(invalid_stage_output), job
+        // failed, NOT reviewable.
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        // evidence attests a DIFFERENT command than the rendered one.
+        write_verify_json(&wt, "success", "some-other-command", &[]);
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_ne!(row.state, "reviewable");
+        let wp = store.find(49).await.unwrap().unwrap();
+        assert!(
+            wp.body.contains("invalid_stage_output") && wp.body.contains("(b)"),
+            "the Workpad reason must carry the failing sub-check: {}",
+            wp.body
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_c_self_reported_nonzero_exit_is_failed() {
+        // (c) negative: an evidence string self-reports `exit-code: 1`
+        // while status is success -> Failed.
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        write_verify_json(
+            &wt,
+            "success",
+            "echo verifying-now",
+            &["exit-code: 1 (a sub-command failed)"],
+        );
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_d_missing_referenced_log_path_is_failed() {
+        // (d) negative: an evidence path token references a file that
+        // does not exist under the worktree -> Failed.
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        write_verify_json(
+            &wt,
+            "success",
+            "echo verifying-now",
+            &["log: .overmind/logs/does-not-exist.log"],
+        );
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_e_missing_pr_draft_is_failed() {
+        // (e) negative: a PR draft is missing -> Failed (verify is
+        // inconsistent with the PR draft).
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        std::fs::remove_file(wt.join(".overmind/pr/body.md")).unwrap();
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_e_missing_execute_json_is_failed() {
+        // (e) negative: execute.json absent -> verify did not build on a
+        // real execute -> Failed.
+        let (state, store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        std::fs::remove_file(wt.join(".overmind/stages/execute.json")).unwrap();
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_e_empty_change_set_is_failed() {
+        // (e) negative: a "success" verify with a zero tracked change
+        // set has nothing to review -> Failed. Build a clean lane
+        // worktree (no tracked modification) but still stage the
+        // artifacts so only the change-set sub-check trips.
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            assert!(Command::new("git")
+                .args(a)
+                .current_dir(p)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 49, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        let wt = lane.worktree_path.clone();
+        // Stage the artifacts but DO NOT modify any tracked file (so
+        // `git status --porcelain` is empty — only .overmind/ which is
+        // excluded).
+        std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
+        std::fs::create_dir_all(wt.join(".overmind/pr")).unwrap();
+        std::fs::write(wt.join(".overmind/pr/title.md"), "T").unwrap();
+        std::fs::write(wt.join(".overmind/pr/body.md"), "B").unwrap();
+        std::fs::write(wt.join(".overmind/pr/commit_message.md"), "C").unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/execute.json"),
+            "{\"stage\":\"execute\",\"status\":\"success\",\"summary\":\"s\",\
+             \"evidence\":[],\"next_action\":\"verify\",\"follow_up_requests\":[],\
+             \"workpad_update\":{},\"error\":null}",
+        )
+        .unwrap();
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let state = StateStore::open(&url).await.unwrap();
+        let row = JobRow {
+            job_id: "job-49".into(),
+            attempt_id: "job-49-1".into(),
+            issue_number: 49,
+            state: "executing".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "execute".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-17T00:00:00Z".into(),
+            updated_at: "2026-05-17T00:00:00Z".into(),
+            worktree_path: Some(wt.to_string_lossy().to_string()),
+            container_id: None,
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-49".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T00:00:00Z".into()),
+        };
+        state.claim_job(&row).await.unwrap();
+        let store = FakeWorkpadStore::new();
+        store
+            .create(49, "## Overmind Workpad\nexecuting")
+            .await
+            .unwrap();
+        let g = run_verify_real(&state, &store, &wt).await;
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_check_f_blocking_follow_up_is_failed_defensive() {
+        // (f) defensive: a success verify.json carrying a blocking
+        // follow-up is gate-Blocked BEFORE the final check (so it never
+        // reaches (f) via run_verify_stage). Exercise (f) directly to
+        // pin the belt-and-suspenders branch.
+        let (_state, _store, wt, _d, _b) = verify_real_worktree_fixture().await;
+        let mut o = StageOutput {
+            stage: StageId::Verify,
+            status: StageStatus::Success,
+            summary: "s".into(),
+            evidence: vec!["verify-command: echo verifying-now".into()],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: None,
+        };
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        let r = final_transition_check(&wt, ".overmind", &o, Some("echo verifying-now"));
+        let (code, detail) = r.expect_err("a blocking follow-up must fail (f)");
+        assert_eq!(code, ReasonCode::InvalidStageOutput);
+        assert!(detail.contains("(f)"), "detail: {detail}");
+    }
+
+    #[tokio::test]
+    async fn verify_stage_misrouted_execute_artifact_is_failed() {
+        // A verify run whose verify.json is actually a `stage:"execute"`
+        // artifact -> gate_verify Rule 1 (expected=Verify) rejects it
+        // BEFORE the final check; job/Workpad failed, NOT reviewable.
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
+        std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
+        std::fs::write(
+            wt.join(".overmind/stages/verify.json"),
+            "{\"stage\":\"execute\",\"status\":\"success\",\"summary\":\"x\",\
+             \"evidence\":[],\"next_action\":\"n\",\"follow_up_requests\":[],\
+             \"workpad_update\":{},\"error\":null}",
+        )
+        .unwrap();
+        let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
+        let g = run_verify_stage(
+            49,
+            &wt,
+            "Ciscodefran/overmind",
+            "main",
+            &runner,
+            &store,
+            &state,
+        )
+        .await
+        .expect("infra ok");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        assert_eq!(
+            state.find_job_by_issue(49).await.unwrap().unwrap().state,
+            "failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_verify_path_persists_no_container_id() {
+        // D4: the shell verify path is unaffected by the agent wiring —
+        // container_id stays None, the #47/#48-persisted runtime fields
+        // are preserved, and a clean run reaches `reviewable`.
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
+        write_verify_json(&wt, "success", "echo verifying-now", &[]);
+        let g = run_verify_via_container(49, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("infra ok");
+        assert_eq!(g, GateOutcome::Proceed);
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert_eq!(
+            row.container_id, None,
+            "the shell verify path spawns no container"
+        );
+        assert_eq!(row.state, "reviewable");
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(row.stage_output_path.as_deref(), Some(".overmind/stages"));
+    }
+
+    #[tokio::test]
+    async fn verify_via_lane_container_persists_container_id_when_docker_optin() {
+        if !docker_or_skip() {
+            eprintln!(
+                "verify_via_lane_container_persists_container_id_when_docker_optin: \
+                 skipped (set OVERMIND_DOCKER_TESTS=1 to run)"
+            );
+            return;
+        }
+        // F1 (mirrors #48): the ubuntu:24.04 lane container has
+        // auto_remove=true and NO host bind mount (that is Phase 2c), so
+        // the agent's verify.json never reaches the host worktree -> the
+        // gate Fails closed (invalid_stage_output). This test pins the
+        // container_id wiring + the honest fail-closed outcome, NOT a
+        // green agent pipeline.
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
+        // Override the verify stage to an agent runner so
+        // run_verify_via_container takes the LaneContainer arm.
+        let agent_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: claude\n    prompt_template: \"echo verifying-now\"\n---\n# docs\n";
+        std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), agent_wf).unwrap();
+        let g = run_verify_via_container(49, &wt, "Ciscodefran/overmind", "main", &store, &state)
+            .await
+            .expect("LaneContainer verify infra ok");
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+        // The container_id was persisted FULL (rebuilt from the JobRow:
+        // worktree_path/branch_name/stage_output_path preserved, NOT
+        // cleared to NULL — set_job_runtime is a full overwrite).
+        let row = state.find_job_by_issue(49).await.unwrap().unwrap();
+        assert!(
+            row.container_id
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
+            "container_id persisted from the LaneContainer run"
+        );
+        assert_eq!(
+            row.worktree_path.as_deref(),
+            Some(wt.to_string_lossy().as_ref()),
+            "the rebuilt RuntimeFields preserved worktree_path (full overwrite, not partial)"
+        );
+        assert_eq!(row.branch_name.as_deref(), Some("overmind/issue-49"));
+        // A fail-closed agent verify is `failed`, never `reviewable`.
+        assert_eq!(row.state, "failed");
     }
 }

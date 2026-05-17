@@ -101,9 +101,7 @@ impl ReasonCode {
             ReasonCode::DestructiveCommandApprovalRequired => {
                 "destructive_command_approval_required"
             }
-            ReasonCode::TestFailureNeedsProductDecision => {
-                "test_failure_needs_product_decision"
-            }
+            ReasonCode::TestFailureNeedsProductDecision => "test_failure_needs_product_decision",
             ReasonCode::ImplementationChoiceRequired => "implementation_choice_required",
             ReasonCode::TemporaryExternalAccessNeeded => "temporary_external_access_needed",
             ReasonCode::InvalidWorkflow => "invalid_workflow",
@@ -185,8 +183,7 @@ pub fn parse_stage_output(text: &str) -> Result<StageOutput, String> {
     // Pre-check: parse as a raw JSON object and verify all 8 required
     // keys are present. An absent key is schema-invalid even for Option
     // fields (e.g. `error` must appear as `"error": null`, not be absent).
-    let raw: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let raw: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     const REQUIRED: &[&str] = &[
         "stage",
         "status",
@@ -200,9 +197,7 @@ pub fn parse_stage_output(text: &str) -> Result<StageOutput, String> {
     if let Some(obj) = raw.as_object() {
         for key in REQUIRED {
             if !obj.contains_key(*key) {
-                return Err(format!(
-                    "missing field `{key}` at line 1 column 1"
-                ));
+                return Err(format!("missing field `{key}` at line 1 column 1"));
             }
         }
     }
@@ -334,7 +329,10 @@ mod stage_tests {
         assert!(!f.blocks_current_job);
         assert_eq!(f.title, "clarify scope");
         assert_eq!(f.labels, vec!["question".to_string()]);
-        assert_eq!(o.workpad_update["note"], serde_json::json!("needs decision"));
+        assert_eq!(
+            o.workpad_update["note"],
+            serde_json::json!("needs decision")
+        );
     }
 
     #[test]

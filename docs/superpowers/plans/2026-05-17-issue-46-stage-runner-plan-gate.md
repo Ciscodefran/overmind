@@ -936,6 +936,7 @@ impl GateOutcome {
 /// 4. `pending`/`blocked` require `error` present AND `error.code`'s
 ///    `kind()` to match the status family; else contract violation.
 /// 5. `failed` requires `error` present; its code is reported as-is.
+///
 /// Any contract violation → `Failed(invalid_stage_output)`.
 pub fn gate_plan(o: &StageOutput) -> GateOutcome {
     // Rule 1: id-based validation (never provider-based).
@@ -2505,3 +2506,7 @@ Adversarial-review findings applied (resolutions taken as given, not re-decided)
 ## Execution-discovered plan defect (Task 2, 2026-05-17)
 
 Adversarial-review fix m1 ("remove `#[serde(default)]` to make all 8 `StageOutput` fields required-present") was insufficient for the `error: Option<StageError>` field: serde treats an `Option<T>` field as implicitly optional (missing key → `None`) regardless of `#[serde(default)]`, and `#[serde(deny_unknown_fields)]` rejects only *unknown* keys, not *absent* ones — so a 7-field JSON omitting `error` still deserialized successfully, failing `missing_a_required_field_is_a_parse_error`. Resolved by a raw-JSON 8-key presence pre-pass in `parse_stage_output` (above) before typed deserialization. Upholds the "all 8 required-present" contract, keeps the test authoritative (not weakened), no provider branching, `deny_unknown_fields` retained. Plan corrected to match the implementation (`188acb0`).
+
+## Execution-discovered plan defect (Task 3, 2026-05-17)
+
+The literal `gate_plan` doc-comment in Task 3 Step 3 placed the closing summary line (`/// Any contract violation → ...`) directly after the numbered rule list with no blank `///` separator. Clippy reads this as an unindented list continuation and emits `clippy::doc_lazy_continuation` — harmless at the Task 3 checkpoint (clippy is not yet `-D warnings`-gated) but a hard build failure once Task 6 Step 4 runs `cargo clippy --workspace --all-targets -- -D warnings`. Resolved by inserting a blank `///` line before the summary so it is a standalone paragraph (semantically correct — it is not a sixth rule). Behavior-neutral (doc-comment only); no logic, signature, or test change. Plan code block above corrected to match the implementation so plan==code.

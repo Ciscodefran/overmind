@@ -162,6 +162,25 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2a Verify stage: run the `verify` stage for a
+    /// previously-claimed issue INSIDE its existing lane worktree (a
+    /// prior `run-lane` + `execute-issue` must have prepared it). The
+    /// stage runs the workflow-required validation command(s) and writes
+    /// a schema-valid `.overmind/stages/verify.json`. On a clean gate +
+    /// the master's Final Transition Check the durable job is marked
+    /// `reviewable` (the Workpad stays `verifying` and reflects it). It
+    /// does NOT create the PR or commit/push (that is #50). Workpad ->
+    /// `verifying` then the gate / final-check outcome.
+    VerifyIssue {
+        /// Issue number whose claimed job to run the verify stage for.
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        /// Prepared local repo containing OVERMIND_WORKFLOW.md (used to
+        /// resolve the GitHub repo/branch; the verify stage runs in the
+        /// persisted lane worktree from the prior `run-lane`).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -227,6 +246,10 @@ fn main() -> ExitCode {
             issue_number,
             repo_path,
         }) => run_execute_issue(&cli.config, issue_number, &repo_path),
+        Some(Commands::VerifyIssue {
+            issue_number,
+            repo_path,
+        }) => run_verify_issue(&cli.config, issue_number, &repo_path),
     }
 }
 
@@ -998,6 +1021,145 @@ fn run_execute_issue(
                 let _ = writeln!(
                     io::stderr(),
                     "error: execute-issue infrastructure failure: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_verify_issue(
+    config_path: &std::path::Path,
+    issue_number: u64,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    // Resolve the gh-backed store synchronously BEFORE the runtime —
+    // shells out to `gh` (blocking), mirroring run_execute_issue.
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    // Reuse the resolved slug + default branch (no second `gh repo
+    // view`); both shell out to `gh` (blocking), mirroring
+    // run_execute_issue — they reconstruct RenderVars faithfully so the
+    // verify stage renders identically to claim time.
+    let repo_slug = store.slug().to_string();
+    let default_branch = repo_default_branch(repo_path);
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Presence + precondition checks (operator errors -> exit 2,
+        // never a silent proceed). run_verify_via_container re-reads
+        // the row + re-checks the worktree itself; this gives a clear,
+        // early, distinct message for each missing precondition.
+        let job = match state.find_job_by_issue(issue_number as i64).await {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no claimed job; run `claim-issue {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: looking up claimed job: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        match job.worktree_path.as_deref() {
+            Some(p) if std::path::Path::new(p).is_dir() => { /* lane worktree ready */ }
+            _ => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        // The verify stage runs INSIDE the persisted lane worktree (the
+        // prior run-lane created it + the per-worktree exclude; the
+        // prior execute-issue staged the change set + pr drafts +
+        // execute.json the Final Transition Check validates).
+        let worktree = std::path::PathBuf::from(
+            job.worktree_path.expect("checked Some above"),
+        );
+        match overmind::plan_gate::run_verify_via_container(
+            issue_number,
+            &worktree,
+            &repo_slug,
+            &default_branch,
+            &store,
+            &state,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let reason = outcome
+                    .reason()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                // On a clean Verify Gate + Final Transition Check pass
+                // the durable job.state is the free-form `"reviewable"`
+                // marker (D2) while the Workpad stays `verifying`. Re-read
+                // the row so the CLI line surfaces the reviewable outcome
+                // with a `(reviewable)` suffix; a Proceed that did NOT
+                // reach reviewable is impossible (Proceed only survives a
+                // passing final check) but the check is defensive.
+                let reviewable = matches!(
+                    outcome,
+                    overmind::plan_gate::GateOutcome::Proceed
+                ) && state
+                    .find_job_by_issue(issue_number as i64)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|j| j.state == "reviewable")
+                    .unwrap_or(false);
+                let suffix = if reviewable { " (reviewable)" } else { "" };
+                println!(
+                    "verify-issue {issue_number}: {}{reason}{suffix} (lane worktree; see Overmind Workpad)",
+                    // Proceed prints "verifying" via the verify-accurate
+                    // label (the Workpad stays `verifying` and reflects
+                    // reviewable in its body); the non-proceed outcomes
+                    // print their stage-agnostic workpad_state().
+                    // GateOutcome::workpad_state() is left UNCHANGED (D3).
+                    match outcome {
+                        overmind::plan_gate::GateOutcome::Proceed => "verifying",
+                        _ => outcome.workpad_state(),
+                    }
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: verify-issue infrastructure failure: {e:#}"
                 );
                 ExitCode::from(1)
             }

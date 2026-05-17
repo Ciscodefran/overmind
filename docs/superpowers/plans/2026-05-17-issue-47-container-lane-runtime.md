@@ -4,9 +4,9 @@
 
 **Goal:** Add a single-account, single-lane **Lane** runtime that owns a git **worktree**, a resolved **Artifact Dir**, and a **Runtime Durable Record**. The lane creates the worktree + branch `overmind/issue-<N>`, writes a worktree-local git-exclude for the resolved artifact dir, scaffolds the full `.overmind/` **Artifact Tree** skeleton (`issue.json`, `workflow.json`, empty `stages/`, `logs/`, `pr/` dirs), persists all 12 durable-state fields (7 new columns added by migration v3), and runs **#46's `run_plan_stage` unchanged** inside the worktree against real artifacts/logs. A real `bollard` `ubuntu:24.04` container backing for agent runners is implemented and unit-tested but gated behind `OVERMIND_DOCKER_TESTS=1`; the default unit tests + the slice47 functional smoke prove the worktree+artifact+durable+exclude pipeline with a provider-agnostic **shell** stage (no real agent in CI). No provider branches anywhere: the lane and container depend only on the stage id + the `StageRunner` contract, never on `Runner::Claude` vs `Runner::Codex` to decide an outcome.
 
-**Architecture:** One new master module, `lane`, behind a small interface, plus an additive durable-state migration and a workflow manifest field. `lane` owns `Lane` (the worktree path + resolved artifact dir + the seven runtime durable fields), `ensure_worktree` (idempotent `git worktree add` with a deterministic path + branch, recovering cleanly from a pre-existing worktree), `write_worktree_exclude` (the genuinely per-worktree `info/exclude` line for the resolved artifact dir — never the shared `.git/info/exclude`, never the tracked `.gitignore`), `scaffold_artifact_tree` (writes `issue.json` + `workflow.json`, creates the empty `stages/`,`logs/`,`pr/` dirs — it does NOT write `execute.json`/`verify.json`/`pr/*` contents; those are #48/#49/#50), and `LaneContainer` (a provider-agnostic `bollard` `ubuntu:24.04` spawner for agent runners, opt-in-tested only). `state` gains migration v3 (7 nullable `TEXT` columns: `worktree_path, container_id, stage_output_path, branch_name, pr_number, pr_url, last_heartbeat_at`), `JobRow` gains the 7 matching `Option<String>` fields with NULL-safe read/write, and a focused `set_job_runtime` setter (the existing `set_job_state` signature is untouched). `workflow` gains `pub artifact_dir: Option<String>` (keeping `deny_unknown_fields`, default resolving to `.overmind`). #46's `LocalStageRunner` is parameterized by an artifact-root (`with_artifact_dir`, keeping `new` defaulting to `.overmind`) so every #46 test stays green unchanged, and `run_plan_stage` is reused — not reimplemented — inside the lane. A `run-lane` CLI verb mirrors the `plan-issue` gh-before-runtime handler.
+**Architecture:** One new master module, `lane`, behind a small interface, plus an additive durable-state migration and a workflow manifest field. `lane` owns `Lane` (the worktree path + resolved artifact dir + the seven runtime durable fields), `lane_base` (computes the collision-safe worktree base dir: `SHA-256(canonical git common-dir)` → 8-hex-digit suffix under `TMPDIR`; shared by `ensure_worktree` and the CLI handler so neither can diverge), `ensure_worktree` (idempotent `git worktree add` with a deterministic path + branch; best-effort `git worktree prune` before add clears stale admin entries; a stale non-worktree dir at the path is `remove_dir_all`'d before `worktree add` — no `-f/--force` to avoid clobbering live worktrees), `write_worktree_exclude` (the genuinely per-worktree `info/exclude` line for the resolved artifact dir — never the shared `.git/info/exclude`, never the tracked `.gitignore`), `scaffold_artifact_tree` (writes `issue.json` + `workflow.json`, creates the empty `stages/`,`logs/`,`pr/` dirs — it does NOT write `execute.json`/`verify.json`/`pr/*` contents; those are #48/#49/#50), and `LaneContainer` (a provider-agnostic `bollard` `ubuntu:24.04` spawner for agent runners, opt-in-tested only). `state` gains migration v3 (7 nullable `TEXT` columns: `worktree_path, container_id, stage_output_path, branch_name, pr_number, pr_url, last_heartbeat_at`), `JobRow` gains the 7 matching `Option<String>` fields with NULL-safe read/write, and a focused `set_job_runtime` setter (the existing `set_job_state` signature is untouched). `workflow` gains `pub artifact_dir: Option<String>` (keeping `deny_unknown_fields`, default resolving to `.overmind`). #46's `LocalStageRunner` is parameterized by an artifact-root (`with_artifact_dir`, keeping `new` defaulting to `.overmind`) so every #46 test stays green unchanged, and `run_plan_stage` is reused — not reimplemented — inside the lane. A `run-lane` CLI verb mirrors the `plan-issue` gh-before-runtime handler.
 
-**Tech Stack:** Rust 2021, tokio (current-thread on the master), `serde` + `serde_json` (the `issue.json`/`workflow.json` artifacts + the manifest field), `serde_yml` (the manifest), `rusqlite` via the existing `StateStore` (the additive v3 migration), `bollard` 0.17 (the `ubuntu:24.04` agent-runner container — already a master-crate workspace dependency, used by the worker `DockerSpawner`), `futures-util` (bollard streaming — already a master-crate dependency), `git` shelled via `std::process::Command` in `tokio::task::spawn_blocking` (mirrors `state.rs`/`GhWorkpadStore`/`repo_default_branch`), `chrono`/`uuid` (timestamps/ids), `tempfile` (test fixtures). The lane talks to the filesystem (the worktree + the `.overmind/` tree + the per-worktree exclude), to `git` (worktree add/branch), to SQLite (the durable record), and — only on the Docker-opt-in path — to `/var/run/docker.sock`. **No new workspace dependencies** (`bollard`/`futures-util`/`tempfile`/`async-trait`/`serde`/`serde_json`/`serde_yml`/`rusqlite`/`anyhow`/`chrono`/`uuid` are all already in `crates/master/Cargo.toml`; dev-dep `regex` already present).
+**Tech Stack:** Rust 2021, tokio (current-thread on the master), `serde` + `serde_json` (the `issue.json`/`workflow.json` artifacts + the manifest field), `serde_yml` (the manifest), `rusqlite` via the existing `StateStore` (the additive v3 migration), `bollard` 0.17 (the `ubuntu:24.04` agent-runner container — already a master-crate workspace dependency, used by the worker `DockerSpawner`), `futures-util` (bollard streaming — already a master-crate dependency), `sha2` 0.10 (`lane_base`: SHA-256 of the canonicalized git common-dir for collision-safe worktree base naming — already a master-crate workspace dependency), `git` shelled via `std::process::Command` in `tokio::task::spawn_blocking` (mirrors `state.rs`/`GhWorkpadStore`/`repo_default_branch`), `chrono`/`uuid` (timestamps/ids), `tempfile` (test fixtures). The lane talks to the filesystem (the worktree + the `.overmind/` tree + the per-worktree exclude), to `git` (worktree add/branch), to SQLite (the durable record), and — only on the Docker-opt-in path — to `/var/run/docker.sock`. **No new workspace dependencies** (`bollard`/`futures-util`/`sha2`/`tempfile`/`async-trait`/`serde`/`serde_json`/`serde_yml`/`rusqlite`/`anyhow`/`chrono`/`uuid` are all already in `crates/master/Cargo.toml`; dev-dep `regex` already present).
 
 **Issue:** [#47 — Phase 2a Impl 3: Single-account container lane runtime + artifact collection](https://github.com/Ciscodefran/overmind/issues/47) (Parent: #40; Blocked-by #45 (merged) + #46 (merged); preserves #39 umbrella invariants and `docs/superpowers/specs/2026-05-15-workflow-extensibility-and-followups.md`). Type AFK.
 
@@ -32,7 +32,7 @@ Add `pub artifact_dir: Option<String>` to `WorkflowManifest` (top-level), with `
 
 ### D4 — `run-lane <issue-number> --repo-path P` CLI verb (gh-before-runtime, reuses `run_plan_stage`)
 
-`run-lane` mirrors `plan-issue`/`claim-issue` exactly: resolve `GhWorkpadStore::from_repo_path` synchronously before the tokio current-thread runtime (it shells `gh`, blocking); reuse `store.slug()` + `repo_default_branch(repo_path)`; build the runtime; open `StateStore`; find the claimed `JobRow` (presence check — `run_plan_stage` re-reads it); create the git worktree + branch `overmind/issue-<N>`; write the worktree-local `info/exclude` for the resolved artifact dir; scaffold the artifact tree (`issue.json` + `workflow.json` + empty `stages/`,`logs/`,`pr/`); persist the runtime durable fields via `set_job_runtime`; then run the **plan** stage inside the lane via #46's `run_plan_stage` (REUSED, not reimplemented), passing the **worktree path** as `repo_path` and a `LocalStageRunner::with_artifact_dir(worktree, resolved_dir)`. Loud exit, mirroring #46: every gate outcome (proceed/pending/blocked/failed) → exit 0 with a loud stdout line; no-claimed-job → exit 2 with a clear message; infrastructure failure (gh/sqlite/git/io) → exit 1; config load failure → exit 2. Execute/Verify/PR are #48/#49/#50 — only the plan stage proves the lane.
+`run-lane` mirrors `plan-issue`/`claim-issue` exactly: resolve `GhWorkpadStore::from_repo_path` synchronously before the tokio current-thread runtime (it shells `gh`, blocking); reuse `store.slug()` + `repo_default_branch(repo_path)`; build the runtime; open `StateStore`; find the claimed `JobRow` (presence check — `run_plan_stage` re-reads it); compute the collision-safe worktree base via `lane::lane_base(repo_path)` (SHA-256 of canonicalized git common-dir, identical formula to `ensure_worktree` — the single source of truth so CLI and library cannot diverge); create the git worktree + branch `overmind/issue-<N>`; write the worktree-local `info/exclude` for the resolved artifact dir; scaffold the artifact tree (`issue.json` + `workflow.json` + empty `stages/`,`logs/`,`pr/`); persist the runtime durable fields via `set_job_runtime`; then run the **plan** stage inside the lane via #46's `run_plan_stage` (REUSED, not reimplemented), passing the **worktree path** as `repo_path` and a `LocalStageRunner::with_artifact_dir(worktree, resolved_dir)`. Loud exit, mirroring #46: every gate outcome (proceed/pending/blocked/failed) → exit 0 with a loud stdout line; no-claimed-job → exit 2 with a clear message; infrastructure failure (gh/sqlite/git/io) → exit 1; config load failure → exit 2. Execute/Verify/PR are #48/#49/#50 — only the plan stage proves the lane.
 
 ### D5 — Scope boundary
 
@@ -45,7 +45,7 @@ This contract is frozen for the slice.
 ## File map
 
 **Create:**
-- `crates/master/src/lane.rs` — `Lane`, `RuntimeFields`, `ensure_worktree` (idempotent worktree+branch), `write_worktree_exclude` (per-worktree `info/exclude`), `scaffold_artifact_tree` (`issue.json`/`workflow.json` + empty `stages/`,`logs/`,`pr/`), `run_lane` orchestration (reuses `run_plan_stage`), `LaneContainer` (provider-agnostic `bollard` `ubuntu:24.04`, `OVERMIND_DOCKER_TESTS=1`-gated test only).
+- `crates/master/src/lane.rs` — `Lane`, `RuntimeFields`, `lane_base` (collision-safe worktree base via SHA-256 of git common-dir), `ensure_worktree` (idempotent worktree+branch; prune-then-add recovery), `write_worktree_exclude` (per-worktree `info/exclude`), `scaffold_artifact_tree` (`issue.json`/`workflow.json` + empty `stages/`,`logs/`,`pr/`), `run_lane` orchestration (reuses `run_plan_stage`), `LaneContainer` (provider-agnostic `bollard` `ubuntu:24.04`, `OVERMIND_DOCKER_TESTS=1`-gated test only).
 - `scripts/test/slice47_e2e.sh` — opt-in (`OVERMIND_E2E=1`) end-to-end smoke (mirror `slice46_e2e.sh`): a plannable issue → lane worktree created + branch + per-worktree exclude written + artifact tree scaffolded + a shell `plan` stage runs inside the worktree → Workpad `planning`/proceed + durable runtime fields persisted + `git status` clean (artifact dir excluded).
 
 **Modify:**
@@ -929,7 +929,7 @@ Add an `artifact_root: PathBuf` field + a `with_artifact_dir(workdir, artifact_d
 
 - [ ] **Step 1: Write the failing test**
 
-Append to `crates/master/src/plan_gate.rs`, inside the existing `mod runner_tests` block — add this test as a new `#[tokio::test]` immediately before `mod runner_tests`'s closing `}` (the `runner_tests` module already imports `super::*`, `crate::stage::{ReasonCode, StageId, StageStatus}`, `crate::workflow::{RenderedStage, Runner}` and has the `shell_stage(cmd: &str)` helper — reuse them):
+Insert the following `#[tokio::test]` fn(s) INSIDE `mod runner_tests`, immediately before that module's closing `}` (right after the existing `fake_runner_returns_injected_output` test) — NOT at end of file (they need `super::*`/`shell_stage` in scope). The `runner_tests` module already imports `super::*`, `crate::stage::{ReasonCode, StageId, StageStatus}`, `crate::workflow::{RenderedStage, Runner}` and has the `shell_stage(cmd: &str)` helper — reuse them.
 
 ```rust
     #[tokio::test]
@@ -1352,8 +1352,8 @@ mod lane_tests {
             !root.join("pr/title.md").exists() && !root.join("pr/body.md").exists(),
             "pr/* contents are #50, not #47"
         );
-        // issue.json carries the issue number; workflow.json the raw
-        // manifest snapshot the lane was given.
+        // issue.json carries the issue number; workflow.json the manifest
+        // text (UTF-8; from_utf8_lossy) the lane was given.
         let issue: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("issue.json")).unwrap()).unwrap();
         assert_eq!(issue["issue_number"], serde_json::json!(47));
@@ -1471,6 +1471,65 @@ mod lane_tests {
         .expect("lane infra ok from a worktree repo_path");
         assert_eq!(outcome, crate::plan_gate::GateOutcome::Proceed);
     }
+
+    #[test]
+    fn ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry() {
+        // B1/B2 regression: create the worktree, then rm -rf the worktree
+        // dir (leaving git's admin entry + the branch), then call
+        // ensure_worktree again. Must return Ok with the same deterministic
+        // path and the branch must be checked out.
+        let repo = temp_git_repo(WF);
+        let base = tempfile::tempdir().unwrap();
+        let l1 = ensure_worktree(repo.path(), 55, base.path()).expect("first create");
+        // Delete the worktree dir, leaving git's admin entry + branch.
+        std::fs::remove_dir_all(&l1.worktree_path).expect("rm worktree dir");
+        assert!(!l1.worktree_path.exists(), "dir removed");
+        // Recovery via prune-then-add must succeed and return the SAME path.
+        let l2 = ensure_worktree(repo.path(), 55, base.path())
+            .expect("recover after deleted dir with stale admin entry");
+        assert_eq!(l1.worktree_path, l2.worktree_path, "same deterministic path");
+        assert_eq!(l2.branch_name, "overmind/issue-55");
+        // The recovered worktree has the branch checked out.
+        let head = Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&l2.worktree_path)
+            .output()
+            .unwrap();
+        let branch = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        assert_eq!(
+            branch, "overmind/issue-55",
+            "recovered worktree is on the right branch"
+        );
+    }
+
+    #[test]
+    fn ensure_worktree_succeeds_over_a_stale_non_worktree_dir() {
+        // B1 regression: pre-create the deterministic worktree path as a
+        // plain dir containing a junk file (no git admin entry). ensure_worktree
+        // must remove it and create a real worktree in its place.
+        let repo = temp_git_repo(WF);
+        let base = tempfile::tempdir().unwrap();
+        let worktree_path = base.path().join("issue-56");
+        std::fs::create_dir_all(&worktree_path).unwrap();
+        std::fs::write(worktree_path.join("junk.txt"), b"not a git repo").unwrap();
+        // The path exists but is not a git worktree.
+        assert!(worktree_path.exists());
+        let lane = ensure_worktree(repo.path(), 56, base.path())
+            .expect("ensure_worktree over a plain dir must succeed");
+        assert_eq!(lane.worktree_path, worktree_path);
+        // The path is now a real worktree.
+        let inside = Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(&lane.worktree_path)
+            .status()
+            .unwrap();
+        assert!(inside.success(), "path is now a real git worktree");
+        // The junk file is gone (the dir was replaced).
+        assert!(
+            !lane.worktree_path.join("junk.txt").exists(),
+            "stale non-worktree dir was cleaned up"
+        );
+    }
 }
 ```
 
@@ -1529,15 +1588,53 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Compute the deterministic worktree base dir for `repo_path`,
+/// namespaced by a SHA-256 of the canonicalized git common-dir so
+/// distinct repos sharing a basename (or smoke re-runs of the same
+/// repo) never collide. Used by both `ensure_worktree` and the CLI
+/// handler so neither can diverge.
+///
+/// Formula: `<TMPDIR>/overmind-lanes-<hex8>` where `<hex8>` is the
+/// first 8 hex digits of `SHA-256(canonical path of git common-dir)`.
+pub fn lane_base(repo_path: &Path) -> Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    let common_dir_raw = git(repo_path, &["rev-parse", "--git-common-dir"])
+        .context("resolving git common-dir for lane_base")?;
+    let common_dir = {
+        let p = std::path::Path::new(&common_dir_raw);
+        if p.is_absolute() {
+            std::fs::canonicalize(p)
+                .with_context(|| format!("canonicalizing {}", p.display()))?
+        } else {
+            std::fs::canonicalize(repo_path.join(p))
+                .with_context(|| format!("canonicalizing {}", repo_path.join(p).display()))?
+        }
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(common_dir.to_string_lossy().as_bytes());
+    let hash = hasher.finalize();
+    // 4 bytes → 8 hex digits; sufficient to be collision-safe in practice.
+    let hex8 = format!("{:02x}{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2], hash[3]);
+    Ok(std::env::temp_dir().join(format!("overmind-lanes-{hex8}")))
+}
+
 /// Create (or recover) the git worktree + branch `overmind/issue-<N>`
 /// for `issue_number`. Deterministic path: `<base>/issue-<N>`.
-/// Idempotent: if the worktree path already exists and is a valid
-/// worktree, it is reused; if the branch already exists it is reused
-/// (full crash-recovery is #42 — #47 only must not crash on a
-/// pre-existing worktree, and must resolve to the same path/branch so
-/// the smoke can re-run). Works whether `repo_path` is the main
-/// checkout or itself a linked worktree (`git worktree add` resolves
-/// the common dir either way).
+/// Idempotent: if the worktree path already exists and is a valid live
+/// worktree, it is reused; if the branch exists but the worktree dir
+/// was deleted (stale admin entry), a best-effort `git worktree prune`
+/// clears the stale registration and the dir is re-created fresh — so
+/// `git worktree add` never hits "already registered" for a dead path.
+/// Works whether `repo_path` is the main checkout or itself a linked
+/// worktree (`git worktree add` resolves the common dir either way).
+///
+/// Recovery contract: prune-then-add.
+/// 1. `git worktree prune` (best-effort; error ignored) clears stale
+///    administrative entries.
+/// 2. If the path exists but is NOT a live worktree (the
+///    `--is-inside-work-tree` probe fails), `remove_dir_all` clears
+///    it so `git worktree add` starts clean (no `-f/--force` — that
+///    would clobber a live worktree).
 pub fn ensure_worktree(
     repo_path: &Path,
     issue_number: u64,
@@ -1548,7 +1645,12 @@ pub fn ensure_worktree(
     std::fs::create_dir_all(base)
         .with_context(|| format!("creating worktree base {}", base.display()))?;
 
-    // Already a valid worktree at the deterministic path → reuse it
+    // Best-effort prune: clears stale admin entries so a subsequent
+    // `git worktree add` on a formerly-deleted path does not die with
+    // "missing but already registered worktree".
+    let _ = git(repo_path, &["worktree", "prune"]);
+
+    // Already a valid live worktree at the deterministic path → reuse it
     // (idempotent re-entry; #42 owns true reconciliation).
     if worktree_path.is_dir()
         && git(&worktree_path, &["rev-parse", "--is-inside-work-tree"]).is_ok()
@@ -1557,6 +1659,15 @@ pub fn ensure_worktree(
             worktree_path,
             branch_name,
         });
+    }
+
+    // Path exists but is NOT a live worktree (e.g. a plain dir left by
+    // a previous partial run, or a non-git dir). Remove it so
+    // `git worktree add` starts clean — no -f/--force (that would
+    // clobber a live worktree).
+    if worktree_path.exists() {
+        std::fs::remove_dir_all(&worktree_path)
+            .with_context(|| format!("removing stale non-worktree dir {}", worktree_path.display()))?;
     }
 
     // Does the branch already exist (a prior partial run)? If so, add
@@ -1671,9 +1782,9 @@ pub fn scaffold_artifact_tree(
         serde_json::to_vec_pretty(&issue).context("serializing issue.json")?,
     )
     .with_context(|| format!("writing {}/issue.json", root.display()))?;
-    // workflow.json is the raw manifest snapshot bytes verbatim (the
-    // exact bytes #45 hashed) — wrapped as a JSON string so the file is
-    // valid JSON and #50/#51 can read it back deterministically.
+    // workflow.json is the manifest text (UTF-8; `from_utf8_lossy` —
+    // lossy only for non-UTF-8 bytes) wrapped as a JSON string so the
+    // file is valid JSON and #50/#51 can read it back deterministically.
     let wf = serde_json::json!({
         "raw": String::from_utf8_lossy(workflow_raw),
     });
@@ -1799,12 +1910,12 @@ pub async fn run_lane(
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib lane::lane_tests 2>&1 | tail -20`
-Expected: PASS — all 6 `lane_tests` green (`ensure_worktree_is_idempotent_and_deterministic`, `write_worktree_exclude_is_per_worktree_and_idempotent`, `scaffold_artifact_tree_writes_only_the_47_skeleton`, `run_lane_creates_lane_persists_runtime_and_proceeds`, `run_lane_no_claimed_job_is_an_error`, `run_lane_works_when_repo_path_is_itself_a_worktree`). These use a real temp git repo + temp sqlite + tempfile — no Docker.
+Expected: PASS — all 8 `lane_tests` green (`ensure_worktree_is_idempotent_and_deterministic`, `write_worktree_exclude_is_per_worktree_and_idempotent`, `scaffold_artifact_tree_writes_only_the_47_skeleton`, `run_lane_creates_lane_persists_runtime_and_proceeds`, `run_lane_no_claimed_job_is_an_error`, `run_lane_works_when_repo_path_is_itself_a_worktree`, `ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry`, `ensure_worktree_succeeds_over_a_stale_non_worktree_dir`). These use a real temp git repo + temp sqlite + tempfile — no Docker.
 
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **372 + 6 = 378 passed, 1 ignored** (the 6 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
+Expected: all tests PASS — **372 + 8 = 380 passed, 1 ignored** (the 8 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
 
 - [ ] **Step 6: Commit**
 
@@ -1845,8 +1956,9 @@ Add a real `bollard` `ubuntu:24.04` container backing for agent runners inside t
 Append to `crates/master/src/lane.rs`, inside `mod lane_tests` (immediately before its closing `}`):
 
 ```rust
-    /// Mirrors the worker `docker.rs` convention: workstations without
-    /// Docker aren't broken; CI/local with Docker exports
+    /// Mirrors `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention
+    /// (an early `return` is a passing skip in libtest): workstations
+    /// without Docker aren't broken; CI/local with Docker exports
     /// OVERMIND_DOCKER_TESTS=1 to opt in.
     fn docker_or_skip() -> bool {
         std::env::var("OVERMIND_DOCKER_TESTS").is_ok()
@@ -1950,18 +2062,16 @@ impl LaneContainer {
     }
 
     /// Run `command` (as `sh -c`) inside a fresh `ubuntu:24.04`
-    /// container and wait for it to exit. `stage_id` is accepted so the
-    /// caller (and #48) can name/trace the run by stage — it is NOT
-    /// used to branch on a provider. Returns the container id + exit
-    /// code; the STAGE outcome is still the gate's call from the
-    /// artifact (#46), never decided here.
+    /// container and wait for it to exit. `_stage_id` is reserved for
+    /// #48 tracing — it is NOT used to branch on a provider. Returns
+    /// the container id + exit code; the STAGE outcome is still the
+    /// gate's call from the artifact (#46), never decided here.
     pub async fn run_in_ubuntu(
         &self,
-        stage_id: &str,
+        _stage_id: &str,
         command: &str,
     ) -> Result<LaneContainerOutcome> {
         self.ensure_image().await?;
-        let _ = stage_id; // accepted for tracing/#48; never a provider branch
         let config = Config::<String> {
             image: Some(LANE_IMAGE.to_string()),
             cmd: Some(vec![
@@ -2010,7 +2120,7 @@ Expected: PASS — all `lane_tests` green; `lane_container_runs_a_shell_in_ubunt
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **378 + 1 = 379 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
+Expected: all tests PASS — **380 + 1 = 381 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
 
 - [ ] **Step 6: Commit**
 
@@ -2147,16 +2257,18 @@ fn run_lane_cli(
                 return ExitCode::from(1);
             }
         }
-        // Deterministic worktree base: a `.overmind`-sibling under the
-        // system temp dir, namespaced by repo path so concurrent repos
-        // do not collide. Recovery/reuse is idempotent (ensure_worktree).
-        let base = std::env::temp_dir().join(format!(
-            "overmind-lanes-{}",
-            repo_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "repo".to_string())
-        ));
+        // Deterministic worktree base: namespaced by SHA-256 of the
+        // canonicalized git common-dir so repos sharing a basename and
+        // smoke re-runs never collide. `lane_base` is the single source
+        // of truth (also used by ensure_worktree internally); they
+        // cannot diverge. Recovery/reuse is idempotent (ensure_worktree).
+        let base = match overmind::lane::lane_base(&repo_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: computing lane base dir: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
         match overmind::lane::run_lane(
             issue_number,
             &repo_path,
@@ -2199,7 +2311,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (run `cargo fmt --all` first, then clippy; if `fmt` rewrote anything it is whitespace-only and will be committed in this task's commit). clippy is clean: `run_lane`/`run_lane_cli` carry no too-many-arguments finding under the threshold (7 args on `run_lane` is exactly at clippy's default limit of 7 — but to be safe `run_lane` already carries `#[allow(clippy::too_many_arguments)]` from Task 5); the presence-only no-claimed-job check (`Ok(Some(_)) => { /* proceed */ }`) yields no unused-binding finding. No other finding is expected.
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — still **379 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
+Expected: all tests PASS — still **381 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
 
 - [ ] **Step 5: Commit**
 
@@ -2369,7 +2481,11 @@ grep -Eq '"state":[[:space:]]*"planning"' "$OVERMIND_WP_FILE" \
   || fail "Workpad not planning: $(cat "$OVERMIND_WP_FILE")"
 
 # The deterministic worktree was created with the right branch.
-WT_BASE="${TMPDIR:-/tmp}/overmind-lanes-repo"
+# Compute the lane_base the same way lane_base() does: SHA-256 of the
+# canonicalized git common-dir, first 4 bytes as 8 hex digits.
+COMMON_DIR="$(realpath "$(git -C "$REPO" rev-parse --git-common-dir)")"
+HEX8="$(printf '%s' "$COMMON_DIR" | sha256sum | cut -c1-8)"
+WT_BASE="${TMPDIR:-/tmp}/overmind-lanes-${HEX8}"
 WT="$WT_BASE/issue-$ISSUE"
 test -d "$WT" || fail "worktree dir not created at $WT"
 BR="$(git -C "$WT" rev-parse --abbrev-ref HEAD)"
@@ -2429,8 +2545,16 @@ test "$RC" -eq 2 || fail "unclaimed run-lane should exit 2, got $RC"
 grep -q "no claimed job" "$WORK/err.txt" || fail "expected a clear no-claimed-job message"
 ok "run-lane on an unclaimed issue -> exit 2 with a clear message"
 
-# Cleanup the worktree so re-running the smoke is clean.
+# Third run: fully remove the worktree (simulating a crash/cleanup),
+# then run-lane a third time and assert it recovers via the
+# prune-then-add contract and still reports planning.
 git -C "$REPO" worktree remove --force "$WT" 2>/dev/null || true
+OUT3="$("$BIN" --config "$CFG" run-lane "$ISSUE" --repo-path "$REPO")"
+echo "$OUT3" | grep -q "run-lane $ISSUE: planning" \
+  || fail "third run (post worktree-remove recovery) failed: $OUT3"
+grep -Eq '"state":[[:space:]]*"planning"' "$OVERMIND_WP_FILE" \
+  || fail "Workpad not planning after third run: $(cat "$OVERMIND_WP_FILE")"
+ok "run-lane recovers from a fully-removed worktree (third run)"
 
 echo "[slice47_e2e] ALL OK"
 ```
@@ -2441,12 +2565,12 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff after the per-task fmt runs (if it rewrote anything it is whitespace-only — commit it in this task's commit); clippy is clean across the whole workspace with `-D warnings`. This is the hard fmt/clippy gate (mirrors #46 Task 6).
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS — **379 passed, 1 ignored** including the new `state::v3_tests` (5), `workflow::artifact_dir_tests` (4), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (6 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
+Expected: all tests PASS — **381 passed, 1 ignored** including the new `state::v3_tests` (5), `workflow::artifact_dir_tests` (4), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (8 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
 
 - [ ] **Step 3: Run the opt-in functional smoke**
 
 Run: `chmod +x scripts/test/slice47_e2e.sh && OVERMIND_E2E=1 bash scripts/test/slice47_e2e.sh`
-Expected: ends with `[slice47_e2e] ALL OK` and exit 0 (lane created → worktree + branch `overmind/issue-47`; artifact tree scaffolded; plan stage ran inside the lane → Workpad `planning`; artifact dir git-excluded via `git status` cleanliness; runtime durable record persisted; idempotent re-run; unclaimed → exit 2). This is the slice's functional smoke evidence; record the final lines in the PR body.
+Expected: ends with `[slice47_e2e] ALL OK` and exit 0 (lane created → worktree + branch `overmind/issue-47`; artifact tree scaffolded; plan stage ran inside the lane → Workpad `planning`; artifact dir git-excluded via `git status` cleanliness; runtime durable record persisted; idempotent re-run; unclaimed → exit 2; third run after `git worktree remove --force` → recovers and still proceeds with `planning`). This is the slice's functional smoke evidence; record the final lines in the PR body.
 
 - [ ] **Step 4: Commit the e2e smoke**
 
@@ -2475,7 +2599,7 @@ EOF
 - [ ] **Step 5: Final regression confirmation**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **379 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 18 new tests; arithmetic in Self-Review §5).
+Expected: all tests PASS — **381 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 20 new tests; arithmetic in Self-Review §5).
 
 - [ ] **Step 6: Self-review pass**
 
@@ -2548,13 +2672,15 @@ module, the smoke, and CONTEXT.md).
 ## Verification
 - `cargo fmt --all` — clean
 - `cargo clippy --workspace --all-targets -- -D warnings` — clean
-- `cargo test --workspace` — all pass (18 new tests; the 361-test
+- `cargo test --workspace` — all pass (20 new tests; the 361-test
   pre-existing #45+#46 suite green)
 - Functional smoke: `OVERMIND_E2E=1 bash scripts/test/slice47_e2e.sh`
   — `[slice47_e2e] ALL OK` (lane created → worktree + branch; artifact
   tree scaffolded; plan stage ran inside the lane → Workpad
   `planning`; artifact dir git-excluded; durable record persisted;
-  idempotent re-run; unclaimed → exit 2)
+  idempotent re-run; unclaimed → exit 2; third run after
+  `git worktree remove --force` → recovers via prune-then-add and
+  still proceeds with `planning`)
 
 ## Domain language
 CONTEXT.md gains: Lane, Artifact Tree, Artifact Dir, Runtime Durable
@@ -2570,12 +2696,12 @@ EOF
 ## Self-Review
 
 **1. Spec/AC coverage (Issue #47):**
-- **AC1** "One account / one lane Ubuntu container + worktree runtime hosts stage execution" → `lane::Lane` + `ensure_worktree` create the single-account/single-lane worktree (Task 5); the plan stage runs *inside* the worktree (`run_lane` passes `lane.worktree_path` as `run_plan_stage`'s `repo_path`); `lane::LaneContainer` is the real `bollard` `ubuntu:24.04` backing for agent runners (Task 6), provider-agnostic, unit-tested behind `OVERMIND_DOCKER_TESTS=1` (mirroring the worker `docker.rs` convention so CI stays green) — the default proven path is the shell `LocalStageRunner` inside the worktree (D1). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds`, `lane_tests::run_lane_works_when_repo_path_is_itself_a_worktree`, `lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` (Tasks 5/6); smoke Step "worktree + branch ... created" (Task 8).
+- **AC1** "One account / one lane Ubuntu container + worktree runtime hosts stage execution" → `lane::Lane` + `ensure_worktree` create the single-account/single-lane worktree (Task 5); the plan stage runs *inside* the worktree (`run_lane` passes `lane.worktree_path` as `run_plan_stage`'s `repo_path`); `lane::LaneContainer` is the real `bollard` `ubuntu:24.04` backing for agent runners (Task 6), provider-agnostic, unit-tested behind `OVERMIND_DOCKER_TESTS=1` (mirroring `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention — an early `return` is a passing skip in libtest — so CI stays green); the default proven path is the shell `LocalStageRunner` inside the worktree (D1). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds`, `lane_tests::run_lane_works_when_repo_path_is_itself_a_worktree`, `lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` (Tasks 5/6); smoke Step "worktree + branch ... created" (Task 8).
 - **AC2** "`.overmind/` artifact tree created with the documented layout and git-excluded via worktree-local exclude" → `scaffold_artifact_tree` writes `issue.json` + `workflow.json` + the empty `stages/`,`logs/`,`pr/` dirs (Task 5); `write_worktree_exclude` writes the genuinely per-worktree `info/exclude` line for the resolved dir, idempotent, never the shared `.git/info/exclude`, never a tracked `.gitignore` (Task 5); exclusion asserted via `git status --porcelain` cleanliness (the documented git 2.43 linked-worktree `check-ignore` limitation — confirmed empirically in Setup). Tests: `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton`, `lane_tests::write_worktree_exclude_is_per_worktree_and_idempotent`, `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts `git status` clean) (Task 5); smoke "artifact tree scaffolded" + "artifact dir git-excluded (git status --porcelain clean)" (Task 8).
 - **AC3** "Workflow-provided artifact-directory override supported; default remains excluded `.overmind/`; artifact dir not committed" → `WorkflowManifest::artifact_dir` (explicit field, `deny_unknown_fields` preserved) + `artifact_dir_resolved()` default `.overmind` (Task 3); `LocalStageRunner::with_artifact_dir` threads the resolved root, `new` keeps the `.overmind` default (Task 4); `run_lane` resolves it once from the manifest and uses it for the exclude line, the scaffold, the durable `stage_output_path`, and the runner (Task 5). Tests: `workflow::artifact_dir_tests` (4) (Task 3), `plan_gate::runner_tests::with_artifact_dir_uses_a_custom_root_for_stages_and_logs` + `new_still_defaults_to_overmind_root` (Task 4); the resolved dir is the one excluded so it is never committed (`git status` clean test, Task 5).
 - **AC4** "Master durable-state record persists: job_id, attempt_id, issue number, workflow snapshot hash, current stage, worktree path, container/lane session id, stage output path, Workpad comment id, branch name, PR number/url, last heartbeat, claimed account/lane" → migration v3 adds the 7 missing columns; the 5 others are pre-existing (`job_id`/`attempt_id`/`issue_number`/`workflow_hash`/`stage` + `account`/`lane`/`workpad_comment_id`), so all 12 PRD fields persist; `JobRow` + the 7 `Option<String>` fields + `RuntimeFields` + `set_job_runtime` (Task 2); `run_lane` persists `worktree_path`/`branch_name`/`stage_output_path`/`last_heartbeat_at` (pr_* stay NULL — that is #50) (Task 5). Tests: `state::v3_tests` (5 — fresh v1→v2→v3, idempotent, v2→v3 preserving rows, `set_job_runtime` round-trip, missing-job error) (Task 2), `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts persisted fields) (Task 5); smoke "runtime durable record persisted" (Task 8).
 - **AC5** "The #46 stage runner executes inside the lane against real artifacts/logs" → `run_lane` REUSES `plan_gate::run_plan_stage` unchanged (not reimplemented), passing `lane.worktree_path` as `repo_path` + a `LocalStageRunner::with_artifact_dir(worktree, resolved_dir)`; the shell `plan` stage really writes `<artifact_dir>/stages/plan.json` + `<artifact_dir>/logs/plan.log` inside the worktree and the reused #46 gate transitions the Workpad + jobs row (Task 5). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts the real `plan.json` inside the worktree + `state == "planning"` + Workpad `state == "planning"`) (Task 5); smoke "plan stage ran inside the lane" (Task 8).
-- **AC6** "Slice carries its own functional smoke evidence (lane created, a stage runs inside it, artifacts + durable state produced and git-excluded)" → `scripts/test/slice47_e2e.sh` (opt-in `OVERMIND_E2E=1`, mirror `slice46_e2e.sh`): claim-issue → run-lane → asserts worktree+branch, artifact tree scaffolded, plan stage ran inside the lane → Workpad `planning`, durable record persisted, artifact dir git-excluded (`git status` clean), idempotent re-run, unclaimed → exit 2 (Task 8); plus the `lane_tests` integration coverage (Task 5).
+- **AC6** "Slice carries its own functional smoke evidence (lane created, a stage runs inside it, artifacts + durable state produced and git-excluded)" → `scripts/test/slice47_e2e.sh` (opt-in `OVERMIND_E2E=1`, mirror `slice46_e2e.sh`): claim-issue → run-lane → asserts worktree+branch, artifact tree scaffolded, plan stage ran inside the lane → Workpad `planning`, durable record persisted, artifact dir git-excluded (`git status` clean), idempotent re-run, unclaimed → exit 2, third run after `git worktree remove --force` → recovers via prune-then-add and still proceeds with `planning` (Task 8); plus the `lane_tests` integration coverage including the two B1/B2 regression tests (Task 5).
 - **D5 scope boundary** "NO Execute/Verify stage logic, NO PR create/update, NO duplicate-dispatch guard; do NOT write execute.json/verify.json/pr/*.md contents; do NOT hard-code the stage count" → only the plan stage is run (`run_lane` reuses `run_plan_stage`, which finds the `plan` stage via `.iter().find(|s| s.id == "plan")` — no count assumption); `scaffold_artifact_tree` writes only `issue.json`/`workflow.json` + empty dirs; `pr_number`/`pr_url` stay NULL (left for #50); no `gh issue create`/no dup-guard. Pinned by `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton` (asserts execute.json/verify.json/pr/*.md do NOT exist) (Task 5) and the smoke's D5 negative checks (Task 8). Clean seams left for #48 (worktree + pr/ dir + `LaneContainer` agent-spawn use), #49 (logs/stages writable + exclude), #50 (persisted branch_name; sets pr_* via `set_job_runtime`), #51 (reads JobRow.state/branch_name/pr_url via `find_job_by_issue`).
 
 **2. Placeholder scan:** No "TBD"/"handle errors"/"similar to"/"add error handling"/"write tests for the above"/"etc." in any code or step. Every code step contains complete, compilable Rust/bash; every run step has an exact command + expected output; every task ends in a `git add <exact files> && git commit` with the required `Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>` footer; Task 8 Step 8 is the controller-gated push + `gh pr create --base main` with a full body containing `Closes #47`.
@@ -2585,18 +2711,24 @@ EOF
 - `workflow.rs`: `WorkflowManifest` (confirmed `version: u32, stages: Vec<StageSpec>`, `#[serde(deny_unknown_fields)]`, derives `Debug, Clone, PartialEq, Eq, Deserialize, Serialize` at `workflow.rs:56`); `artifact_dir: Option<String>` added as an **explicit** field with `#[serde(default, skip_serializing_if = "Option::is_none")]` so `deny_unknown_fields` still rejects *other* unknown keys; `artifact_dir_resolved()` accessor added; the existing `mod render_tests` `manifest_with` literal (`WorkflowManifest { version: 1, stages: vec![...] }` at `workflow.rs:550`) updated to add `artifact_dir: None`. `workflow::load(&Path) -> Result<LoadedWorkflow, WorkflowError>` and `LoadedWorkflow{manifest,raw,hash}` confirmed (`workflow.rs:64,231`) — `run_lane` uses `loaded.manifest.artifact_dir_resolved()` + `loaded.raw`.
 - `plan_gate.rs`: `LocalStageRunner` (confirmed `pub struct LocalStageRunner { workdir: PathBuf }` + `pub fn new(workdir: PathBuf) -> Self` at `plan_gate.rs:223`); the two consts `STAGE_JSON_REL`/`STAGE_LOG_REL` (confirmed `plan_gate.rs:122-123`) replaced by `STAGES_SUBDIR`/`LOGS_SUBDIR`/`DEFAULT_ARTIFACT_DIR`; `read_artifact(&Path,&str)` (confirmed `plan_gate.rs:184`) → `read_artifact(&Path,&str,&str)` (root threaded); `run_stage` body re-rooted; `new` behaviourally unchanged (defaults `artifact_root` to `.overmind`) so all #46 `runner_tests`/`orchestration_tests` (which use `LocalStageRunner::new` + `.overmind/...`) stay green. `pub async fn run_plan_stage(issue_number:u64, repo_path:&Path, repo:&str, default_branch:&str, runner:&dyn StageRunner, store:&dyn WorkpadStore, state:&StateStore) -> Result<GateOutcome>` confirmed verbatim at `plan_gate.rs:437-446` with `#[allow(clippy::too_many_arguments)]` — **signature unchanged**; `run_lane` calls it with `&lane.worktree_path` as `repo_path` and `LocalStageRunner::with_artifact_dir(...)` as the `&dyn StageRunner`. `GateOutcome` (`Proceed/Pending/Blocked/Failed`, `.workpad_state()`, `.reason()`) confirmed `plan_gate.rs:24,39,50` — `run_lane` returns it and the CLI maps it to a loud exit 0.
 - `workpad.rs`: `WorkpadStore` trait (`find/create/update`), `FakeWorkpadStore::new()`/`.comment_count()`, `WorkpadComment{id,body}`, `extract_json_block(&str)->Option<String>`, `GhWorkpadStore::from_repo_path(&Path)->Result<Self>` + `.slug()->&str` all confirmed (`workpad.rs:135,152,184,308,115,122`) — used by the `lane_tests` fixtures and the CLI handler exactly as `run_plan_issue` does.
-- `main.rs`: `Commands` enum (confirmed `enum Commands` at `main.rs:31`; `ClaimIssue` ends ~117, `PlanIssue` `{issue_number:u64, repo_path:PathBuf}` ends at line 131, enum closes line 132); the `match cli.command` arms (last is `Some(Commands::PlanIssue{...}) => run_plan_issue(...)` at 185-188, match closes 189); `run_plan_issue(&Path,u64,&Path)->ExitCode` (542? no — confirmed `fn run_plan_issue` at `main.rs:640`, file ends 741) + `repo_default_branch(&Path)->String` (confirmed `main.rs:621`) + `GhWorkpadStore::from_repo_path`/`.slug()` reuse pattern (confirmed `main.rs:656,669`) + `use std::io::{self, Write}` / `std::process::ExitCode` (confirmed `main.rs:1-2`) — `run_lane_cli` mirrors `run_plan_issue` exactly (same gh-before-runtime, same exit-code table) and `RunLane{issue_number:u64,repo_path:PathBuf}` matches `run_lane_cli(&Path,u64,&Path)`.
+- `main.rs`: `Commands` enum (confirmed `enum Commands` at `main.rs:31`; `ClaimIssue` ends ~117, `PlanIssue` `{issue_number:u64, repo_path:PathBuf}` ends at line 131, enum closes line 132); the `match cli.command` arms (last is `Some(Commands::PlanIssue{...}) => run_plan_issue(...)` at 185-188, match closes 189); `run_plan_issue(&Path,u64,&Path)->ExitCode` (542? no — confirmed `fn run_plan_issue` at `main.rs:640`, file ends 741) + `repo_default_branch(&Path)->String` (confirmed `main.rs:621`) + `GhWorkpadStore::from_repo_path`/`.slug()` reuse pattern (confirmed `main.rs:656,669`) + `use std::io::{self, Write}` / `std::process::ExitCode` (confirmed `main.rs:1-2`) — `run_lane_cli` mirrors `run_plan_issue` exactly (same gh-before-runtime, same exit-code table) and `RunLane{issue_number:u64,repo_path:PathBuf}` matches `run_lane_cli(&Path,u64,&Path)`. `overmind::lane::lane_base(&Path)->Result<PathBuf>` called in `run_lane_cli` to compute the collision-safe worktree base (the CLI and library share the same computation — they cannot diverge).
 - `bollard`/`futures-util` confirmed master-crate deps (`crates/master/Cargo.toml:19,22`; workspace `Cargo.toml:8,11`); `LaneContainer` mirrors the worker `DockerSpawner` API verified in `crates/worker/src/docker.rs` (`Docker::connect_with_unix_defaults`, `create_image` stream, `wait_container` subscribed before `start_container`, `CreateImageOptions`/`Config::<String>`/`CreateContainerOptions`/`StartContainerOptions`/`WaitContainerOptions`); the `OVERMIND_DOCKER_TESTS` env gate matches `docker.rs:406`'s `docker_or_skip()` convention. **No new workspace dependency.**
 
-**4. YAGNI / scope-boundary audit:** No Execute/Verify gate (only the plan stage, via reused `run_plan_stage`). No PR create/update (`pr_number`/`pr_url` stay NULL; `pr/` dir is empty). No duplicate-dispatch guard. No `gh issue create`. No multi-stage loop. No hard-coded stage count (the plan stage is found by id in #46's reused code). `scaffold_artifact_tree` writes ONLY `issue.json`/`workflow.json` + empty dirs (no execute/verify/pr contents — pinned by a negative test + smoke checks). Migration is purely additive (`ALTER TABLE ADD COLUMN`, all `TEXT NULL`, no default — no data migration, no row rewrite). `set_job_state`'s signature is untouched (a *new* `set_job_runtime` is added, not a widened existing setter). `LocalStageRunner::new` is behaviourally unchanged (the parameterization is opt-in via `with_artifact_dir`). The container is implemented but its only test is the Docker-opt-in one — the default path never spawns a container. No new workspace dependency.
+**4. YAGNI / scope-boundary audit:** No Execute/Verify gate (only the plan stage, via reused `run_plan_stage`). No PR create/update (`pr_number`/`pr_url` stay NULL; `pr/` dir is empty). No duplicate-dispatch guard. No `gh issue create`. No multi-stage loop. No hard-coded stage count (the plan stage is found by id in #46's reused code). `scaffold_artifact_tree` writes ONLY `issue.json`/`workflow.json` + empty dirs (no execute/verify/pr contents — pinned by a negative test + smoke checks). Migration is purely additive (`ALTER TABLE ADD COLUMN`, all `TEXT NULL`, no default — no data migration, no row rewrite). `set_job_state`'s signature is untouched (a *new* `set_job_runtime` is added, not a widened existing setter). `LocalStageRunner::new` is behaviourally unchanged (the parameterization is opt-in via `with_artifact_dir`). The container is implemented but its only test is the Docker-opt-in one — the default path never spawns a container. `lane_base` is the minimal collision-safe helper (sha2 of canonical git common-dir) — no new workspace dependency (`sha2` already present in `crates/master/Cargo.toml`).
 
-**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **5** (3 sync migration + 2 async `set_job_runtime`) → 361 + 5 = **366**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **4** → 366 + 4 = **370**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 370 + 2 = **372**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **6** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path) → 372 + 6 = **378**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 378 + 1 = **379**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 18 = 379 passed, 1 ignored** (5 + 4 + 2 + 6 + 1 = 18 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
+**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **5** (3 sync migration + 2 async `set_job_runtime`) → 361 + 5 = **366**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **4** → 366 + 4 = **370**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 370 + 2 = **372**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **8** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path; 2 sync B1/B2 regressions: ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) → 372 + 8 = **380**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 380 + 1 = **381**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 20 = 381 passed, 1 ignored** (5 + 4 + 2 + 8 + 1 = 20 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
 
 ---
 
 ## Plan review fixes (2026-05-17)
 
-_(Adversarial-review findings will be applied here; resolutions are taken as given, not re-decided.)_
+- **B1** (BLOCKER) Worktree base used `file_name()` of `repo_path`, colliding across repos sharing a basename and across smoke re-runs → replaced with `fn lane_base(repo_path: &Path) -> Result<PathBuf>` in `lane.rs` that hashes the canonicalized `git rev-parse --git-common-dir` via `sha2::{Sha256,Digest}` and produces `<TMPDIR>/overmind-lanes-<8hex>`; both `ensure_worktree` and the CLI handler call `lane_base` — they cannot diverge. `sha2` was already a `crates/master` workspace dependency.
+- **B2** (BLOCKER) Recovery `git worktree add` on a branch with a deleted dir would die with "missing but already registered worktree" → added best-effort `let _ = git(repo_path, &["worktree", "prune"]);` immediately after `create_dir_all(base)` and before the live-worktree probe; also added `remove_dir_all(&worktree_path)` (propagated with context) for the fall-through where the path exists but is not a live worktree — no `-f/--force`. Updated `ensure_worktree` doc-comment to state the prune-then-add recovery contract.
+- **M1** (MAJOR) No regression tests for the B1/B2 contracts, and no third-run smoke proof → added two `#[test]` fns to Task 5 `lane_tests` (`ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry`, `ensure_worktree_succeeds_over_a_stale_non_worktree_dir`); updated all per-task cumulative counts (+2: Task 5 +6→+8, Task 6 378→380+1=381, Tasks 7/8/Self-Review all updated; final = **381 passed, 1 ignored**); added a third-run step to `slice47_e2e.sh` after `git worktree remove --force "$WT"` to assert recovery and `planning` Workpad state; updated the e2e `WT_BASE` derivation to match the new `lane_base` formula (sha256sum of `realpath` of common-dir).
+- **m1** (MINOR) Task 4 insertion point "immediately before mod runner_tests's closing }" was ambiguous (could be interpreted as end-of-file) → replaced with the unambiguous single sentence: "Insert … INSIDE `mod runner_tests`, immediately before that module's closing `}` (right after the existing `fake_runner_returns_injected_output` test) — NOT at end of file (they need `super::*`/`shell_stage` in scope)."
+- **m2** (polish) Task 6 docker helper doc-comment said "matches `docker.rs`'s `docker_or_skip()` convention" (imprecise) → softened to "mirrors `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention (an early `return` is a passing skip in libtest)"; same wording applied to AC1 in the Self-Review.
+- **n1** (polish) `run_in_ubuntu` had unused `stage_id: &str` param suppressed by `let _ = stage_id;` → renamed to `_stage_id: &str`, deleted `let _ = stage_id;`, updated doc-comment to note `_stage_id` is reserved for #48 tracing.
+- **n2** (polish) `scaffold_artifact_tree` comment said "raw manifest snapshot bytes verbatim" (imprecise; `from_utf8_lossy` is lossy) → tightened to "the manifest text (UTF-8; `from_utf8_lossy` — lossy only for non-UTF-8 bytes)"; same wording applied in the test assertion comment and the `workflow.json` inline comment in the implementation block.
 
 ---
 

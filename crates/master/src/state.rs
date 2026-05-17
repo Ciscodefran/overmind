@@ -98,7 +98,9 @@ pub struct WorkerRow {
     pub stale: bool,
 }
 
-/// One Lane Claim row (jobs table, migration v2).
+/// One Lane Claim row (jobs table, migration v2) plus the runtime durable
+/// fields (migration v3, Issue #47). The seven runtime fields are `NULL` at
+/// claim time and set by the lane via `set_job_runtime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRow {
     pub job_id: String,
@@ -113,6 +115,27 @@ pub struct JobRow {
     pub workpad_comment_id: String,
     pub created_at: String,
     pub updated_at: String,
+    pub worktree_path: Option<String>,
+    pub container_id: Option<String>,
+    pub stage_output_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub pr_number: Option<String>,
+    pub pr_url: Option<String>,
+    pub last_heartbeat_at: Option<String>,
+}
+
+/// The seven runtime durable fields the lane sets after creating the
+/// worktree/branch (and #50 sets pr_number/pr_url). A focused payload
+/// for `set_job_runtime` so `set_job_state`'s signature is untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeFields {
+    pub worktree_path: Option<String>,
+    pub container_id: Option<String>,
+    pub stage_output_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub pr_number: Option<String>,
+    pub pr_url: Option<String>,
+    pub last_heartbeat_at: Option<String>,
 }
 
 impl StateStore {
@@ -346,8 +369,11 @@ impl StateStore {
                 "INSERT INTO jobs
                    (job_id, attempt_id, issue_number, state, workflow_ref,
                     workflow_hash, account, lane, stage, workpad_comment_id,
-                    created_at, updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    created_at, updated_at,
+                    worktree_path, container_id, stage_output_path,
+                    branch_name, pr_number, pr_url, last_heartbeat_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+                         ?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     r.job_id,
                     r.attempt_id,
@@ -360,7 +386,14 @@ impl StateStore {
                     r.stage,
                     r.workpad_comment_id,
                     r.created_at,
-                    r.updated_at
+                    r.updated_at,
+                    r.worktree_path,
+                    r.container_id,
+                    r.stage_output_path,
+                    r.branch_name,
+                    r.pr_number,
+                    r.pr_url,
+                    r.last_heartbeat_at
                 ],
             )
             .with_context(|| format!("claiming job {}", r.job_id))?;
@@ -381,7 +414,9 @@ impl StateStore {
                 .prepare(
                     "SELECT job_id, attempt_id, issue_number, state, workflow_ref,
                             workflow_hash, account, lane, stage, workpad_comment_id,
-                            created_at, updated_at
+                            created_at, updated_at,
+                            worktree_path, container_id, stage_output_path,
+                            branch_name, pr_number, pr_url, last_heartbeat_at
                      FROM jobs WHERE issue_number = ?1
                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 )
@@ -401,6 +436,13 @@ impl StateStore {
                         workpad_comment_id: row.get(9)?,
                         created_at: row.get(10)?,
                         updated_at: row.get(11)?,
+                        worktree_path: row.get::<_, Option<String>>(12)?,
+                        container_id: row.get::<_, Option<String>>(13)?,
+                        stage_output_path: row.get::<_, Option<String>>(14)?,
+                        branch_name: row.get::<_, Option<String>>(15)?,
+                        pr_number: row.get::<_, Option<String>>(16)?,
+                        pr_url: row.get::<_, Option<String>>(17)?,
+                        last_heartbeat_at: row.get::<_, Option<String>>(18)?,
                     })
                 })
                 .context("running find_job_by_issue")?;
@@ -443,6 +485,47 @@ impl StateStore {
         .await
         .context("spawn_blocking set_job_state")?
     }
+
+    /// Persist the seven runtime durable fields for a job. The job must
+    /// already exist (claimed via `claim_job`); returns `Err` if the
+    /// `job_id` is not found. Does NOT touch `state`, `stage`, or
+    /// `updated_at` — use `set_job_state` for those.
+    pub async fn set_job_runtime(&self, job_id: &str, rt: &RuntimeFields) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        let rt = rt.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n = conn
+                .execute(
+                    "UPDATE jobs SET
+                       worktree_path=?2,
+                       container_id=?3,
+                       stage_output_path=?4,
+                       branch_name=?5,
+                       pr_number=?6,
+                       pr_url=?7,
+                       last_heartbeat_at=?8
+                     WHERE job_id=?1",
+                    params![
+                        job_id,
+                        rt.worktree_path,
+                        rt.container_id,
+                        rt.stage_output_path,
+                        rt.branch_name,
+                        rt.pr_number,
+                        rt.pr_url,
+                        rt.last_heartbeat_at
+                    ],
+                )
+                .with_context(|| format!("set_job_runtime {job_id}"))?;
+            anyhow::ensure!(n == 1, "set_job_runtime: job {job_id} not found");
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking set_job_runtime")?
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The
@@ -480,6 +563,19 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX jobs_issue_idx ON jobs(issue_number);",
     ),
+    (
+        3,
+        // Issue #47: runtime durable columns. All TEXT NULL so existing
+        // rows are unaffected (NULL at claim time; set by the lane via
+        // set_job_runtime once the worktree/branch/container exist).
+        "ALTER TABLE jobs ADD COLUMN worktree_path TEXT;
+         ALTER TABLE jobs ADD COLUMN container_id TEXT;
+         ALTER TABLE jobs ADD COLUMN stage_output_path TEXT;
+         ALTER TABLE jobs ADD COLUMN branch_name TEXT;
+         ALTER TABLE jobs ADD COLUMN pr_number TEXT;
+         ALTER TABLE jobs ADD COLUMN pr_url TEXT;
+         ALTER TABLE jobs ADD COLUMN last_heartbeat_at TEXT;",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -514,4 +610,224 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+
+    fn row(issue: i64, job: &str) -> JobRow {
+        JobRow {
+            job_id: job.to_string(),
+            attempt_id: format!("{job}-att-1"),
+            issue_number: issue,
+            state: "claimed".to_string(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            account: "acct-1".to_string(),
+            lane: "lane-0".to_string(),
+            stage: "plan".to_string(),
+            workpad_comment_id: "1001".to_string(),
+            created_at: "2026-05-17T00:00:00Z".to_string(),
+            updated_at: "2026-05-17T00:00:00Z".to_string(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    #[test]
+    fn fresh_db_runs_v1_v2_v3_and_jobs_has_runtime_columns() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 3, "fresh DB ends at v3");
+        let mut cols = conn
+            .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
+            .unwrap();
+        let names: Vec<String> = cols
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for c in [
+            "worktree_path",
+            "container_id",
+            "stage_output_path",
+            "branch_name",
+            "pr_number",
+            "pr_url",
+            "last_heartbeat_at",
+        ] {
+            assert!(
+                names.contains(&c.to_string()),
+                "jobs has column {c}: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v3_is_idempotent_across_reruns() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 3, "re-running migrations stays at v3");
+    }
+
+    #[test]
+    fn v2_db_upgrades_to_v3_preserving_rows() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL PRIMARY KEY);")
+            .unwrap();
+        for (v, sql) in &MIGRATIONS[..2] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO jobs (job_id, attempt_id, issue_number, state,
+               workflow_ref, workflow_hash, account, lane, stage,
+               workpad_comment_id, created_at, updated_at)
+             VALUES ('j','j-1',47,'claimed','w@h','hash','a','0','plan',
+               '1001','t','t')",
+            [],
+        )
+        .unwrap();
+        run_migrations(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 3);
+        let (state, worktree): (String, Option<String>) = conn
+            .query_row(
+                "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "claimed", "pre-v3 row survived");
+        assert_eq!(worktree, None, "new column is NULL for old rows");
+    }
+
+    #[tokio::test]
+    async fn set_job_runtime_persists_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store.claim_job(&row(47, "job-a")).await.unwrap();
+        let before = store.find_job_by_issue(47).await.unwrap().unwrap();
+        assert_eq!(before.worktree_path, None);
+        assert_eq!(before.branch_name, None);
+        let rt = RuntimeFields {
+            worktree_path: Some("/tmp/wt/issue-47".into()),
+            container_id: Some("ctr-abc".into()),
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-47".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T01:00:00Z".into()),
+        };
+        store.set_job_runtime("job-a", &rt).await.unwrap();
+        let after = store.find_job_by_issue(47).await.unwrap().unwrap();
+        assert_eq!(after.worktree_path.as_deref(), Some("/tmp/wt/issue-47"));
+        assert_eq!(after.container_id.as_deref(), Some("ctr-abc"));
+        assert_eq!(after.stage_output_path.as_deref(), Some(".overmind/stages"));
+        assert_eq!(after.branch_name.as_deref(), Some("overmind/issue-47"));
+        assert_eq!(after.pr_number, None);
+        assert_eq!(after.pr_url, None);
+        assert_eq!(
+            after.last_heartbeat_at.as_deref(),
+            Some("2026-05-17T01:00:00Z")
+        );
+        assert_eq!(after.state, "claimed");
+        assert_eq!(after.stage, "plan");
+    }
+
+    #[tokio::test]
+    async fn set_job_runtime_is_a_full_overwrite_clearing_prior_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store.claim_job(&row(47, "job-a")).await.unwrap();
+        // First call sets worktree_path/branch_name; pr_number stays NULL.
+        let first = RuntimeFields {
+            worktree_path: Some("/tmp/wt/issue-47".into()),
+            container_id: Some("ctr-1".into()),
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-47".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T01:00:00Z".into()),
+        };
+        store.set_job_runtime("job-a", &first).await.unwrap();
+        // Second call (the #50-style partial mistake): only pr_number/pr_url
+        // set, the rest left None. The documented contract is a FULL
+        // overwrite, so the previously-set fields MUST be cleared to NULL.
+        let second = RuntimeFields {
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: Some("123".into()),
+            pr_url: Some("https://github.com/x/y/pull/123".into()),
+            last_heartbeat_at: None,
+        };
+        store.set_job_runtime("job-a", &second).await.unwrap();
+        let after = store.find_job_by_issue(47).await.unwrap().unwrap();
+        // Prior values cleared (full-overwrite contract, documented on
+        // set_job_runtime) — pins the #50 partial-update footgun.
+        assert_eq!(after.worktree_path, None, "prior worktree_path cleared");
+        assert_eq!(after.container_id, None);
+        assert_eq!(after.branch_name, None);
+        assert_eq!(after.last_heartbeat_at, None);
+        // The fields set in the second call persisted.
+        assert_eq!(after.pr_number.as_deref(), Some("123"));
+        assert_eq!(
+            after.pr_url.as_deref(),
+            Some("https://github.com/x/y/pull/123")
+        );
+        // State columns still untouched by set_job_runtime.
+        assert_eq!(after.state, "claimed");
+        assert_eq!(after.stage, "plan");
+    }
+
+    #[tokio::test]
+    async fn set_job_runtime_on_missing_job_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let rt = RuntimeFields {
+            worktree_path: Some("/tmp/x".into()),
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        };
+        let err = store.set_job_runtime("nope", &rt).await;
+        assert!(err.is_err(), "updating a non-existent job must fail loudly");
+    }
 }

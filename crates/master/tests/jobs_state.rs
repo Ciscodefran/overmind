@@ -23,6 +23,13 @@ fn sample(issue: i64, job: &str) -> JobRow {
         workpad_comment_id: "1001".to_string(),
         created_at: "2026-05-16T00:00:00Z".to_string(),
         updated_at: "2026-05-16T00:00:00Z".to_string(),
+        worktree_path: None,
+        container_id: None,
+        stage_output_path: None,
+        branch_name: None,
+        pr_number: None,
+        pr_url: None,
+        last_heartbeat_at: None,
     }
 }
 

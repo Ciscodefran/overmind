@@ -394,6 +394,54 @@ mod v3_tests {
     }
 
     #[tokio::test]
+    async fn set_job_runtime_is_a_full_overwrite_clearing_prior_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store.claim_job(&row(47, "job-a")).await.unwrap();
+        // First call sets worktree_path/branch_name; pr_number stays NULL.
+        let first = RuntimeFields {
+            worktree_path: Some("/tmp/wt/issue-47".into()),
+            container_id: Some("ctr-1".into()),
+            stage_output_path: Some(".overmind/stages".into()),
+            branch_name: Some("overmind/issue-47".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: Some("2026-05-17T01:00:00Z".into()),
+        };
+        store.set_job_runtime("job-a", &first).await.unwrap();
+        // Second call (the #50-style partial mistake): only pr_number/pr_url
+        // set, the rest left None. The documented contract is a FULL
+        // overwrite, so the previously-set fields MUST be cleared to NULL.
+        let second = RuntimeFields {
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: Some("123".into()),
+            pr_url: Some("https://github.com/x/y/pull/123".into()),
+            last_heartbeat_at: None,
+        };
+        store.set_job_runtime("job-a", &second).await.unwrap();
+        let after = store.find_job_by_issue(47).await.unwrap().unwrap();
+        // Prior values cleared (full-overwrite contract, documented on
+        // set_job_runtime) — pins the #50 partial-update footgun.
+        assert_eq!(after.worktree_path, None, "prior worktree_path cleared");
+        assert_eq!(after.container_id, None);
+        assert_eq!(after.branch_name, None);
+        assert_eq!(after.last_heartbeat_at, None);
+        // The fields set in the second call persisted.
+        assert_eq!(after.pr_number.as_deref(), Some("123"));
+        assert_eq!(
+            after.pr_url.as_deref(),
+            Some("https://github.com/x/y/pull/123")
+        );
+        // State columns still untouched by set_job_runtime.
+        assert_eq!(after.state, "claimed");
+        assert_eq!(after.stage, "plan");
+    }
+
+    #[tokio::test]
     async fn set_job_runtime_on_missing_job_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("state.db").display());
@@ -713,7 +761,7 @@ In `crates/master/tests/heartbeat_db.rs`:
 - [ ] **Step 10: Run the tests to verify they pass**
 
 Run: `cargo test -p overmind --lib state::v3_tests 2>&1 | tail -20`
-Expected: PASS — all 5 `v3_tests` green.
+Expected: PASS — all 6 `v3_tests` green.
 
 Run: `cargo test -p overmind --test jobs_state --test heartbeat_db 2>&1 | tail -10`
 Expected: PASS — the #45 `jobs_state` integration tests + `heartbeat_db` (now asserting v3) all green (the v2 fixtures now compile with the 7 new `None` fields; the version assertions match v3).
@@ -721,7 +769,7 @@ Expected: PASS — the #45 `jobs_state` integration tests + `heartbeat_db` (now 
 - [ ] **Step 11: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **361 + 5 = 366 passed, 1 ignored** (the 5 new `state::v3_tests`; every existing test still passes — the migration is additive and the constructors were updated; `heartbeat_db`'s two version assertions now expect 3).
+Expected: all tests PASS — **361 + 6 = 367 passed, 1 ignored** (the 6 new `state::v3_tests`; every existing test still passes — the migration is additive and the constructors were updated; `heartbeat_db`'s two version assertions now expect 3).
 
 - [ ] **Step 12: Commit**
 
@@ -897,7 +945,7 @@ Expected: PASS — the 4 new `artifact_dir_tests` plus all existing `load_tests`
 - [ ] **Step 6: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **366 + 4 = 370 passed, 1 ignored** (the 4 new `workflow::artifact_dir_tests`; existing workflow tests still pass — the field is additive with `#[serde(default)]`).
+Expected: all tests PASS — **367 + 4 = 371 passed, 1 ignored** (the 4 new `workflow::artifact_dir_tests`; existing workflow tests still pass — the field is additive with `#[serde(default)]`).
 
 - [ ] **Step 7: Commit**
 
@@ -1183,7 +1231,7 @@ Expected: PASS — the 2 new `runner_tests` (`with_artifact_dir_uses_a_custom_ro
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **370 + 2 = 372 passed, 1 ignored** (the 2 new `plan_gate::runner_tests`; every #45/#46 test still green — `LocalStageRunner::new` is behaviourally unchanged).
+Expected: all tests PASS — **371 + 2 = 373 passed, 1 ignored** (the 2 new `plan_gate::runner_tests`; every #45/#46 test still green — `LocalStageRunner::new` is behaviourally unchanged).
 
 - [ ] **Step 6: Commit**
 
@@ -1915,7 +1963,7 @@ Expected: PASS — all 8 `lane_tests` green (`ensure_worktree_is_idempotent_and_
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **372 + 8 = 380 passed, 1 ignored** (the 8 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
+Expected: all tests PASS — **373 + 8 = 381 passed, 1 ignored** (the 8 new `lane::lane_tests`; everything else unchanged — the lane is purely additive and reuses `run_plan_stage`).
 
 - [ ] **Step 6: Commit**
 
@@ -2120,7 +2168,7 @@ Expected: PASS — all `lane_tests` green; `lane_container_runs_a_shell_in_ubunt
 - [ ] **Step 5: Full suite still green**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **380 + 1 = 381 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
+Expected: all tests PASS — **381 + 1 = 382 passed, 1 ignored** (the 1 new `lane::lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` self-skips and counts as passed, matching the worker docker-test convention; no Docker required in CI).
 
 - [ ] **Step 6: Commit**
 
@@ -2311,7 +2359,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (run `cargo fmt --all` first, then clippy; if `fmt` rewrote anything it is whitespace-only and will be committed in this task's commit). clippy is clean: `run_lane`/`run_lane_cli` carry no too-many-arguments finding under the threshold (7 args on `run_lane` is exactly at clippy's default limit of 7 — but to be safe `run_lane` already carries `#[allow(clippy::too_many_arguments)]` from Task 5); the presence-only no-claimed-job check (`Ok(Some(_)) => { /* proceed */ }`) yields no unused-binding finding. No other finding is expected.
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — still **381 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
+Expected: all tests PASS — still **382 passed, 1 ignored** (the CLI handler adds no unit tests; its behavior is covered by Task 5's `lane_tests` and Task 8's e2e smoke).
 
 - [ ] **Step 5: Commit**
 
@@ -2565,7 +2613,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff after the per-task fmt runs (if it rewrote anything it is whitespace-only — commit it in this task's commit); clippy is clean across the whole workspace with `-D warnings`. This is the hard fmt/clippy gate (mirrors #46 Task 6).
 
 Run: `cargo test --workspace 2>&1 | tail -8`
-Expected: all tests PASS — **381 passed, 1 ignored** including the new `state::v3_tests` (5), `workflow::artifact_dir_tests` (4), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (8 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
+Expected: all tests PASS — **382 passed, 1 ignored** including the new `state::v3_tests` (6), `workflow::artifact_dir_tests` (4), `plan_gate::runner_tests` (the 2 new), `lane::lane_tests` (8 + the 1 self-skipping Docker test), plus the full pre-existing #45+#46 suite (regression preserved at the 361 baseline).
 
 - [ ] **Step 3: Run the opt-in functional smoke**
 
@@ -2599,7 +2647,7 @@ EOF
 - [ ] **Step 5: Final regression confirmation**
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — **381 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 20 new tests; arithmetic in Self-Review §5).
+Expected: all tests PASS — **382 passed, 1 ignored, 0 failed** (the 361 baseline preserved + 21 new tests; arithmetic in Self-Review §5).
 
 - [ ] **Step 6: Self-review pass**
 
@@ -2699,7 +2747,7 @@ EOF
 - **AC1** "One account / one lane Ubuntu container + worktree runtime hosts stage execution" → `lane::Lane` + `ensure_worktree` create the single-account/single-lane worktree (Task 5); the plan stage runs *inside* the worktree (`run_lane` passes `lane.worktree_path` as `run_plan_stage`'s `repo_path`); `lane::LaneContainer` is the real `bollard` `ubuntu:24.04` backing for agent runners (Task 6), provider-agnostic, unit-tested behind `OVERMIND_DOCKER_TESTS=1` (mirroring `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention — an early `return` is a passing skip in libtest — so CI stays green); the default proven path is the shell `LocalStageRunner` inside the worktree (D1). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds`, `lane_tests::run_lane_works_when_repo_path_is_itself_a_worktree`, `lane_tests::lane_container_runs_a_shell_in_ubuntu_when_docker_optin` (Tasks 5/6); smoke Step "worktree + branch ... created" (Task 8).
 - **AC2** "`.overmind/` artifact tree created with the documented layout and git-excluded via worktree-local exclude" → `scaffold_artifact_tree` writes `issue.json` + `workflow.json` + the empty `stages/`,`logs/`,`pr/` dirs (Task 5); `write_worktree_exclude` writes the genuinely per-worktree `info/exclude` line for the resolved dir, idempotent, never the shared `.git/info/exclude`, never a tracked `.gitignore` (Task 5); exclusion asserted via `git status --porcelain` cleanliness (the documented git 2.43 linked-worktree `check-ignore` limitation — confirmed empirically in Setup). Tests: `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton`, `lane_tests::write_worktree_exclude_is_per_worktree_and_idempotent`, `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts `git status` clean) (Task 5); smoke "artifact tree scaffolded" + "artifact dir git-excluded (git status --porcelain clean)" (Task 8).
 - **AC3** "Workflow-provided artifact-directory override supported; default remains excluded `.overmind/`; artifact dir not committed" → `WorkflowManifest::artifact_dir` (explicit field, `deny_unknown_fields` preserved) + `artifact_dir_resolved()` default `.overmind` (Task 3); `LocalStageRunner::with_artifact_dir` threads the resolved root, `new` keeps the `.overmind` default (Task 4); `run_lane` resolves it once from the manifest and uses it for the exclude line, the scaffold, the durable `stage_output_path`, and the runner (Task 5). Tests: `workflow::artifact_dir_tests` (4) (Task 3), `plan_gate::runner_tests::with_artifact_dir_uses_a_custom_root_for_stages_and_logs` + `new_still_defaults_to_overmind_root` (Task 4); the resolved dir is the one excluded so it is never committed (`git status` clean test, Task 5).
-- **AC4** "Master durable-state record persists: job_id, attempt_id, issue number, workflow snapshot hash, current stage, worktree path, container/lane session id, stage output path, Workpad comment id, branch name, PR number/url, last heartbeat, claimed account/lane" → migration v3 adds the 7 missing columns; the 5 others are pre-existing (`job_id`/`attempt_id`/`issue_number`/`workflow_hash`/`stage` + `account`/`lane`/`workpad_comment_id`), so all 12 PRD fields persist; `JobRow` + the 7 `Option<String>` fields + `RuntimeFields` + `set_job_runtime` (Task 2); `run_lane` persists `worktree_path`/`branch_name`/`stage_output_path`/`last_heartbeat_at` (pr_* stay NULL — that is #50) (Task 5). Tests: `state::v3_tests` (5 — fresh v1→v2→v3, idempotent, v2→v3 preserving rows, `set_job_runtime` round-trip, missing-job error) (Task 2), `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts persisted fields) (Task 5); smoke "runtime durable record persisted" (Task 8).
+- **AC4** "Master durable-state record persists: job_id, attempt_id, issue number, workflow snapshot hash, current stage, worktree path, container/lane session id, stage output path, Workpad comment id, branch name, PR number/url, last heartbeat, claimed account/lane" → migration v3 adds the 7 missing columns; the 5 others are pre-existing (`job_id`/`attempt_id`/`issue_number`/`workflow_hash`/`stage` + `account`/`lane`/`workpad_comment_id`), so all 12 PRD fields persist; `JobRow` + the 7 `Option<String>` fields + `RuntimeFields` + `set_job_runtime` (Task 2); `run_lane` persists `worktree_path`/`branch_name`/`stage_output_path`/`last_heartbeat_at` (pr_* stay NULL — that is #50) (Task 5). Tests: `state::v3_tests` (6 — fresh v1→v2→v3, idempotent, v2→v3 preserving rows, `set_job_runtime` round-trip, `set_job_runtime` full-overwrite/NULL-clearing, missing-job error) (Task 2), `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts persisted fields) (Task 5); smoke "runtime durable record persisted" (Task 8).
 - **AC5** "The #46 stage runner executes inside the lane against real artifacts/logs" → `run_lane` REUSES `plan_gate::run_plan_stage` unchanged (not reimplemented), passing `lane.worktree_path` as `repo_path` + a `LocalStageRunner::with_artifact_dir(worktree, resolved_dir)`; the shell `plan` stage really writes `<artifact_dir>/stages/plan.json` + `<artifact_dir>/logs/plan.log` inside the worktree and the reused #46 gate transitions the Workpad + jobs row (Task 5). Tests: `lane_tests::run_lane_creates_lane_persists_runtime_and_proceeds` (asserts the real `plan.json` inside the worktree + `state == "planning"` + Workpad `state == "planning"`) (Task 5); smoke "plan stage ran inside the lane" (Task 8).
 - **AC6** "Slice carries its own functional smoke evidence (lane created, a stage runs inside it, artifacts + durable state produced and git-excluded)" → `scripts/test/slice47_e2e.sh` (opt-in `OVERMIND_E2E=1`, mirror `slice46_e2e.sh`): claim-issue → run-lane → asserts worktree+branch, artifact tree scaffolded, plan stage ran inside the lane → Workpad `planning`, durable record persisted, artifact dir git-excluded (`git status` clean), idempotent re-run, unclaimed → exit 2, third run after `git worktree remove --force` → recovers via prune-then-add and still proceeds with `planning` (Task 8); plus the `lane_tests` integration coverage including the two B1/B2 regression tests (Task 5).
 - **D5 scope boundary** "NO Execute/Verify stage logic, NO PR create/update, NO duplicate-dispatch guard; do NOT write execute.json/verify.json/pr/*.md contents; do NOT hard-code the stage count" → only the plan stage is run (`run_lane` reuses `run_plan_stage`, which finds the `plan` stage via `.iter().find(|s| s.id == "plan")` — no count assumption); `scaffold_artifact_tree` writes only `issue.json`/`workflow.json` + empty dirs; `pr_number`/`pr_url` stay NULL (left for #50); no `gh issue create`/no dup-guard. Pinned by `lane_tests::scaffold_artifact_tree_writes_only_the_47_skeleton` (asserts execute.json/verify.json/pr/*.md do NOT exist) (Task 5) and the smoke's D5 negative checks (Task 8). Clean seams left for #48 (worktree + pr/ dir + `LaneContainer` agent-spawn use), #49 (logs/stages writable + exclude), #50 (persisted branch_name; sets pr_* via `set_job_runtime`), #51 (reads JobRow.state/branch_name/pr_url via `find_job_by_issue`).
@@ -2716,7 +2764,7 @@ EOF
 
 **4. YAGNI / scope-boundary audit:** No Execute/Verify gate (only the plan stage, via reused `run_plan_stage`). No PR create/update (`pr_number`/`pr_url` stay NULL; `pr/` dir is empty). No duplicate-dispatch guard. No `gh issue create`. No multi-stage loop. No hard-coded stage count (the plan stage is found by id in #46's reused code). `scaffold_artifact_tree` writes ONLY `issue.json`/`workflow.json` + empty dirs (no execute/verify/pr contents — pinned by a negative test + smoke checks). Migration is purely additive (`ALTER TABLE ADD COLUMN`, all `TEXT NULL`, no default — no data migration, no row rewrite). `set_job_state`'s signature is untouched (a *new* `set_job_runtime` is added, not a widened existing setter). `LocalStageRunner::new` is behaviourally unchanged (the parameterization is opt-in via `with_artifact_dir`). The container is implemented but its only test is the Docker-opt-in one — the default path never spawns a container. `lane_base` is the minimal collision-safe helper (sha2 of canonical git common-dir) — no new workspace dependency (`sha2` already present in `crates/master/Cargo.toml`).
 
-**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **5** (3 sync migration + 2 async `set_job_runtime`) → 361 + 5 = **366**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **4** → 366 + 4 = **370**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 370 + 2 = **372**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **8** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path; 2 sync B1/B2 regressions: ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) → 372 + 8 = **380**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 380 + 1 = **381**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 20 = 381 passed, 1 ignored** (5 + 4 + 2 + 8 + 1 = 20 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
+**5. Per-task cumulative test-count consistency:** baseline **361 passed, 1 ignored** (verified by running `cargo test --workspace` in this worktree at plan-authoring time). Task 1 = 361 (scaffolding only, no tests). Task 2 `state::v3_tests` = **6** (3 sync migration + 3 async `set_job_runtime`: round-trip, full-overwrite/NULL-clearing, missing-job error) → 361 + 6 = **367**; the #45 `jobs_state` + `heartbeat_db` tests are *modified, not added* (constructors gain `None` fields; the two `heartbeat_db` version assertions flip 2→3) — count unchanged, so no double-count. Task 3 `workflow::artifact_dir_tests` = **4** → 367 + 4 = **371**. Task 4 `plan_gate::runner_tests` new = **2** (`with_artifact_dir_uses_a_custom_root_for_stages_and_logs`, `new_still_defaults_to_overmind_root`) → 371 + 2 = **373**; the existing #46 `runner_tests` (9) / `gate_tests` (12) / `orchestration_tests` (6) are unchanged and re-run green (regression preserved). Task 5 `lane::lane_tests` = **8** (3 sync: ensure_worktree, write_worktree_exclude, scaffold; 3 async: run_lane proceed, run_lane no-claimed-job err, run_lane from a worktree repo_path; 2 sync B1/B2 regressions: ensure_worktree_recovers_from_deleted_dir_with_stale_admin_entry, ensure_worktree_succeeds_over_a_stale_non_worktree_dir) → 373 + 8 = **381**. Task 6 `lane::lane_tests` Docker-opt-in = **1** (`lane_container_runs_a_shell_in_ubuntu_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset; counts as **passed** in CI exactly like the pre-existing worker `docker_tests` that are already part of the 361 baseline as passing skips) → 381 + 1 = **382**. Tasks 7 & 8 add no unit tests (CLI behavior is covered by `lane_tests` + the opt-in `slice47_e2e.sh`). **Final = 361 + 21 = 382 passed, 1 ignored** (6 + 4 + 2 + 8 + 1 = 21 new). The "1 ignored" is the pre-existing #45/#46 ignored test, unchanged by this slice.
 
 ---
 
@@ -2729,6 +2777,7 @@ EOF
 - **m2** (polish) Task 6 docker helper doc-comment said "matches `docker.rs`'s `docker_or_skip()` convention" (imprecise) → softened to "mirrors `docker.rs`'s `OVERMIND_DOCKER_TESTS` env-gate convention (an early `return` is a passing skip in libtest)"; same wording applied to AC1 in the Self-Review.
 - **n1** (polish) `run_in_ubuntu` had unused `stage_id: &str` param suppressed by `let _ = stage_id;` → renamed to `_stage_id: &str`, deleted `let _ = stage_id;`, updated doc-comment to note `_stage_id` is reserved for #48 tracing.
 - **n2** (polish) `scaffold_artifact_tree` comment said "raw manifest snapshot bytes verbatim" (imprecise; `from_utf8_lossy` is lossy) → tightened to "the manifest text (UTF-8; `from_utf8_lossy` — lossy only for non-UTF-8 bytes)"; same wording applied in the test assertion comment and the `workflow.json` inline comment in the implementation block.
+- Code-review (Task 2 quality): added `set_job_runtime_is_a_full_overwrite_clearing_prior_values` pinning the documented full-overwrite/NULL-clearing contract (a latent #50 partial-update footgun); v3_tests 5→6, cumulative counts cascaded +1 (final 381→382).
 
 ---
 

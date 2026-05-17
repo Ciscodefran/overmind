@@ -78,14 +78,13 @@ pub fn classify_dispatch(existing: Option<&JobRow>) -> DispatchVerdict {
     };
     // ANY prior row → reject/surface. The variant is for the message
     // only; it is NEVER the allow/deny discriminant (T3/T5-proof).
-    if let (Some(number), Some(url)) = (row.pr_number.clone(), row.pr_url.clone()) {
-        return DispatchVerdict::RejectActivePr { number, url };
-    }
-    if row.pr_number.is_some() {
-        // A PR number with no URL is still an active PR (robust per the
-        // #50 T3/T5 lesson — presence, not a state equality).
+    if let Some(number) = row.pr_number.clone() {
+        // Presence of a PR number — with or without a URL — is the
+        // robust active-PR discriminant (the #50 T3/T5 lesson:
+        // presence, NOT a state equality). A missing URL degrades to
+        // "" so the verdict still carries the number.
         return DispatchVerdict::RejectActivePr {
-            number: row.pr_number.clone().unwrap_or_default(),
+            number,
             url: row.pr_url.clone().unwrap_or_default(),
         };
     }

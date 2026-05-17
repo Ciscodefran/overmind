@@ -292,14 +292,13 @@ pub fn classify_dispatch(existing: Option<&JobRow>) -> DispatchVerdict {
     };
     // ANY prior row → reject/surface. The variant is for the message
     // only; it is NEVER the allow/deny discriminant (T3/T5-proof).
-    if let (Some(number), Some(url)) = (row.pr_number.clone(), row.pr_url.clone()) {
-        return DispatchVerdict::RejectActivePr { number, url };
-    }
-    if row.pr_number.is_some() {
-        // A PR number with no URL is still an active PR (robust per the
-        // #50 T3/T5 lesson — presence, not a state equality).
+    if let Some(number) = row.pr_number.clone() {
+        // Presence of a PR number — with or without a URL — is the
+        // robust active-PR discriminant (the #50 T3/T5 lesson:
+        // presence, NOT a state equality). A missing URL degrades to
+        // "" so the verdict still carries the number.
         return DispatchVerdict::RejectActivePr {
-            number: row.pr_number.clone().unwrap_or_default(),
+            number,
             url: row.pr_url.clone().unwrap_or_default(),
         };
     }
@@ -2172,3 +2171,7 @@ The plan's Task-4 `render_workpad_body` embedded `BlockedInfo.reason`/`offending
 ### Task 5 — AC5 claim-time-row construction: shared `job_row()` helper sets runtime cols `Some`, causing the claim-time `== None` assertion to fail (plan==code synced)
 
 The plan's Task-5 verbatim AC5 test constructed the claim-time row as `store.claim_job(&job_row("claimed", None, None))` and then asserted `claimed.worktree_path == None` ("runtime cols NULL at claim"). However, the shared Task-2 `job_row()` helper (committed in `dispatch_guard.rs`) sets `worktree_path: Some("/tmp/overmind-lanes-abc/issue-51".into())` and the other 6 runtime cols to `Some(...)` — those are the values `claim_job` persists verbatim, so the post-claim `find_job_by_issue` row has `worktree_path` non-NULL, and the `== None` assertion fails. The implementer applied the minimal zero-behavior fix: build the claim-time row INLINE with all 7 runtime cols (`worktree_path`, `container_id`, `stage_output_path`, `branch_name`, `pr_number`, `pr_url`, `last_heartbeat_at`) explicitly `None` via struct-update over `job_row("claimed", None, None)` — this models what `claim_issue` actually persists at claim time (NULL runtime cols), preserving the assertion's semantic intent exactly. Zero behavior/semantic change: the AC5 assertion (the post-pipeline durable `JobRow` IS the Phase-2c reconciliation seed, carrying every reconciliation-critical field after the full claim→runtime-persist→state-advance pipeline) is preserved byte-for-byte; only the claim-time row construction changes. No production/struct/enum/migration/#42/Phase-2c change; test-construction-only. Caught by the Task-5 implementer; committed `f31eae3`; cumulative `480 passed, 1 ignored` unchanged; no locked decision weakened (D3/D7/D8 intact — still assert+document the existing `JobRow`, no migration/new type).
+
+### Post-CI PR-review improvement (gemini-code-assist, PR #58) — `classify_dispatch` active-PR block: redundant `(Some, Some)` branch collapsed (plan==code synced; zero behavior change)
+
+After CI went green on PR #58, the `gemini-code-assist` review flagged (medium) that `classify_dispatch`'s active-PR classification had two sequential blocks: `if let (Some(number), Some(url)) = … { RejectActivePr{number,url} }` immediately followed by `if row.pr_number.is_some() { RejectActivePr{ number: …unwrap_or_default(), url: …unwrap_or_default() } }`. The first block is fully redundant: when both `pr_number` and `pr_url` are `Some`, the second block already produces the byte-identical `RejectActivePr { number, url }` (the `unwrap_or_default()` is a no-op when `Some`), and the actual D2 discriminant is `row.pr_number.is_some()` (exactly as the function's own doc-comment item 1 states). Per the `/goal` directive's explicit post-CI "개선" (improve-from-PR-review) step, the two blocks were collapsed into a single `if let Some(number) = row.pr_number.clone() { RejectActivePr { number, url: row.pr_url.clone().unwrap_or_default() } }` — provably behavior-identical across all three input shapes (`(Some,Some)` / `(Some,None)` / `None`), removes one redundant `clone()` pair and one redundant branch, and makes the code match its documented D2 contract directly. The committed plan's Task-2 `classify_dispatch` code block was synced to the collapsed form so plan==code holds. No locked decision weakened (D2 binary-on-`None`/`Some` rule + the robust `pr_number`-presence variant selection + totality are all preserved; D1/D6/D7/D8 untouched); all 25 `dispatch_guard` tests + the cumulative `480 passed, 1 ignored` unchanged; fmt/clippy clean; the slice51 e2e `[slice51_e2e] ALL OK` unchanged.

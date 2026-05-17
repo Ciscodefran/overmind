@@ -312,6 +312,59 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Run a synchronous `git -C <wt> <args>` (the `final_transition_check`
+/// precedent — Phase 2a; NO container, NO async). Returns stdout on a
+/// zero exit; a non-zero exit is an `Err` with stderr (a no-op push
+/// prints "Everything up-to-date" to stderr but still exits 0 — that is
+/// success, idempotent re-run, D4 step 3).
+fn run_git(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(args)
+        .output()
+        .with_context(|| format!("spawning git {args:?}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Run a synchronous `gh <args>` with `current_dir(wt)` (so `gh`
+/// resolves the repo from the lane worktree's `origin`). Returns stdout
+/// on a zero exit; a non-zero exit is an `Err` with stderr.
+fn run_gh(wt: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("gh")
+        .args(args)
+        .current_dir(wt)
+        .output()
+        .with_context(|| format!("spawning gh {args:?}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "gh {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Parse the first `{number,url}` PR object from `gh pr list --json
+/// number,url` output (a JSON array). `None` when the array is empty /
+/// unparseable (no existing PR). Pure.
+fn first_pr_from_list(json: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let arr = v.as_array()?;
+    let first = arr.first()?;
+    let number = first.get("number")?;
+    let number = number
+        .as_u64()
+        .map(|n| n.to_string())
+        .or_else(|| number.as_str().map(|s| s.to_string()))?;
+    let url = first.get("url")?.as_str()?.to_string();
+    Some((number, url))
+}
+
 /// Read + parse one stage json under `<wt>/<artifact_dir>/stages/`.
 /// `None` when absent OR not schema-valid (the D5 plan.json tolerance;
 /// execute/verify absence is caught by the defensive change-set / D11
@@ -542,22 +595,163 @@ pub async fn open_pr(
         ));
     }
 
-    // ---- D3 step 2/3 + D4: commit/push/create/adopt ----
-    // >>> T4 SEAM: Task 4 replaces this block with the real synchronous
-    // git add -A / commit -F pr/commit_message.md / push -u origin
-    // <branch> + `gh pr list --head <branch> --state all` adopt +
-    // `gh pr create --body-file <composed>` (D3 step 2/3, D4 steps
-    // 1-4). Task 3 returns a deterministic placeholder so the persist
-    // path + tests run end-to-end without git/gh. The placeholder uses
-    // `repo`/`default_branch`/`branch_name` so they are not "unused" and
-    // the seam's real call site is obvious.
-    let (pr_number, pr_url) = {
-        let _ = (repo, default_branch, &branch_name);
-        (
-            "0".to_string(),
-            "https://github.com/Ciscodefran/overmind/pull/0".to_string(),
-        )
+    // ---- D4 step 1: git add -A in the lane worktree ----
+    // The #47 per-worktree core.excludesFile auto-excludes .overmind/;
+    // NEVER stage it explicitly; assert via `git status --porcelain`,
+    // never `git check-ignore` (git 2.43 ignores per-worktree
+    // core.excludesFile for check-ignore).
+    let wt = std::path::Path::new(&persisted_wt);
+    run_git(wt, &["add", "-A"]).context("git add -A in the lane worktree")?;
+
+    // ---- D4 step 2: commit ONLY if there is something to commit ----
+    // Idempotent re-run: empty tracked porcelain AND a prior overmind
+    // commit on the branch -> SKIP the commit. Empty change set with NO
+    // prior commit -> defensive Err (a reviewable job MUST have a change
+    // set; #49 final-check (e) guaranteed it).
+    let porcelain = run_git(wt, &["status", "--porcelain"])
+        .context("git status --porcelain in the lane worktree")?;
+    let tracked_dirty = !porcelain.trim().is_empty();
+    let prior_commits: u64 = run_git(wt, &["rev-list", "--count", "HEAD"])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if tracked_dirty {
+        let msg_file = wt.join(&artifact_dir).join("pr").join("commit_message.md");
+        anyhow::ensure!(
+            msg_file.is_file(),
+            "the PR draft commit message {} is missing (the #48 \
+             execute stage must have written it)",
+            msg_file.display()
+        );
+        run_git(wt, &["commit", "-F", msg_file.to_str().unwrap()])
+            .context("git commit -F pr/commit_message.md")?;
+    } else {
+        anyhow::ensure!(
+            prior_commits > 1,
+            "the lane worktree has an empty change set and no prior \
+             overmind commit — a reviewable job must have a change set \
+             (defensive; #49 final-check (e) guaranteed it)"
+        );
+        // Empty + a prior commit exists -> idempotent re-run, skip.
+    }
+
+    // ---- D4 step 3: push -u origin <branch> (idempotent) ----
+    // "Everything up-to-date" on a re-push is success (run_git treats a
+    // zero exit as Ok; git prints that to stderr on a no-op push).
+    run_git(wt, &["push", "-u", "origin", &branch_name])
+        .with_context(|| format!("git push -u origin {branch_name}"))?;
+
+    // ---- D3 step 2: gh-authoritative adopt (partial-failure recovery)
+    // The remote branch now exists; if a PR for it already exists on
+    // GitHub (a prior run crashed after create but before persisting)
+    // ADOPT it — persist + Workpad pr_opened + return AlreadyOpen, NEVER
+    // a second `gh pr create`. This is the second AC6 layer.
+    let list_out = run_gh(
+        wt,
+        &[
+            "pr",
+            "list",
+            "--head",
+            &branch_name,
+            "--state",
+            "all",
+            "--json",
+            "number,url",
+        ],
+    )
+    .context("gh pr list --head for duplicate detection")?;
+    if let Some((n, u)) = first_pr_from_list(&list_out) {
+        persist_pr_opened(state, store, &job.job_id, issue_number, &n, &u).await?;
+        return Ok(PrOutcome::AlreadyOpen { number: n, url: u });
+    }
+
+    // ---- D3 step 3 + D4 step 4: compose the body + gh pr create ----
+    let issue_title = run_gh(
+        wt,
+        &[
+            "issue",
+            "view",
+            &issue_number.to_string(),
+            "--json",
+            "title",
+            "-q",
+            ".title",
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| {
+        std::fs::read_to_string(wt.join(&artifact_dir).join("pr").join("title.md"))
+            .unwrap_or_else(|_| format!("Issue {issue_number}"))
+            .trim()
+            .to_string()
+    });
+    let pr_body_prose = std::fs::read_to_string(wt.join(&artifact_dir).join("pr").join("body.md"))
+        .unwrap_or_default();
+    let diffstat = run_git(wt, &["show", "--stat", "HEAD"])
+        .unwrap_or_else(|_| "(diffstat unavailable)".to_string());
+    let representative_path = {
+        let candidate = format!("scripts/test/slice{issue_number}_e2e.sh");
+        if std::path::Path::new(&candidate).is_file() {
+            format!("OVERMIND_E2E=1 bash {candidate}")
+        } else {
+            "issue → reviewable-PR pipeline (claim → run-lane → execute \
+             → verify → open-pr)"
+                .to_string()
+        }
     };
+    let title_text = std::fs::read_to_string(wt.join(&artifact_dir).join("pr").join("title.md"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| format!("Issue {issue_number}"));
+    let body = compose_pr_body(&PrBodyInputs {
+        issue: IssueMeta {
+            number: issue_number,
+            title: issue_title,
+        },
+        plan: plan.clone(),
+        execute: execute.clone(),
+        verify: verify.clone(),
+        job: &job,
+        pr_body_prose,
+        diffstat,
+        artifact_dir: artifact_dir.clone(),
+        final_workpad_state: "pr_opened".to_string(),
+        reason_code: "none".to_string(),
+        representative_path,
+        now_rfc3339: now(),
+    });
+    let body_file = tempfile::Builder::new()
+        .prefix("overmind-pr-body-")
+        .suffix(".md")
+        .tempfile()
+        .context("creating the PR body temp file")?;
+    std::fs::write(body_file.path(), &body).context("writing the PR body temp file")?;
+    let create_out = run_gh(
+        wt,
+        &[
+            "pr",
+            "create",
+            "--title",
+            &title_text,
+            "--body-file",
+            body_file.path().to_str().unwrap(),
+            "--head",
+            &branch_name,
+            "--base",
+            default_branch,
+        ],
+    )
+    .context("gh pr create")?;
+    let pr_url = create_out
+        .lines()
+        .rev()
+        .find(|l| l.contains("github.com"))
+        .map(|s| s.trim().to_string())
+        .with_context(|| format!("gh pr create returned no PR URL: {create_out}"))?;
+    let pr_number = pr_url.rsplit('/').next().unwrap_or("0").to_string();
+    let _ = repo; // repo is the slug for context only (D3 branch is the key)
+    let (pr_number, pr_url) = (pr_number, pr_url);
 
     // ---- D4 step 5: persist (FULL rebuild + state + Workpad) ----
     persist_pr_opened(state, store, &job.job_id, issue_number, &pr_number, &pr_url).await?;
@@ -1179,9 +1373,63 @@ mod pr_lifecycle_tests {
         (state, store, wt, dir, base, bin, gh_log)
     }
 
+    /// Serialises all calls that mutate the process PATH and any
+    /// shim-control env vars (all shared across threads). `tokio::sync::Mutex`
+    /// is async-aware and safe to hold across an `.await` point; it avoids
+    /// the `clippy::await_holding_lock` lint that `std::sync::Mutex` would
+    /// trigger. Each test holds the lock for the duration of `open_pr` so
+    /// that PATH / OVERMIND_GH_LOG / shim-control vars are consistent.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Run open_pr with the PATH shim active (so `gh`/`git push`
-    /// resolve to the offline fixtures). Keeps the bin TempDir alive
-    /// for the call's duration.
+    /// resolve to the offline fixtures). `extra_env` is a list of
+    /// `(key, Some(value))` / `(key, None)` pairs set/restored within
+    /// the lock; use it for shim-control vars (OVERMIND_PR_EXISTS,
+    /// OVERMIND_PR_BODY_OUT) that must not bleed between concurrent tests.
+    /// Also restores `OVERMIND_GH_LOG` and `PATH` after the call.
+    async fn run_open_pr_env(
+        state: &StateStore,
+        store: &FakeWorkpadStore,
+        wt: &std::path::Path,
+        bin: &tempfile::TempDir,
+        gh_log: &std::path::Path,
+        extra_env: &[(&str, Option<&str>)],
+    ) -> Result<PrOutcome> {
+        let _guard = ENV_LOCK.lock().await;
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        let prev_gh_log = std::env::var("OVERMIND_GH_LOG").ok();
+        // Snapshot and set extra env vars within the lock.
+        let prev_extras: Vec<(&str, Option<String>)> = extra_env
+            .iter()
+            .map(|(k, v)| {
+                let prev = std::env::var(k).ok();
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+                (*k, prev)
+            })
+            .collect();
+        std::env::set_var("PATH", format!("{}:{prev_path}", bin.path().display()));
+        std::env::set_var("OVERMIND_GH_LOG", gh_log);
+        let r = open_pr(50, wt, "Ciscodefran/overmind", "main", store, state).await;
+        // Restore PATH and OVERMIND_GH_LOG.
+        std::env::set_var("PATH", prev_path);
+        match prev_gh_log {
+            Some(v) => std::env::set_var("OVERMIND_GH_LOG", v),
+            None => std::env::remove_var("OVERMIND_GH_LOG"),
+        }
+        // Restore extra env vars in reverse order.
+        for (k, prev) in prev_extras.into_iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        r
+    }
+
+    /// Convenience wrapper: run_open_pr_env with no extra env vars.
     async fn run_open_pr(
         state: &StateStore,
         store: &FakeWorkpadStore,
@@ -1189,12 +1437,7 @@ mod pr_lifecycle_tests {
         bin: &tempfile::TempDir,
         gh_log: &std::path::Path,
     ) -> Result<PrOutcome> {
-        let prev_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{prev_path}", bin.path().display()));
-        std::env::set_var("OVERMIND_GH_LOG", gh_log);
-        let r = open_pr(50, wt, "Ciscodefran/overmind", "main", store, state).await;
-        std::env::set_var("PATH", prev_path);
-        r
+        run_open_pr_env(state, store, wt, bin, gh_log, &[]).await
     }
 
     #[tokio::test]
@@ -1330,11 +1573,37 @@ mod pr_lifecycle_tests {
             .expect("fresh open succeeds");
         match out {
             PrOutcome::Opened { number, url } => {
-                assert!(!number.is_empty(), "a PR number");
-                assert!(url.contains("github.com"), "a PR url: {url}");
+                // The PATH-shim `gh pr create` returns PR #777.
+                assert_eq!(number, "777", "the created PR number from the gh shim");
+                assert_eq!(
+                    url, "https://github.com/Ciscodefran/overmind/pull/777",
+                    "the created PR url from the gh shim"
+                );
             }
             other => panic!("expected Opened, got {other:?}"),
         }
+        // A real `gh pr create` was invoked, with --body-file.
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(log.contains("pr create"), "gh pr create invoked: {log}");
+        assert!(log.contains("--body-file"), "used --body-file: {log}");
+        assert!(
+            log.contains("--head overmind/issue-50"),
+            "explicit --head: {log}"
+        );
+        assert!(log.contains("--base main"), "explicit --base: {log}");
+        // A real commit landed (HEAD advanced past the single seed).
+        let commits = String::from_utf8(
+            Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-list", "--count", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            commits.trim().parse::<u64>().unwrap() >= 2,
+            "an overmind commit landed on top of the seed: {commits}"
+        );
         // Durable: state=pr_opened, pr_number/pr_url Some, the #47/#48
         // runtime fields carried forward UNCHANGED (full-overwrite
         // footgun handled).
@@ -1385,6 +1654,14 @@ mod pr_lifecycle_tests {
         );
         let row = state.find_job_by_issue(50).await.unwrap().unwrap();
         assert_eq!(row.state, "pr_opened", "still pr_opened after re-run");
+        // Exactly ONE `gh pr create` across BOTH runs (the 2nd run hit
+        // the durable short-circuit — D3 step 1 — and never created).
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        let creates = log.matches("pr create").count();
+        assert_eq!(
+            creates, 1,
+            "exactly one gh pr create across two runs: {log}"
+        );
     }
 
     #[tokio::test]
@@ -1498,5 +1775,246 @@ mod pr_lifecycle_tests {
         assert_eq!(v2["reason"], "blocking_dependency_unresolved");
         assert_eq!(v2["offending"], "a blocking follow-up request");
         assert_eq!(v2["human_action"], "Resolve the blocking dependency.");
+    }
+
+    #[tokio::test]
+    async fn open_pr_adopts_an_existing_pr_from_gh_list_never_creating_a_second() {
+        // D3 step 2 (AC6 layer 2): pr_number NOT persisted (a prior run
+        // crashed after create) but `gh pr list --head` returns a PR ->
+        // ADOPT it, persist, Workpad pr_opened, NEVER a 2nd create.
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        let out = run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_EXISTS", Some("1"))],
+        )
+        .await;
+        let out = out.expect("adopt is success");
+        assert_eq!(
+            out,
+            PrOutcome::AlreadyOpen {
+                number: "424".into(),
+                url: "https://github.com/Ciscodefran/overmind/pull/424".into()
+            },
+            "adopted the existing PR #424 from gh pr list"
+        );
+        let log = std::fs::read_to_string(&gh_log).unwrap();
+        assert!(log.contains("pr list"), "gh pr list ran: {log}");
+        assert!(
+            !log.contains("pr create"),
+            "adopt path NEVER runs gh pr create: {log}"
+        );
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(row.state, "pr_opened");
+        assert_eq!(row.pr_number.as_deref(), Some("424"));
+        let wp = store.find(50).await.unwrap().unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&extract_json_block(&wp.body).unwrap()).unwrap();
+        assert_eq!(v["state"], "pr_opened");
+    }
+
+    #[tokio::test]
+    async fn open_pr_commits_using_the_draft_commit_message_and_pushes() {
+        // D4 steps 1-3: git add -A excludes .overmind (per-worktree
+        // exclude), commits with pr/commit_message.md, pushes to the
+        // offline bare remote (origin now has the branch).
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("open ok");
+        // The commit's subject is the draft commit message's first line.
+        let subj = String::from_utf8(
+            Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "log", "-1", "--pretty=%s"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            subj.contains("Issue 50: execute — worktree change + draft PR artifacts"),
+            "commit used pr/commit_message.md: {subj}"
+        );
+        // .overmind/ is NOT in the commit (per-worktree exclude).
+        let files = String::from_utf8(
+            Command::new("git")
+                .args([
+                    "-C",
+                    wt.to_str().unwrap(),
+                    "show",
+                    "--name-only",
+                    "--pretty=format:",
+                    "HEAD",
+                ])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            files.contains("tracked.txt"),
+            "tracked change committed: {files}"
+        );
+        assert!(
+            !files.contains(".overmind"),
+            "the artifact dir is NOT committed: {files}"
+        );
+        // The branch was pushed to the offline bare remote.
+        let remote_branches = String::from_utf8(
+            Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "branch", "-r"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            remote_branches.contains("origin/overmind/issue-50"),
+            "branch pushed to origin: {remote_branches}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_re_run_after_create_skips_the_commit_and_does_not_create_again() {
+        // D4 step 2 idempotency: after a successful open, a SECOND run
+        // (durable short-circuit) does NOT create a 2nd commit or PR.
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("first open");
+        let c1 = String::from_utf8(
+            Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-list", "--count", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+        run_open_pr(&state, &store, &wt, &bin, &gh_log)
+            .await
+            .expect("second open idempotent");
+        let c2 = String::from_utf8(
+            Command::new("git")
+                .args(["-C", wt.to_str().unwrap(), "rev-list", "--count", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .parse::<u64>()
+        .unwrap();
+        assert_eq!(c1, c2, "no second commit on the idempotent re-run");
+    }
+
+    #[test]
+    fn first_pr_from_list_parses_a_present_pr_and_tolerates_empty() {
+        assert_eq!(first_pr_from_list("[]"), None, "empty list -> None");
+        assert_eq!(first_pr_from_list("not json"), None, "garbage -> None");
+        assert_eq!(
+            first_pr_from_list("[{\"number\":424,\"url\":\"https://github.com/o/r/pull/424\"}]"),
+            Some((
+                "424".to_string(),
+                "https://github.com/o/r/pull/424".to_string()
+            )),
+            "numeric number"
+        );
+        assert_eq!(
+            first_pr_from_list("[{\"number\":\"77\",\"url\":\"https://x/pull/77\"}]"),
+            Some(("77".to_string(), "https://x/pull/77".to_string())),
+            "string number tolerated"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_body_file_contains_all_eight_sections() {
+        // The composed body written to --body-file has the 8 frozen
+        // sections (the integration-side AC3 pin; compose_pr_body is
+        // unit-pinned in Task 2). Capture the body via a gh shim that
+        // copies --body-file aside.
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
+        let saved = bin.path().join("captured_body.md");
+        // Re-point the gh shim's `pr create` arm to also copy the body.
+        let gh = bin.path().join("gh");
+        let mut s = std::fs::read_to_string(&gh).unwrap();
+        s = s.replace(
+            "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
+            "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then for ((k=1;k<=$#;k++)); do if [[ \"${!k}\" == \"--body-file\" ]]; then n=$((k+1)); cp \"${!n}\" \"$OVERMIND_PR_BODY_OUT\"; fi; done; echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
+        );
+        std::fs::write(&gh, s).unwrap();
+        run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))],
+        )
+        .await
+        .expect("open ok");
+        let body = std::fs::read_to_string(&saved).expect("body captured");
+        for h in [
+            "## Issue",
+            "## Plan",
+            "## Changes",
+            "## Verification",
+            "## Smoke Test",
+            "## Risk",
+            "## Follow-ups",
+            "## Overmind Evidence",
+        ] {
+            assert!(body.contains(h), "PR body missing {h}: {body}");
+        }
+        assert!(
+            body.contains("Closes #50"),
+            "issue linkage in the real body"
+        );
+        assert!(
+            body.contains("- issue number: 50"),
+            "Smoke Test minimum field present in the real body"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_pr_non_blocking_follow_up_continues_to_pr_and_links_it() {
+        // D6 (c): a NON-blocking follow-up does NOT block; the PR is
+        // created and the follow-up is rendered in `## Follow-ups`.
+        let nb = "{\"kind\":\"non_blocking\",\"title\":\"Add metrics\",\"body\":\"later\",\"labels\":[\"enhancement\"],\"blocks_current_job\":false}";
+        let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture(nb).await;
+        let saved = bin.path().join("captured_body2.md");
+        let gh = bin.path().join("gh");
+        let mut s = std::fs::read_to_string(&gh).unwrap();
+        s = s.replace(
+            "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
+            "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then for ((k=1;k<=$#;k++)); do if [[ \"${!k}\" == \"--body-file\" ]]; then n=$((k+1)); cp \"${!n}\" \"$OVERMIND_PR_BODY_OUT\"; fi; done; echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
+        );
+        std::fs::write(&gh, s).unwrap();
+        let out = run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))],
+        )
+        .await
+        .expect("non-blocking continues to PR");
+        assert!(matches!(out, PrOutcome::Opened { .. }), "got {out:?}");
+        let body = std::fs::read_to_string(&saved).unwrap();
+        assert!(
+            body.contains("- [non_blocking] Add metrics — later (labels: enhancement)"),
+            "non-blocking follow-up linked in the PR body: {body}"
+        );
+        let row = state.find_job_by_issue(50).await.unwrap().unwrap();
+        assert_eq!(
+            row.state, "pr_opened",
+            "non-blocking -> PR opened, not blocked"
+        );
     }
 }

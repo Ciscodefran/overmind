@@ -1206,9 +1206,63 @@ Insert the following INSIDE `mod pr_lifecycle_tests`, immediately before that mo
         (state, store, wt, dir, base, bin, gh_log)
     }
 
+    /// Serialises all calls that mutate the process PATH and any
+    /// shim-control env vars (all shared across threads). `tokio::sync::Mutex`
+    /// is async-aware and safe to hold across an `.await` point; it avoids
+    /// the `clippy::await_holding_lock` lint that `std::sync::Mutex` would
+    /// trigger. Each test holds the lock for the duration of `open_pr` so
+    /// that PATH / OVERMIND_GH_LOG / shim-control vars are consistent.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// Run open_pr with the PATH shim active (so `gh`/`git push`
-    /// resolve to the offline fixtures). Keeps the bin TempDir alive
-    /// for the call's duration.
+    /// resolve to the offline fixtures). `extra_env` is a list of
+    /// `(key, Some(value))` / `(key, None)` pairs set/restored within
+    /// the lock; use it for shim-control vars (OVERMIND_PR_EXISTS,
+    /// OVERMIND_PR_BODY_OUT) that must not bleed between concurrent tests.
+    /// Also restores `OVERMIND_GH_LOG` and `PATH` after the call.
+    async fn run_open_pr_env(
+        state: &StateStore,
+        store: &FakeWorkpadStore,
+        wt: &std::path::Path,
+        bin: &tempfile::TempDir,
+        gh_log: &std::path::Path,
+        extra_env: &[(&str, Option<&str>)],
+    ) -> Result<PrOutcome> {
+        let _guard = ENV_LOCK.lock().await;
+        let prev_path = std::env::var("PATH").unwrap_or_default();
+        let prev_gh_log = std::env::var("OVERMIND_GH_LOG").ok();
+        // Snapshot and set extra env vars within the lock.
+        let prev_extras: Vec<(&str, Option<String>)> = extra_env
+            .iter()
+            .map(|(k, v)| {
+                let prev = std::env::var(k).ok();
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+                (*k, prev)
+            })
+            .collect();
+        std::env::set_var("PATH", format!("{}:{prev_path}", bin.path().display()));
+        std::env::set_var("OVERMIND_GH_LOG", gh_log);
+        let r = open_pr(50, wt, "Ciscodefran/overmind", "main", store, state).await;
+        // Restore PATH and OVERMIND_GH_LOG.
+        std::env::set_var("PATH", prev_path);
+        match prev_gh_log {
+            Some(v) => std::env::set_var("OVERMIND_GH_LOG", v),
+            None => std::env::remove_var("OVERMIND_GH_LOG"),
+        }
+        // Restore extra env vars in reverse order.
+        for (k, prev) in prev_extras.into_iter().rev() {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        r
+    }
+
+    /// Convenience wrapper: run_open_pr_env with no extra env vars.
     async fn run_open_pr(
         state: &StateStore,
         store: &FakeWorkpadStore,
@@ -1216,15 +1270,7 @@ Insert the following INSIDE `mod pr_lifecycle_tests`, immediately before that mo
         bin: &tempfile::TempDir,
         gh_log: &std::path::Path,
     ) -> Result<PrOutcome> {
-        let prev_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{prev_path}", bin.path().display()),
-        );
-        std::env::set_var("OVERMIND_GH_LOG", gh_log);
-        let r = open_pr(50, wt, "Ciscodefran/overmind", "main", store, state).await;
-        std::env::set_var("PATH", prev_path);
-        r
+        run_open_pr_env(state, store, wt, bin, gh_log, &[]).await
     }
 
     #[tokio::test]
@@ -2125,9 +2171,11 @@ fn first_pr_from_list(json: &str) -> Option<(String, String)> {
 }
 ```
 
-- [ ] **Step 3: Mutate the two Task-3 tests in place + add the 6 net-new Task-4 tests**
+- [ ] **Step 3: Upgrade the test harness for concurrency safety + mutate the two Task-3 tests in place + add the 6 net-new Task-4 tests**
 
 In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
+
+> **Execution-discovered concurrency fix (see "Execution-discovered plan defect" section):** Before mutating or inserting tests, upgrade the `run_open_pr` helper to be concurrency-safe. The original `run_open_pr` restored `PATH` but left `OVERMIND_GH_LOG` and shim-control vars (`OVERMIND_PR_EXISTS`, `OVERMIND_PR_BODY_OUT`) set globally — once the T4 seam spawns the real PATH-shim `gh`, parallel `cargo test` threads race on the global process env, causing consistent test failures. Fix: (1) add `static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());` immediately before the helpers, (2) introduce `async fn run_open_pr_env(state, store, wt, bin, gh_log, extra_env: &[(&str, Option<&str>)])` that acquires the lock, snapshots+sets PATH/OVERMIND_GH_LOG/each extra_env var, runs `open_pr`, then restores all (extras in reverse order), (3) make `run_open_pr` a thin wrapper: `run_open_pr_env(state, store, wt, bin, gh_log, &[]).await`. The Task-3 `run_open_pr` code block (plan Step 1) has already been synced to this corrected form. The 3 test bodies below that set shim-control vars now use the `extra_env` parameter instead of global `std::env::set_var`/`remove_var`.
 
 (a) Locate `async fn open_pr_fresh_creates_and_persists_pr_opened()` by content. REPLACE the `match out { PrOutcome::Opened { number, url } => { … } other => panic!(…) }` block (the part asserting a non-empty number / github url) with the post-T4 assertion (anchor by `assert!(!number.is_empty(), "a PR number");`):
 
@@ -2184,9 +2232,15 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         // crashed after create) but `gh pr list --head` returns a PR ->
         // ADOPT it, persist, Workpad pr_opened, NEVER a 2nd create.
         let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
-        std::env::set_var("OVERMIND_PR_EXISTS", "1");
-        let out = run_open_pr(&state, &store, &wt, &bin, &gh_log).await;
-        std::env::remove_var("OVERMIND_PR_EXISTS");
+        let out = run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_EXISTS", Some("1"))],
+        )
+        .await;
         let out = out.expect("adopt is success");
         assert_eq!(
             out,
@@ -2333,7 +2387,6 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         // copies --body-file aside.
         let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture("").await;
         let saved = bin.path().join("captured_body.md");
-        std::env::set_var("OVERMIND_PR_BODY_OUT", &saved);
         // Re-point the gh shim's `pr create` arm to also copy the body.
         let gh = bin.path().join("gh");
         let mut s = std::fs::read_to_string(&gh).unwrap();
@@ -2342,10 +2395,16 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
             "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then for ((k=1;k<=$#;k++)); do if [[ \"${!k}\" == \"--body-file\" ]]; then n=$((k+1)); cp \"${!n}\" \"$OVERMIND_PR_BODY_OUT\"; fi; done; echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
         );
         std::fs::write(&gh, s).unwrap();
-        run_open_pr(&state, &store, &wt, &bin, &gh_log)
-            .await
-            .expect("open ok");
-        std::env::remove_var("OVERMIND_PR_BODY_OUT");
+        run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))],
+        )
+        .await
+        .expect("open ok");
         let body = std::fs::read_to_string(&saved).expect("body captured");
         for h in [
             "## Issue",
@@ -2373,7 +2432,6 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
         let nb = "{\"kind\":\"non_blocking\",\"title\":\"Add metrics\",\"body\":\"later\",\"labels\":[\"enhancement\"],\"blocks_current_job\":false}";
         let (state, store, wt, _d, _b, bin, gh_log) = pr_fixture(nb).await;
         let saved = bin.path().join("captured_body2.md");
-        std::env::set_var("OVERMIND_PR_BODY_OUT", &saved);
         let gh = bin.path().join("gh");
         let mut s = std::fs::read_to_string(&gh).unwrap();
         s = s.replace(
@@ -2381,10 +2439,16 @@ In `crates/master/src/pr_lifecycle.rs`, inside `mod pr_lifecycle_tests`:
             "if [[ \"${1:-}\" == \"pr\" && \"${2:-}\" == \"create\" ]]; then for ((k=1;k<=$#;k++)); do if [[ \"${!k}\" == \"--body-file\" ]]; then n=$((k+1)); cp \"${!n}\" \"$OVERMIND_PR_BODY_OUT\"; fi; done; echo 'https://github.com/Ciscodefran/overmind/pull/777'; exit 0; fi",
         );
         std::fs::write(&gh, s).unwrap();
-        let out = run_open_pr(&state, &store, &wt, &bin, &gh_log)
-            .await
-            .expect("non-blocking continues to PR");
-        std::env::remove_var("OVERMIND_PR_BODY_OUT");
+        let out = run_open_pr_env(
+            &state,
+            &store,
+            &wt,
+            &bin,
+            &gh_log,
+            &[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))],
+        )
+        .await
+        .expect("non-blocking continues to PR");
         assert!(matches!(out, PrOutcome::Opened { .. }), "got {out:?}");
         let body = std::fs::read_to_string(&saved).unwrap();
         assert!(
@@ -3349,3 +3413,14 @@ _(Any divergence found while implementing a task is recorded here — mirroring 
 **Defect:** As authored, Task 3 Step 3's `open_pr` placed the `anyhow::ensure!(job.state == "reviewable")` precondition at position 3 (right after the worktree `is_dir` check) and the D3-step-1 durable short-circuit (`pr_number.is_some()` → `AlreadyOpen`) at position 6 (AFTER the D6 blocking-follow-up classification). A successfully-opened job's durable `state` is `"pr_opened"` (set by `persist_pr_opened`), NOT `"reviewable"`. So an idempotent re-run on an already-`pr_opened` job hit the `reviewable` `ensure!` and returned `Err` BEFORE ever reaching the durable short-circuit — which made the plan's own `open_pr_idempotent_when_pr_number_already_persisted` test (it does `run_open_pr` twice and `.expect("second open is idempotent")` + asserts `AlreadyOpen`) impossible to pass with the literal transcribed ordering. The adversarial plan review did not trace the second-run state transition (`reviewable` → `pr_opened`) through the ordering, so it slipped past.
 
 **Resolution (plan==code):** the D3-step-1 durable short-circuit is moved to AFTER the worktree checks but BEFORE the `reviewable` check (the `reviewable` precondition gates only the FRESH-PR path; an already-`pr_opened` job's idempotent short-circuit — NO git/gh, only the idempotent Workpad re-affirmation D3 already mandates — is its terminal). This honors D3 ("durable-first … the cheapest dup detection", idempotent), D11 (no premature side-effect: a `pr_opened` job legitimately passed all preconditions in the prior run; fresh jobs have `pr_number == None` so the short-circuit is skipped and the `reviewable` check still fires before any classification/side-effect — pinned by `open_pr_not_reviewable_is_an_error_before_any_side_effect` and `open_pr_preconditions_run_before_follow_up_classification`), and AC6 (idempotent dup prevention). The committed plan's Task 3 `open_pr` code block, the D11 section (new "Ordering of D3-step-1 vs the reviewable check" paragraph), and the D11 line in "Locked-decision notes for review" were synced to the implemented-and-verified code (commit 3e9d1c6; all 23 `pr_lifecycle_tests` green, workspace `447 passed, 1 ignored`). No locked decision is weakened — D3 and D11 are reconciled, not re-decided.
+
+### Task 4 — Test-harness env-hygiene / concurrency defect: `run_open_pr` raced on the global process environment
+
+**Defect:** The plan's Task 4 test harness — specifically the `run_open_pr` helper introduced in Task 3 and relied on by all Task-4 tests — was not concurrency-safe once Task 4 filled the T4 seam with the real PATH-shim `gh`. The original `run_open_pr` restored `PATH` on exit but left `OVERMIND_GH_LOG` and the shim-control vars (`OVERMIND_PR_EXISTS`, `OVERMIND_PR_BODY_OUT`) set as global process environment for the duration of `open_pr`. It also performed no serialisation: with `#[tokio::test]` running tests on a shared thread-pool, parallel invocations raced on the global `PATH`/env → the PATH-shim `gh` resolved to a test-specific bin directory that had already been torn down or was being mutated by another test → consistent failures. The Task-3 code-quality review noted (as a forward-note) that the env-mutation pattern was unsafe once Task 4 introduced real `git`/`gh` invocations; that warning materialised during Task 4 execution and caused the suite to fail until the harness was upgraded.
+
+**Resolution (plan==code):** Three targeted changes to `mod pr_lifecycle_tests` (test-infrastructure only — `open_pr` / the seam logic / every locked decision / `plan_gate.rs` byte-unchanged):
+
+1. Added `static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());` — an async-aware mutex (`tokio::sync::Mutex`, not `std::sync::Mutex`) so it is safe to hold across an `.await` point without triggering `clippy::await_holding_lock`. Each test holds the lock for the full duration of `open_pr`, serialising all env mutations.
+2. Added `async fn run_open_pr_env(state, store, wt, bin, gh_log, extra_env: &[(&str, Option<&str>)]) -> Result<PrOutcome>`: acquires `ENV_LOCK`; snapshots + sets `PATH`/`OVERMIND_GH_LOG` and each `extra_env` var within the lock; runs `open_pr`; restores `PATH` and `OVERMIND_GH_LOG` (properly: `Some(v) => set_var` / `None => remove_var` for `OVERMIND_GH_LOG`); restores `extra_env` vars in reverse order. This replaces the ad-hoc `set_var`/`remove_var` pattern scattered across test bodies.
+3. Made `run_open_pr` a thin wrapper: `run_open_pr_env(state, store, wt, bin, gh_log, &[]).await` — signature unchanged, all existing call sites unmodified.
+4. The 3 test bodies that previously set `OVERMIND_PR_EXISTS`/`OVERMIND_PR_BODY_OUT` via global `std::env::set_var` + manual `remove_var` now pass them via the `extra_env` parameter: `open_pr_adopts_an_existing_pr_from_gh_list_never_creating_a_second` (passes `&[("OVERMIND_PR_EXISTS", Some("1"))]`), `open_pr_body_file_contains_all_eight_sections` (passes `&[("OVERMIND_PR_BODY_OUT", Some(saved.to_str().unwrap()))]`), `open_pr_non_blocking_follow_up_continues_to_pr_and_links_it` (same). This is a test-infrastructure fix only: no change to `open_pr`, no change to the seam logic, no change to any locked decision (D1–D12 all preserved), `plan_gate.rs` byte-unchanged, cumulative test count `453 passed, 1 ignored` unchanged (the 2 mutated + 6 net-new Task-4 tally is unaffected — the harness change is infrastructure, not new tests). Synced to committed code e3fc891 (workspace `453 passed, 1 ignored`, `plan_gate.rs` byte-unchanged, fmt+clippy clean). The Task-3 `run_open_pr` code block (plan Step 1) and the three Task-4 test bodies in Step 3(c) were updated to match byte-faithfully.

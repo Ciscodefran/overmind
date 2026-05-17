@@ -40,10 +40,12 @@ The `verify-issue` entry point is `run_verify_via_container`, a mechanical mirro
 
 - **(a)** `verify_out.status == StageStatus::Success` and `verify_out.error.is_none()` (defensive re-assert; gate `Proceed` already implies it — include a defensive test).
 - **(b)** workflow-required validation command present: if `verify_cmd` is `Some(cmd)`, at least one `verify_out.evidence[]` string must contain `cmd` as a substring (the Phase-2a convention: the verify stage emits `evidence: ["verify-command: <cmd>", ...]`). If `verify_cmd` is `None` (a skill-chain verify stage with no rendered command) this sub-check is SKIPPED (documented).
-- **(c)** no self-reported non-zero exit: no `verify_out.evidence[]` string matches a non-zero exit token (case-insensitive `exit-code: N` / `exit: N` / `exit code N` with N != 0). (The shell runner already fails closed on a real non-zero exit before the gate; this catches an agent that self-reports failure while claiming success.)
+- **(c)** no self-reported non-zero exit: no `verify_out.evidence[]` string matches a non-zero exit token (case-insensitive `exit-code: N` / `exit: N` / `exit code N` / `exit code: N` with N != 0). (The shell runner already fails closed on a real non-zero exit before the gate; this catches an agent that self-reports failure while claiming success.)
 - **(d)** referenced logs/evidence paths exist: for every `verify_out.evidence[]` string that contains a path token (contains `.overmind/`, OR ends with `.log`/`.json`, OR starts with the resolved `artifact_dir`), the referenced file MUST exist under `worktree` (resolve relative to `worktree`; an absolute path outside `worktree` is itself a failure). Prose strings with no path token are NOT path-checked.
 - **(e)** evidence consistent with changed files + PR draft: ALL THREE of `<artifact_dir>/pr/{title,body,commit_message}.md` exist and are non-empty under `worktree`; AND `<artifact_dir>/stages/execute.json` exists and `parse_stage_output` succeeds with `stage == StageId::Execute` (verify builds on a real execute); AND `git status --porcelain` in `worktree` is NON-empty (at least one tracked change — a "success" verify with a zero change set has nothing to review → inconsistent). Phase-2a relaxed: do NOT diff exact filenames between execute evidence and git status (issue: "need not rerun every test"); assert presence + coherence of the change set + drafts, not byte-equality.
 - **(f)** no blocking/pending/blocked conflict: `verify_out.follow_up_requests` contains no entry with `kind == FollowUpKind::Blocking` or `blocks_current_job == true` (defensive — a success + blocking-followup is already gate-Blocked, never reaching here; belt-and-suspenders, documented).
+
+Sub-check (e)'s `git status --porcelain` is a brief synchronous `std::process::Command` call on the runtime (acceptable for Phase 2a — a fast read; not wrapped in `spawn_blocking`, consistent with keeping `final_transition_check` synchronous).
 
 Any failure → return `Err((ReasonCode::InvalidStageOutput, detail))` (→ the caller maps it to `GateOutcome::Failed(ReasonCode::InvalidStageOutput)`, job `failed`, Workpad `Failed`+reason, NOT reviewable). (b)+(d) make AC4 ("missing/inconsistent evidence … block with a reason code") concrete.
 
@@ -81,9 +83,9 @@ This contract is frozen for the slice.
 - `crates/master/src/main.rs` — `VerifyIssue` subcommand + the match arm + `run_verify_issue` handler (gh-before-runtime; mirror `run_execute_issue`; worktree-exists precondition → exit 2; Proceed prints `verifying` + `(reviewable)` suffix when marked reviewable).
 - `CONTEXT.md` — Phase 2a domain terms (Verify Stage, Verify Gate, Final Transition Check, Reviewable) + relationships.
 
-**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point: **402 passed, 1 ignored, 0 failed** — confirmed by running it in this worktree; this includes the merged #45 + #46 + #47 + #48). #49 adds NO migration and NO `JobRow`/`StageOutput`/`StageId`/`ReasonCode`/`WorkpadState` shape change, so no existing constructor/fixture needs updating to compile. `gate_stage`/`gate_plan`/`gate_execute` are byte-unchanged (the new `gate_verify` is a pure addition); `run_plan_stage`/`run_execute_stage`/`run_execute_via_container`/`human_action` are byte-unchanged. The 18 existing `gate_tests`, 11 `runner_tests`, and 17 `orchestration_tests` re-run UNCHANGED-green.
+**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point: **402 passed, 1 ignored, 0 failed** — confirmed by running it in this worktree; this includes the merged #45 + #46 + #47 + #48). #49 adds NO migration and NO `JobRow`/`StageOutput`/`StageId`/`ReasonCode`/`WorkpadState` shape change, so no existing constructor/fixture needs updating to compile. `gate_stage`/`gate_plan`/`gate_execute` are byte-unchanged (the new `gate_verify` is a pure addition); `run_plan_stage`/`run_execute_stage`/`run_execute_via_container`/`human_action` are byte-unchanged. The 18 existing `gate_tests`, 11 `runner_tests`, and 16 `orchestration_tests` re-run UNCHANGED-green.
 
-**Note on the rtk proxy test-count line:** `cargo test --workspace` output is collapsed by the rtk proxy to a single authoritative line `cargo test: N passed, M ignored (… suites, …s)`. THAT line is authoritative for every Setup / per-task / Self-Review §5 count below; a per-`test result: ok.` grep yields nothing under the proxy (the proxy swallows the individual lines). All cumulative arithmetic below starts from the rtk-collapsed baseline `cargo test: 402 passed, 1 ignored`.
+**Note: depending on the rtk hook the workspace test output is EITHER collapsed to one `cargo test: N passed, M ignored` line OR left as raw per-suite `test result:` lines; the dual recipe below reads whichever is present. The authoritative baseline is 402 passed / 1 ignored.**
 
 ---
 
@@ -93,8 +95,8 @@ This contract is frozen for the slice.
 
 We are already in an isolated worktree (`.claude/worktrees/issue-49-verify-stage-evidence`, branched fresh from `origin/main` — which **includes** the merged #45 + #46 + #47 + #48). Do **not** create a new branch.
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 402 passed, 1 ignored (19 suites, ~2.6s)` (the regression baseline this slice must preserve; verified in this worktree at plan-authoring time). The rtk proxy collapses the per-suite output to this single line — it is the authoritative count for every cumulative number in this plan. A `grep '^test result: ok\.'` yields NOTHING under the proxy; do not use it — read the collapsed `cargo test: N passed, M ignored` line instead.
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `402 passed, 1 ignored` (the regression baseline this slice must preserve; whichever form the proxy emits — the rtk-collapsed `cargo test: 402 passed, 1 ignored` line, or the summed `402 passed, 1 ignored`). This is the authoritative count for every cumulative number in this plan.
 
 Baseline = 402 passed / 1 ignored is the *code* test count; it is unaffected by the plan-doc commit (docs only). All per-task cumulative counts below are relative to this 402. The "1 ignored" is the pre-existing #48 Docker-opt-in `execute_via_lane_container_persists_container_id_when_docker_optin` test (the only `#[ignore]`-equivalent self-skip baked into the baseline as a passing skip), unchanged by this slice.
 
@@ -316,7 +318,7 @@ pub fn gate_execute(o: &StageOutput) -> GateOutcome {
 }
 ```
 
-Immediately AFTER `gate_execute`'s closing `}` (and before the next item — at plan-authoring time the next item is the merged `run_plan_stage` doc-comment / `human_action`; anchor by `gate_execute`'s closing `}`), insert:
+Immediately AFTER `gate_execute`'s closing `}` (and before the next item — the next item in-tree is `use crate::workflow::{RenderedStage, Runner};`; inserting a `pub fn` before a module-level `use` is valid Rust — anchor by `gate_execute`'s closing `}`), insert:
 
 ```rust
 
@@ -343,12 +345,12 @@ Expected: PASS — all `gate_tests` green: the **18 pre-existing #46/#48 gate_te
 - [ ] **Step 5: Prove the #46/#47/#48 runner_tests + orchestration_tests are UNCHANGED-green**
 
 Run: `cargo test -p overmind --lib plan_gate::runner_tests plan_gate::orchestration_tests 2>&1 | tail -8`
-Expected: PASS — the **11 `runner_tests`** + **17 `orchestration_tests`** all green, UNCHANGED (no test body edited; `gate_stage`/`gate_plan`/`gate_execute`/`run_plan_stage`/`run_execute_stage`/`run_execute_via_container` are byte-unchanged — `gate_verify` is a pure addition not yet referenced by any orchestration path). This is the D1 "every #46/#47/#48 test green UNCHANGED" gate.
+Expected: PASS — the **11 `runner_tests`** + **16 `orchestration_tests`** all green, UNCHANGED (no test body edited; `gate_stage`/`gate_plan`/`gate_execute`/`run_plan_stage`/`run_execute_stage`/`run_execute_via_container` are byte-unchanged — `gate_verify` is a pure addition not yet referenced by any orchestration path). This is the D1 "every #46/#47/#48 test green UNCHANGED" gate.
 
 - [ ] **Step 6: Full suite still green**
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 408 passed, 1 ignored` — **402 + 6 = 408** (the 6 new `gate_tests`; every existing test still passes — `gate_verify` is a pure addition and no fixture/shape changed). (rtk-collapsed line; per-`test result: ok.` grep yields nothing — read this line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `408 passed, 1 ignored` — **402 + 6 = 408** (the 6 new `gate_tests`; every existing test still passes — `gate_verify` is a pure addition and no fixture/shape changed).
 
 - [ ] **Step 7: Commit**
 
@@ -459,16 +461,46 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         .unwrap();
     }
 
-    /// Seed a claimed job whose worktree_path is already set (what a
-    /// prior run-lane persists) plus a claimed Workpad, in `repo_path`
-    /// (which doubles as the lane worktree). VERIFY_WF is the committed
-    /// manifest. Mirrors the #48 exec_fixture byte-for-byte (issue 49).
-    async fn verify_fixture() -> (StateStore, FakeWorkpadStore, tempfile::TempDir) {
+    /// Seed a claimed job with a REAL git worktree (so sub-check (e)'s
+    /// `git status --porcelain` succeeds). Mirrors `verify_real_worktree_fixture`
+    /// exactly: `git init -q -b main`, user config, OVERMIND_WORKFLOW.md +
+    /// tracked.txt committed, then a lane worktree via `ensure_worktree`,
+    /// `write_worktree_exclude`, and `stage_execute_artifacts` (which
+    /// overwrites tracked.txt so git status is NON-empty). The JobRow is
+    /// seeded with `worktree_path` pointing at the lane worktree and
+    /// `branch_name: Some("overmind/issue-49")` so every positive-path
+    /// test that drives a clean Proceed through `final_transition_check`
+    /// (including sub-check (e)'s `git status --porcelain`) works. Returns
+    /// `(state, store, lane_worktree_path, repo_dir, lane_base_dir)` —
+    /// BOTH TempDirs are returned so they are not dropped early.
+    async fn verify_fixture() -> (
+        StateStore,
+        FakeWorkpadStore,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        use std::process::Command;
+        fn git(p: &std::path::Path, a: &[&str]) {
+            let st = Command::new("git").args(a).current_dir(p).status().unwrap();
+            assert!(st.success(), "git {a:?}");
+        }
         let dir = tempfile::tempdir().unwrap();
-        let repo_path = dir.path().to_path_buf();
-        std::fs::write(repo_path.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
-        stage_execute_artifacts(&repo_path);
-        let url = format!("sqlite://{}", repo_path.join("state.db").display());
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "t@t"]);
+        git(repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("OVERMIND_WORKFLOW.md"), VERIFY_WF).unwrap();
+        std::fs::write(repo.join("tracked.txt"), "orig\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "seed"]);
+        let base = tempfile::tempdir().unwrap();
+        let lane = crate::lane::ensure_worktree(repo, 49, base.path()).unwrap();
+        crate::lane::write_worktree_exclude(&lane.worktree_path, ".overmind").unwrap();
+        // stage_execute_artifacts overwrites tracked.txt ("changed\n") so
+        // `git status --porcelain` is NON-empty (sub-check (e) passes).
+        stage_execute_artifacts(&lane.worktree_path);
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
         let state = StateStore::open(&url).await.unwrap();
         let row = JobRow {
             job_id: "job-49".into(),
@@ -485,7 +517,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
             created_at: "2026-05-17T00:00:00Z".into(),
             updated_at: "2026-05-17T00:00:00Z".into(),
             // A prior run-lane + execute-issue persisted these.
-            worktree_path: Some(repo_path.to_string_lossy().to_string()),
+            worktree_path: Some(lane.worktree_path.to_string_lossy().to_string()),
             container_id: None,
             stage_output_path: Some(".overmind/stages".into()),
             branch_name: Some("overmind/issue-49".into()),
@@ -499,7 +531,8 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
             .create(49, "## Overmind Workpad\nexecuting")
             .await
             .unwrap();
-        (state, store, dir)
+        let wt = lane.worktree_path.clone();
+        (state, store, wt, dir, base)
     }
 
     #[tokio::test]
@@ -510,8 +543,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         // Task-3 test-ownership note). The shell verify stage echoes the
         // command; this test writes a matching schema-valid verify.json
         // so the gate proceeds.
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         write_verify_json(&wt, "success", "echo verifying-now", &[]);
         let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
         let g = run_verify_stage(
@@ -632,8 +664,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         // ALSO assert the durable state is `failed` not `reviewable`
         // after final_transition_check exists — see the test-ownership
         // note. The Task-3 assertions below already hold post-T4.)
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         // Overwrite the manifest so verify writes no artifact.
         let noop_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n# docs\n";
         std::fs::write(wt.join("OVERMIND_WORKFLOW.md"), noop_wf).unwrap();
@@ -833,17 +864,17 @@ pub async fn run_verify_stage(
 - [ ] **Step 4: Run the new tests to verify they pass**
 
 Run: `cargo test -p overmind --lib plan_gate::orchestration_tests 2>&1 | tail -10`
-Expected: PASS — the **17 pre-existing #46/#47/#48 orchestration_tests UNCHANGED** + the **4 new** (`verify_stage_proceeds_and_workpad_is_verifying`, `verify_stage_requires_a_prior_run_lane_worktree`, `verify_stage_no_claimed_job_is_an_error`, `verify_stage_missing_verify_json_is_failed`) = **21 orchestration_tests**.
+Expected: PASS — the **16 pre-existing #46/#47/#48 orchestration_tests UNCHANGED** + the **4 new** (`verify_stage_proceeds_and_workpad_is_verifying`, `verify_stage_requires_a_prior_run_lane_worktree`, `verify_stage_no_claimed_job_is_an_error`, `verify_stage_missing_verify_json_is_failed`) = **20 orchestration_tests**.
 
 - [ ] **Step 5: Prove the merged #46/#47/#48 behaviour is preserved**
 
 Run: `cargo test -p overmind --lib plan_gate::runner_tests plan_gate::orchestration_tests 2>&1 | tail -6`
-Expected: PASS — the **11 `runner_tests`** (UNCHANGED-green) + **21 `orchestration_tests`** (the **17 pre-existing #46/#47/#48** UNCHANGED-green + the **4 new**). `run_plan_stage`/`run_execute_stage`/`run_execute_via_container`/`gate_stage`/`gate_plan`/`gate_execute`/`human_action` are byte-unchanged — the proof of preservation is the 11 runner + 17 pre-existing orchestration tests staying green. No grep of the diff is used as proof (a grep would miss semantic regressions; a passing test suite cannot).
+Expected: PASS — the **11 `runner_tests`** (UNCHANGED-green) + **20 `orchestration_tests`** (the **16 pre-existing #46/#47/#48** UNCHANGED-green + the **4 new**). `run_plan_stage`/`run_execute_stage`/`run_execute_via_container`/`gate_stage`/`gate_plan`/`gate_execute`/`human_action` are byte-unchanged — the proof of preservation is the 11 runner + 16 pre-existing orchestration tests staying green. No grep of the diff is used as proof (a grep would miss semantic regressions; a passing test suite cannot).
 
 - [ ] **Step 6: Full suite still green**
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 412 passed, 1 ignored` — **408 + 4 = 412** (the 4 new `orchestration_tests`; everything else unchanged-green). (rtk-collapsed line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `412 passed, 1 ignored` — **408 + 4 = 412** (the 4 new `orchestration_tests`; everything else unchanged-green).
 
 - [ ] **Step 7: Commit**
 
@@ -904,9 +935,9 @@ In `crates/master/src/plan_gate.rs`, immediately AFTER `run_verify_stage`'s clos
 ///   <cmd>`). `None` (skill-chain verify, no rendered command) skips
 ///   this sub-check.
 /// - (c) no self-reported non-zero exit token in `evidence[]`
-///   (case-insensitive `exit-code: N` / `exit: N` / `exit code N`,
-///   N != 0) — catches an agent claiming success while self-reporting
-///   failure.
+///   (case-insensitive `exit-code: N` / `exit: N` / `exit code N` /
+///   `exit code: N`, N != 0) — catches an agent claiming success while
+///   self-reporting failure.
 /// - (d) every `evidence[]` string carrying a path token (contains
 ///   `.overmind/`, OR ends `.log`/`.json`, OR starts with
 ///   `artifact_dir`) names a file that EXISTS under `worktree` (resolve
@@ -966,9 +997,9 @@ fn final_transition_check(
     // (c) no self-reported non-zero exit token in evidence[].
     for e in &verify_out.evidence {
         let lc = e.to_ascii_lowercase();
-        for tok in ["exit-code:", "exit:", "exit code"] {
+        for tok in ["exit-code:", "exit code:", "exit:", "exit code"] {
             if let Some(pos) = lc.find(tok) {
-                let rest = lc[pos + tok.len()..].trim_start();
+                let rest = lc[pos + tok.len()..].trim_start_matches(|c: char| c == ':' || c.is_whitespace());
                 let num: String = rest
                     .chars()
                     .take_while(|c| c.is_ascii_digit())
@@ -1199,8 +1230,7 @@ In `mod orchestration_tests`, the Task-3 `verify_stage_proceeds_and_workpad_is_v
         // free-form `"reviewable"` marker while the Workpad stays
         // `verifying` and REFLECTS the reviewable outcome in its body
         // (Reviewable is NOT a 9th WorkpadState — D2).
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         write_verify_json(&wt, "success", "echo verifying-now", &[]);
         let runner = LocalStageRunner::with_artifact_dir(wt.clone(), ".overmind");
         let g = run_verify_stage(
@@ -1582,8 +1612,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         // A verify run whose verify.json is actually a `stage:"execute"`
         // artifact -> gate_verify Rule 1 (expected=Verify) rejects it
         // BEFORE the final check; job/Workpad failed, NOT reviewable.
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         std::fs::create_dir_all(wt.join(".overmind/stages")).unwrap();
         std::fs::write(
             wt.join(".overmind/stages/verify.json"),
@@ -1615,12 +1644,12 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
 - [ ] **Step 5: Run the verify tests to verify they pass**
 
 Run: `cargo test -p overmind --lib plan_gate::orchestration_tests 2>&1 | tail -12`
-Expected: PASS — the **17 pre-existing #46/#47/#48** UNCHANGED-green + the **4 Task-3** (one renamed to `verify_stage_proceeds_and_marks_reviewable_workpad_reflects_it` + mutated, `verify_stage_missing_verify_json_is_failed` comment-only update, the other two unchanged) + the **10 new Task-4** (`final_check_full_pass_marks_reviewable_over_a_real_worktree`, `final_check_a_defensive_non_success_is_failed_not_reviewable`, `final_check_b_missing_command_attestation_is_failed`, `final_check_c_self_reported_nonzero_exit_is_failed`, `final_check_d_missing_referenced_log_path_is_failed`, `final_check_e_missing_pr_draft_is_failed`, `final_check_e_missing_execute_json_is_failed`, `final_check_e_empty_change_set_is_failed`, `final_check_f_blocking_follow_up_is_failed_defensive`, `verify_stage_misrouted_execute_artifact_is_failed`) = **31 orchestration_tests** (21 after Task 3 + 10 net-new; the 2 mutated Task-3 tests are NOT re-counted).
+Expected: PASS — the **16 pre-existing #46/#47/#48** UNCHANGED-green + the **4 Task-3** (one renamed to `verify_stage_proceeds_and_marks_reviewable_workpad_reflects_it` + mutated, `verify_stage_missing_verify_json_is_failed` comment-only update, the other two unchanged) + the **10 new Task-4** (`final_check_full_pass_marks_reviewable_over_a_real_worktree`, `final_check_a_defensive_non_success_is_failed_not_reviewable`, `final_check_b_missing_command_attestation_is_failed`, `final_check_c_self_reported_nonzero_exit_is_failed`, `final_check_d_missing_referenced_log_path_is_failed`, `final_check_e_missing_pr_draft_is_failed`, `final_check_e_missing_execute_json_is_failed`, `final_check_e_empty_change_set_is_failed`, `final_check_f_blocking_follow_up_is_failed_defensive`, `verify_stage_misrouted_execute_artifact_is_failed`) = **30 orchestration_tests** (20 after Task 3 + 10 net-new; the 2 mutated Task-3 tests are NOT re-counted).
 
 - [ ] **Step 6: Full suite still green**
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 422 passed, 1 ignored` — **412 + 10 = 422** (the 10 net-new `orchestration_tests`; the 2 mutated Task-3 tests are edited not added — no double-count). (rtk-collapsed line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `422 passed, 1 ignored` — **412 + 10 = 422** (the 10 net-new `orchestration_tests`; the 2 mutated Task-3 tests are edited not added — no double-count).
 
 - [ ] **Step 7: Commit**
 
@@ -1674,8 +1703,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         // D4: the shell verify path is unaffected by the agent wiring —
         // container_id stays None, the #47/#48-persisted runtime fields
         // are preserved, and a clean run reaches `reviewable`.
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         write_verify_json(&wt, "success", "echo verifying-now", &[]);
         let g = run_verify_via_container(
             49,
@@ -1716,8 +1744,7 @@ Insert the following INSIDE `mod orchestration_tests`, immediately before that m
         // gate Fails closed (invalid_stage_output). This test pins the
         // container_id wiring + the honest fail-closed outcome, NOT a
         // green agent pipeline.
-        let (state, store, dir) = verify_fixture().await;
-        let wt = dir.path().to_path_buf();
+        let (state, store, wt, _dir, _base) = verify_fixture().await;
         // Override the verify stage to an agent runner so
         // run_verify_via_container takes the LaneContainer arm.
         let agent_wf = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: shell\n    command: \"true\"\n  - id: verify\n    runner: claude\n    prompt_template: \"echo verifying-now\"\n---\n# docs\n";
@@ -1910,8 +1937,8 @@ Expected: `cargo fmt --all` produces no diff on the hand-written literal code (i
 
 - [ ] **Step 6: Full suite still green**
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 424 passed, 1 ignored` — **422 + 2 = 424** (`shell_verify_path_persists_no_container_id` + the self-skipping `verify_via_lane_container_persists_container_id_when_docker_optin`, which counts as **passed** in CI exactly like #48's already-baseline self-skipping Docker test). (rtk-collapsed line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `424 passed, 1 ignored` — **422 + 2 = 424** (`shell_verify_path_persists_no_container_id` + the self-skipping `verify_via_lane_container_persists_container_id_when_docker_optin`, which counts as **passed** in CI exactly like #48's already-baseline self-skipping Docker test).
 
 - [ ] **Step 7: Commit**
 
@@ -1948,7 +1975,14 @@ Wire the `VerifyIssue` subcommand + `run_verify_issue` handler mirroring `run_ex
 **Files:**
 - Modify: `crates/master/src/main.rs`
 
-> **Locating structures by content:** The `Commands` enum's last variant is `ExecuteIssue { issue_number, repo_path }` (its doc-comment starts `/// Phase 2a Execute stage: run the \`execute\` stage`); the enum's closing `}` is immediately after `ExecuteIssue`'s closing `},`. In `match cli.command` the last arm is `Some(Commands::ExecuteIssue { issue_number, repo_path }) => run_execute_issue(&cli.config, issue_number, &repo_path),` followed by the match's closing `}`. `run_execute_issue` is `fn run_execute_issue(` and is the LAST fn in the file (its closing `}` is the file's final line). Anchor every edit by these content markers.
+> **Locating structures by content:** The `Commands` enum's last variant is `ExecuteIssue { issue_number, repo_path }` (its doc-comment starts `/// Phase 2a Execute stage: run the \`execute\` stage`); the enum's closing `}` is immediately after `ExecuteIssue`'s closing `},`. In `match cli.command` the last arm is the actual in-tree multi-line form (formatted by `cargo fmt`):
+> ```
+>         Some(Commands::ExecuteIssue {
+>             issue_number,
+>             repo_path,
+>         }) => run_execute_issue(&cli.config, issue_number, &repo_path),
+> ```
+> followed by the match's closing `}`. Anchor by the `Commands::ExecuteIssue` variant + `run_execute_issue` symbols (formatted multi-line in-tree). `run_execute_issue` is `fn run_execute_issue(` and is the LAST fn in the file (its closing `}` is the file's final line). Anchor every edit by these content markers.
 
 - [ ] **Step 1: Add the `VerifyIssue` subcommand**
 
@@ -1978,7 +2012,7 @@ In `crates/master/src/main.rs`, in the `Commands` enum, immediately AFTER the `E
 
 - [ ] **Step 2: Route the subcommand**
 
-In `crates/master/src/main.rs`, in the `match cli.command` block, immediately AFTER the `Some(Commands::ExecuteIssue { issue_number, repo_path }) => run_execute_issue(&cli.config, issue_number, &repo_path),` arm and BEFORE the match's closing `}`, add:
+In `crates/master/src/main.rs`, in the `match cli.command` block, immediately AFTER the `Commands::ExecuteIssue` arm (the multi-line `Some(Commands::ExecuteIssue { issue_number, repo_path, }) => run_execute_issue(...)` formatted form — anchor by the `Commands::ExecuteIssue` variant + `run_execute_issue` symbols) and BEFORE the match's closing `}`, add:
 
 ```rust
         Some(Commands::VerifyIssue {
@@ -2140,8 +2174,8 @@ fn run_verify_issue(
 Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -20`
 Expected: `fmt` produces no diff (the handler mirrors `run_execute_issue` style exactly). clippy clean: the presence/precondition match arms (`Some(p) if ...` / `_`) yield no unused-binding finding; `job.worktree_path.expect("checked Some above")` is guarded by the preceding `match`; the `matches!(...) && state.find_job_by_issue(...)...` short-circuit is idiomatic; no other finding.
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 424 passed, 1 ignored` — unchanged (the CLI handler adds no unit tests; its behaviour is covered by Task 3/4/5's `orchestration_tests` + Task 7's e2e smoke). (rtk-collapsed line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `424 passed, 1 ignored` — unchanged (the CLI handler adds no unit tests; its behaviour is covered by Task 3/4/5's `orchestration_tests` + Task 7's e2e smoke).
 
 - [ ] **Step 5: Commit**
 
@@ -2288,7 +2322,7 @@ stages:
     command: "bash .overmind-execute.sh"
   - id: verify
     runner: shell
-    command: "bash .overmind-verify.sh true"
+    command: "bash .overmind-verify.sh"
 ---
 # e2e workflow
 WF
@@ -2314,18 +2348,20 @@ cat > .overmind/stages/execute.json <<'J'
 J
 EXEC
 chmod +x "$REPO/.overmind-execute.sh"
-# The verify stage runs the workflow-required validation command ($1),
-# captures its exit code, and writes verify.json attesting the command +
-# the verify.log path. The runner already tees stdout/stderr to
-# .overmind/logs/verify.log; the script touches it so sub-check (d)
-# passes deterministically.
+# The verify stage runs the workflow-required validation command and
+# writes verify.json attesting the command + the verify.log path.
+# CMD is set to the literal rendered workflow command so sub-check (b)
+# substring match passes: "verify-command: bash .overmind-verify.sh"
+# contains "bash .overmind-verify.sh" (the rendered command). The runner
+# already tees stdout/stderr to .overmind/logs/verify.log; the script
+# touches it so sub-check (d) passes deterministically.
 cat > "$REPO/.overmind-verify.sh" <<'VERIFY'
 #!/usr/bin/env bash
 set -euo pipefail
-CMD="$*"
+CMD="bash .overmind-verify.sh"
 mkdir -p .overmind/stages .overmind/logs
 : >> .overmind/logs/verify.log
-if eval "$CMD"; then ST=success; else ST=failed; fi
+if true; then ST=success; else ST=failed; fi
 cat > .overmind/stages/verify.json <<J
 {"stage":"verify","status":"$ST","summary":"validation run","evidence":["verify-command: $CMD","log: .overmind/logs/verify.log","exit-code: 0"],"next_action":"open the PR (deferred to #50)","follow_up_requests":[],"workpad_update":{},"error":null}
 J
@@ -2521,8 +2557,8 @@ echo "[slice49_e2e] ALL OK"
 Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -20`
 Expected: `fmt` produces no diff after the per-task fmt runs (if it rewrote anything it is whitespace-only — commit it in this task's commit); clippy is clean across the whole workspace with `-D warnings`. This is the hard fmt/clippy gate (mirrors #48 Task 7).
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 424 passed, 1 ignored` — the new `gate_tests` (6), `orchestration_tests` (4 Task-3 + 10 net-new Task-4 + 2 Task-5 = 16), plus the full pre-existing #45+#46+#47+#48 suite (regression preserved at the 402 baseline; arithmetic in Self-Review §5). (rtk-collapsed line — authoritative; the per-`test result: ok.` grep yields nothing under the proxy.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `424 passed, 1 ignored` — the new `gate_tests` (6), `orchestration_tests` (4 Task-3 + 10 net-new Task-4 + 2 Task-5 = 16), plus the full pre-existing #45+#46+#47+#48 suite (regression preserved at the 402 baseline; arithmetic in Self-Review §5).
 
 - [ ] **Step 3: Run the opt-in functional smoke**
 
@@ -2559,8 +2595,8 @@ EOF
 
 - [ ] **Step 5: Final regression confirmation**
 
-Run: `cargo test --workspace 2>&1 | tail -1`
-Expected: `cargo test: 424 passed, 1 ignored` (the 402 baseline preserved + 22 new tests; arithmetic in Self-Review §5). (rtk-collapsed line.)
+Run: `cargo test --workspace > /tmp/t49.txt 2>&1; { grep -oE 'cargo test: [0-9]+ passed, [0-9]+ ignored' /tmp/t49.txt | tail -1; grep '^test result:' /tmp/t49.txt | awk '{p+=$4;i+=$8} END{if(NR>0) print p" passed, "i" ignored"}'; }`
+Expected: a line reporting `424 passed, 1 ignored` (the 402 baseline preserved + 22 new tests; arithmetic in Self-Review §5).
 
 - [ ] **Step 6: Self-review pass**
 
@@ -2711,7 +2747,7 @@ EOF
 
 **4. YAGNI / scope-boundary audit:** No PR create/commit/push (`run_verify_stage`/`run_verify_via_container`/`run_verify_issue` contain zero git-write / `gh pr create` calls; `pr_number`/`pr_url` are carried forward from the JobRow unchanged — that is #50). No duplicate-dispatch guard (#51). No workflow-hash drift check (the deliberate #42 inheritance — same re-load-without-verify as `run_plan_stage`/`run_execute_stage`). No `StageOutput`/`StageId`/`ReasonCode`/`StageStatus`/`WorkpadState`/schema change (D1/D6/D7; verify evidence rides in the existing `evidence[]`). No migration (D7; `schema_version` stays 3; `"verifying"`/`"reviewable"` are free-form `jobs.state` strings). No new module (the gate family + `final_transition_check` stay in `plan_gate.rs` — the #46/#48 precedent). No new `ReasonCode` (D6; `InvalidStageOutput` reused; the sub-check rides in the Workpad reason + verify.log). `gate_stage`/`gate_plan`/`gate_execute`/`run_plan_stage`/`run_execute_stage`/`run_execute_via_container`/`human_action` are byte-unchanged (`gate_verify` + `run_verify_*` + `final_transition_check` are pure additions; the only edit to a pre-existing item is the in-place mutation of 2 Task-3 tests in Task 4, which is intra-slice). No hard-coded stage count (`verify` found by id). The `LaneContainer` is reused from #47 (not reimplemented); its only new test is the Docker-opt-in one (default path never spawns a container). Reviewable is NOT a 9th `WorkpadState` (D2 — the closed enum is untouched).
 
-**5. Per-task cumulative test-count consistency:** baseline **402 passed, 1 ignored** (the rtk-collapsed `cargo test: 402 passed, 1 ignored` line — authoritative; the merged #45+#46+#47+#48 suite, which already bakes in #48's self-skipping Docker-opt-in test as a passing skip = the "1 ignored"). Task 1 = 402 (docs only, no tests). Task 2 `plan_gate::gate_tests` new = **6** (`gate_verify_proceeds_on_success_with_verify_stage`, `gate_verify_rejects_a_plan_artifact_as_invalid_stage_output`, `gate_verify_rejects_an_execute_artifact_as_invalid_stage_output`, `gate_verify_pending_blocked_failed_carry_their_codes`, `gate_verify_blocking_follow_up_forces_blocked_even_on_success`, `gate_stage_is_id_parameterized_for_verify_too`) → 402 + 6 = **408**; the 18 pre-existing #46/#48 `gate_tests` + 11 `runner_tests` + 17 `orchestration_tests` are *re-run unchanged-green*, NOT added (`gate_verify` is a pure addition; `gate_stage`/`gate_plan`/`gate_execute` byte-unchanged) — no double-count. Task 3 `plan_gate::orchestration_tests` new = **4** (`verify_stage_proceeds_and_workpad_is_verifying` [renamed+mutated in Task 4 — still ONE test], `verify_stage_requires_a_prior_run_lane_worktree`, `verify_stage_no_claimed_job_is_an_error`, `verify_stage_missing_verify_json_is_failed`) → 408 + 4 = **412**. Task 4 net-new `orchestration_tests` = **10** (`final_check_full_pass_marks_reviewable_over_a_real_worktree`, `final_check_a_defensive_non_success_is_failed_not_reviewable`, `final_check_b_missing_command_attestation_is_failed`, `final_check_c_self_reported_nonzero_exit_is_failed`, `final_check_d_missing_referenced_log_path_is_failed`, `final_check_e_missing_pr_draft_is_failed`, `final_check_e_missing_execute_json_is_failed`, `final_check_e_empty_change_set_is_failed`, `final_check_f_blocking_follow_up_is_failed_defensive`, `verify_stage_misrouted_execute_artifact_is_failed`); the 2 Task-3 tests Task 4 MUTATES in place (`verify_stage_proceeds_and_workpad_is_verifying`→`verify_stage_proceeds_and_marks_reviewable_workpad_reflects_it`, `verify_stage_missing_verify_json_is_failed` comment-only) are EDITED not ADDED — NOT re-counted → 412 + 10 = **422**. Task 5 `plan_gate::orchestration_tests` new = **2** (`shell_verify_path_persists_no_container_id`; `verify_via_lane_container_persists_container_id_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset, counts as **passed** in CI exactly like #48's already-baseline self-skipping Docker test) → 422 + 2 = **424**. Tasks 6 & 7 add no unit tests (the CLI handler is covered by `orchestration_tests` + the opt-in `slice49_e2e.sh`). **Final = 402 + 22 = 424 passed, 1 ignored** (6 + 4 + 10 + 2 = 22 net-new; gate_tests 18→24, runner_tests 11 unchanged, orchestration_tests 17→33). The "1 ignored" is the pre-existing #48 Docker-opt-in test baked into the baseline, unchanged by this slice (the new #49 Docker-opt-in test self-skips as a *passed*, not as the ignored).
+**5. Per-task cumulative test-count consistency:** baseline **402 passed, 1 ignored** (whichever form the proxy emits — the rtk-collapsed `cargo test: 402 passed, 1 ignored` line or the summed `402 passed, 1 ignored`; the merged #45+#46+#47+#48 suite, which already bakes in #48's self-skipping Docker-opt-in test as a passing skip = the "1 ignored"). Task 1 = 402 (docs only, no tests). Task 2 `plan_gate::gate_tests` new = **6** (`gate_verify_proceeds_on_success_with_verify_stage`, `gate_verify_rejects_a_plan_artifact_as_invalid_stage_output`, `gate_verify_rejects_an_execute_artifact_as_invalid_stage_output`, `gate_verify_pending_blocked_failed_carry_their_codes`, `gate_verify_blocking_follow_up_forces_blocked_even_on_success`, `gate_stage_is_id_parameterized_for_verify_too`) → 402 + 6 = **408**; the 18 pre-existing #46/#48 `gate_tests` + 11 `runner_tests` + 16 `orchestration_tests` are *re-run unchanged-green*, NOT added (`gate_verify` is a pure addition; `gate_stage`/`gate_plan`/`gate_execute` byte-unchanged) — no double-count. Task 3 `plan_gate::orchestration_tests` new = **4** (`verify_stage_proceeds_and_workpad_is_verifying` [renamed+mutated in Task 4 — still ONE test], `verify_stage_requires_a_prior_run_lane_worktree`, `verify_stage_no_claimed_job_is_an_error`, `verify_stage_missing_verify_json_is_failed`) → 408 + 4 = **412**. Task 4 net-new `orchestration_tests` = **10** (`final_check_full_pass_marks_reviewable_over_a_real_worktree`, `final_check_a_defensive_non_success_is_failed_not_reviewable`, `final_check_b_missing_command_attestation_is_failed`, `final_check_c_self_reported_nonzero_exit_is_failed`, `final_check_d_missing_referenced_log_path_is_failed`, `final_check_e_missing_pr_draft_is_failed`, `final_check_e_missing_execute_json_is_failed`, `final_check_e_empty_change_set_is_failed`, `final_check_f_blocking_follow_up_is_failed_defensive`, `verify_stage_misrouted_execute_artifact_is_failed`); the 2 Task-3 tests Task 4 MUTATES in place (`verify_stage_proceeds_and_workpad_is_verifying`→`verify_stage_proceeds_and_marks_reviewable_workpad_reflects_it`, `verify_stage_missing_verify_json_is_failed` comment-only) are EDITED not ADDED — NOT re-counted → 412 + 10 = **422**. Task 5 `plan_gate::orchestration_tests` new = **2** (`shell_verify_path_persists_no_container_id`; `verify_via_lane_container_persists_container_id_when_docker_optin` — self-skips when `OVERMIND_DOCKER_TESTS` unset, counts as **passed** in CI exactly like #48's already-baseline self-skipping Docker test) → 422 + 2 = **424**. Tasks 6 & 7 add no unit tests (the CLI handler is covered by `orchestration_tests` + the opt-in `slice49_e2e.sh`). **Final = 402 + 22 = 424 passed, 1 ignored** (6 + 4 + 10 + 2 = 22 net-new; gate_tests 18→24, runner_tests 11 unchanged, orchestration_tests 16→32). The "1 ignored" is the pre-existing #48 Docker-opt-in test baked into the baseline, unchanged by this slice (the new #49 Docker-opt-in test self-skips as a *passed*, not as the ignored).
 
 ---
 

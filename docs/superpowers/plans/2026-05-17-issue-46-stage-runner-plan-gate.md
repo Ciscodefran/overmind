@@ -2162,7 +2162,7 @@ Run: `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings 2
 Expected: `fmt` produces no diff (or commit the sweep with the standard footer in a follow-up step); clippy is clean. The no-claimed-job check is already the presence-only form (`Ok(Some(_)) => { /* proceed */ }`), so there is no unused-binding finding. `run_plan_stage`'s 7 parameters carry `#[allow(clippy::too_many_arguments)]`; no other finding is expected here.
 
 Run: `cargo test --workspace 2>&1 | tail -5`
-Expected: all tests PASS — still **360 passed, 1 ignored** (the CLI handler adds no unit tests; behavior is covered by Task 5's orchestration tests and Task 7's e2e).
+Expected: all tests PASS — still **361 passed, 1 ignored** (the CLI handler adds no unit tests; behavior is covered by Task 5's orchestration tests and Task 7's e2e).
 
 - [ ] **Step 5: Commit**
 

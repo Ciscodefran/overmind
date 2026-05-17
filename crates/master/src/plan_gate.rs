@@ -133,6 +133,18 @@ pub fn gate_execute(o: &StageOutput) -> GateOutcome {
     gate_stage(StageId::Execute, o)
 }
 
+/// The Verify Gate: `gate_stage` specialized to the `verify` stage (D1,
+/// Issue #49). Same Rules 2–5 as the Plan/Execute Gate; Rule 1 requires
+/// the artifact to be `stage: "verify"`. The Verify stage's only gate
+/// decision authority — never the runner provider, never the container
+/// exit code. The master's additional evidence validation lives in the
+/// separate `final_transition_check` (invoked only when this returns
+/// `Proceed`); `gate_stage` itself is NOT extended for #49 (it stays a
+/// pure 5-rule function shared by all three stages).
+pub fn gate_verify(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Verify, o)
+}
+
 use crate::workflow::{RenderedStage, Runner};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -1176,6 +1188,119 @@ mod gate_tests {
         );
         assert_eq!(
             gate_stage(StageId::Plan, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    fn out_verify(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Verify,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn gate_verify_proceeds_on_success_with_verify_stage() {
+        let g = gate_verify(&out_verify(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn gate_verify_rejects_a_plan_artifact_as_invalid_stage_output() {
+        // A misrouted plan artifact fed to the verify gate is a hard
+        // failure (Rule 1 with expected = Verify), never silently
+        // accepted — the mirror of gate_plan/gate_execute rejecting a
+        // foreign artifact.
+        let g = gate_verify(&out(StageStatus::Success, None)); // out() is StageId::Plan
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_verify_rejects_an_execute_artifact_as_invalid_stage_output() {
+        // Symmetric: a misrouted execute artifact fed to the verify gate
+        // is also Failed(invalid_stage_output).
+        let g = gate_verify(&out_exec(StageStatus::Success, None)); // out_exec() is StageId::Execute
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_verify_pending_blocked_failed_carry_their_codes() {
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Pending,
+                Some(ReasonCode::AmbiguousRequirements)
+            )),
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements)
+        );
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Blocked,
+                Some(ReasonCode::RepoPolicyDenied)
+            )),
+            GateOutcome::Blocked(ReasonCode::RepoPolicyDenied)
+        );
+        assert_eq!(
+            gate_verify(&out_verify(
+                StageStatus::Failed,
+                Some(ReasonCode::InvalidStageOutput)
+            )),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    #[test]
+    fn gate_verify_blocking_follow_up_forces_blocked_even_on_success() {
+        let mut o = out_verify(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_verify(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn gate_stage_is_id_parameterized_for_verify_too() {
+        // The generalized core extended to the third stage: a verify
+        // artifact gates clean for expected=Verify and fails for
+        // expected=Plan/Execute; symmetric for plan/execute artifacts
+        // against expected=Verify. gate_stage itself is UNCHANGED — this
+        // pins that the existing parameterization already covers Verify.
+        let plan_art = out(StageStatus::Success, None);
+        let exec_art = out_exec(StageStatus::Success, None);
+        let verify_art = out_verify(StageStatus::Success, None);
+        assert_eq!(
+            gate_stage(StageId::Verify, &verify_art),
+            GateOutcome::Proceed
+        );
+        assert_eq!(
+            gate_stage(StageId::Verify, &plan_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Verify, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Plan, &verify_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Execute, &verify_art),
             GateOutcome::Failed(ReasonCode::InvalidStageOutput)
         );
     }

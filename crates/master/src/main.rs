@@ -1269,7 +1269,20 @@ fn run_open_pr_issue(
                 return ExitCode::from(2);
             }
         }
-        if job.state != "reviewable" {
+        // D11 / D3 reconciliation: this mirrors `open_pr`'s D3-step-1
+        // durable short-circuit, which precedes its own internal
+        // `reviewable` `ensure!`. An idempotent re-run on an
+        // already-opened job has durable `state == "pr_opened"` (not
+        // `"reviewable"`), so a bare `state != "reviewable"` exit-2
+        // would wrongly block the idempotent `already_open`.
+        // `pr_number`/`pr_url` are set atomically by `persist_pr_opened`
+        // (one `set_job_runtime` rebuild before the `pr_opened`
+        // `set_job_state`), so `pr_number.is_none()` correctly
+        // distinguishes the fresh path (still exit 2 "verify-issue
+        // first" for a genuine not-reviewable job with no PR) from the
+        // idempotent path (defer to `open_pr`'s D3-step-1 short-circuit,
+        // which returns `already_open`).
+        if job.state != "reviewable" && job.pr_number.is_none() {
             let _ = writeln!(
                 io::stderr(),
                 "error: issue {issue_number} is not reviewable (state: {}); run `verify-issue {issue_number}` first",

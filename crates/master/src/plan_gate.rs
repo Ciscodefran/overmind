@@ -57,13 +57,16 @@ impl GateOutcome {
     }
 }
 
-/// Pure Plan Gate: map a parsed Stage Output to a `GateOutcome`. No
-/// I/O. The only decision authority for the Plan stage.
+/// Pure Stage Gate: map a parsed Stage Output to a `GateOutcome`. No
+/// I/O. The only decision authority for a stage. `expected` is the
+/// stage id this artifact must carry (Rule 1) — the ONLY thing that
+/// varies between the Plan and Execute gates; Rules 2–5 are identical.
 ///
 /// Rules (fail closed):
-/// 1. The artifact must be a Plan artifact (`stage == plan`); else
-///    `Failed(invalid_stage_output)` — a misrouted Execute/Verify
-///    artifact is never silently accepted.
+/// 1. The artifact must be for `expected` (`stage == expected`); else
+///    `Failed(invalid_stage_output)` — a misrouted artifact (e.g. a
+///    Plan artifact fed to the Execute gate, or vice versa) is never
+///    silently accepted.
 /// 2. A `blocking` follow-up OR any `blocks_current_job` follow-up
 ///    forces `Blocked(blocking_dependency_unresolved)` regardless of
 ///    `status` — a blocking dependency is unresolved by definition.
@@ -73,9 +76,10 @@ impl GateOutcome {
 /// 5. `failed` requires `error` present; its code is reported as-is.
 ///
 /// Any contract violation → `Failed(invalid_stage_output)`.
-pub fn gate_plan(o: &StageOutput) -> GateOutcome {
-    // Rule 1: id-based validation (never provider-based).
-    if o.stage != StageId::Plan {
+pub fn gate_stage(expected: StageId, o: &StageOutput) -> GateOutcome {
+    // Rule 1: id-based validation (never provider-based). The ONLY
+    // stage-specific rule — parameterized by `expected`.
+    if o.stage != expected {
         return GateOutcome::Failed(ReasonCode::InvalidStageOutput);
     }
     // Rule 2: a blocking follow-up overrides everything.
@@ -110,6 +114,23 @@ pub fn gate_plan(o: &StageOutput) -> GateOutcome {
             None => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
         },
     }
+}
+
+/// The Plan Gate: `gate_stage` specialized to the `plan` stage. A thin
+/// behaviour-preserving wrapper — every existing #46 `gate_tests` and
+/// `run_plan_stage` call site is byte-for-byte identical in behaviour
+/// (D1). The Plan stage's only decision authority.
+pub fn gate_plan(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Plan, o)
+}
+
+/// The Execute Gate: `gate_stage` specialized to the `execute` stage
+/// (D1, Issue #48). Same Rules 2–5 as the Plan Gate; Rule 1 requires
+/// the artifact to be `stage: "execute"`. The Execute stage's only
+/// decision authority — never the runner provider, never the container
+/// exit code.
+pub fn gate_execute(o: &StageOutput) -> GateOutcome {
+    gate_stage(StageId::Execute, o)
 }
 
 use crate::workflow::{RenderedStage, Runner};
@@ -741,6 +762,110 @@ mod gate_tests {
         assert_eq!(
             GateOutcome::Failed(ReasonCode::InvalidStageOutput).reason(),
             Some("invalid_stage_output")
+        );
+    }
+
+    fn out_exec(status: StageStatus, code: Option<ReasonCode>) -> StageOutput {
+        StageOutput {
+            stage: StageId::Execute,
+            status,
+            summary: "s".into(),
+            evidence: vec![],
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: code.map(|c| StageError {
+                code: c,
+                message: "m".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn gate_execute_proceeds_on_success_with_execute_stage() {
+        let g = gate_execute(&out_exec(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn gate_execute_rejects_a_plan_artifact_as_invalid_stage_output() {
+        // A misrouted plan artifact fed to the execute gate is a hard
+        // failure (Rule 1 with expected = Execute), never silently
+        // accepted — the mirror of gate_plan rejecting an execute
+        // artifact.
+        let g = gate_execute(&out(StageStatus::Success, None)); // out() is StageId::Plan
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_execute_pending_blocked_failed_carry_their_codes() {
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Pending,
+                Some(ReasonCode::AmbiguousRequirements)
+            )),
+            GateOutcome::Pending(ReasonCode::AmbiguousRequirements)
+        );
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Blocked,
+                Some(ReasonCode::RepoPolicyDenied)
+            )),
+            GateOutcome::Blocked(ReasonCode::RepoPolicyDenied)
+        );
+        assert_eq!(
+            gate_execute(&out_exec(
+                StageStatus::Failed,
+                Some(ReasonCode::InvalidStageOutput)
+            )),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+    }
+
+    #[test]
+    fn gate_execute_blocking_follow_up_forces_blocked_even_on_success() {
+        let mut o = out_exec(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "dep".into(),
+            body: "ship #99".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_execute(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn gate_plan_still_rejects_an_execute_artifact_unchanged() {
+        // Regression pin for D1: the wrapper preserves gate_plan's
+        // behaviour exactly — a misrouted execute artifact fed to
+        // gate_plan is STILL Failed(invalid_stage_output).
+        let g = gate_plan(&out_exec(StageStatus::Success, None));
+        assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidStageOutput));
+    }
+
+    #[test]
+    fn gate_stage_is_id_parameterized_for_both_stages() {
+        // The generalized core: a plan artifact gates clean for
+        // expected=Plan and fails for expected=Execute; symmetric for an
+        // execute artifact. Rules 2-5 are identical for both.
+        let plan_art = out(StageStatus::Success, None);
+        let exec_art = out_exec(StageStatus::Success, None);
+        assert_eq!(gate_stage(StageId::Plan, &plan_art), GateOutcome::Proceed);
+        assert_eq!(
+            gate_stage(StageId::Execute, &plan_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
+        );
+        assert_eq!(
+            gate_stage(StageId::Execute, &exec_art),
+            GateOutcome::Proceed
+        );
+        assert_eq!(
+            gate_stage(StageId::Plan, &exec_art),
+            GateOutcome::Failed(ReasonCode::InvalidStageOutput)
         );
     }
 }

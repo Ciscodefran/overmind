@@ -164,6 +164,16 @@ async fn record_cooldown_inserts_row_and_writes_evidence_file() {
         !summary.contains("acct-a"),
         "summary must not expose raw account_id"
     );
+
+    // M-1 (D9 security coverage): audit detail must NOT contain the credential marker.
+    let detail = store
+        .latest_audit_detail_for_account("acct-a")
+        .await
+        .unwrap();
+    assert!(
+        !detail.unwrap_or_default().contains("SUPERSECRETTOKEN"),
+        "audit detail must not contain raw credential evidence"
+    );
 }
 
 /// active_cooldown_for returns the active row while cooldown_until > now.

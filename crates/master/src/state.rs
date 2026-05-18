@@ -1157,6 +1157,34 @@ impl StateStore {
         .context("spawn_blocking latest_lease_audit_event")?
     }
 
+    /// Most-recent `detail` from `account_audit_events` for a given account.
+    /// Mirrors `latest_lease_audit_event` but queries by `account_id` instead
+    /// of `lease_id`; used in tests to verify audit detail is credential-free.
+    pub async fn latest_audit_detail_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<String>> {
+        let pool = self.pool.clone();
+        let account_id = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let detail = conn
+                .query_row(
+                    "SELECT detail FROM account_audit_events
+                     WHERE account_id=?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [&account_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .context("latest_audit_detail_for_account")?
+                .flatten();
+            Ok(detail)
+        })
+        .await
+        .context("spawn_blocking latest_audit_detail_for_account")?
+    }
+
     // -----------------------------------------------------------------------
     // Phase 2b / Slice 2 (#60): cooldown ops
     // -----------------------------------------------------------------------
@@ -1205,6 +1233,7 @@ impl StateStore {
         let raw_evidence_ref: Option<String> = if let Some(evidence) = raw_evidence {
             let filename = format!("cooldown-{cooldown_id}.txt");
             let file_path = restricted_dir.join(&filename);
+            // Orphan-safe: evidence file is written BEFORE the DB tx; if the tx rolls back the file is unreferenced (no dangling raw_evidence_ref) — never the dangerous inverse.
             std::fs::write(&file_path, evidence)
                 .with_context(|| format!("writing restricted evidence {}", file_path.display()))?;
             #[cfg(unix)]
@@ -1378,15 +1407,17 @@ impl StateStore {
         let now = now.to_string();
         let cleared_by_s = cleared_by.as_str().to_string();
         let clear_reason = crate::accounts::sanitize_detail(reason);
+        // Capture original reason for the audit-detail sink (M-2: one sanitize per sink).
+        let reason_owned: Option<String> = reason.map(|s| s.to_string());
 
         tokio::task::spawn_blocking(move || -> Result<Out> {
             let mut conn = pool.lock().expect("state store mutex poisoned");
             let tx = conn.transaction().context("begin clear_cooldown tx")?;
 
             // Find the active cooldown row.
-            let active: Option<(String, String, String, String)> = tx
+            let active: Option<(String, String, String)> = tx
                 .query_row(
-                    "SELECT cooldown_id, account_alias, account_group, stage_attempt_id
+                    "SELECT cooldown_id, account_alias, account_group
                      FROM account_cooldowns
                      WHERE account_id=?1
                        AND cleared_at IS NULL
@@ -1399,14 +1430,13 @@ impl StateStore {
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
-                            r.get::<_, String>(3).unwrap_or_default(),
                         ))
                     },
                 )
                 .optional()
                 .context("select active cooldown for clear")?;
 
-            let (cooldown_id, alias, group, _stage_attempt_id) = match active {
+            let (cooldown_id, alias, group) = match active {
                 None => return Ok(Out::NoActiveCooldown),
                 Some(a) => a,
             };
@@ -1419,8 +1449,10 @@ impl StateStore {
             )
             .context("update cleared_at on cooldown")?;
 
+            // M-2: audit detail is sanitized directly from the original reason (not from the
+            // already-sanitized clear_reason), ensuring exactly one sanitize_detail per sink.
             let detail =
-                crate::accounts::sanitize_detail(clear_reason.as_deref().or(Some("manual clear")));
+                crate::accounts::sanitize_detail(reason_owned.as_deref().or(Some("manual clear")));
 
             tx.execute(
                 "INSERT INTO account_audit_events

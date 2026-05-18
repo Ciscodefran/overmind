@@ -535,6 +535,281 @@ impl ReadyCandidateSource for FakeReadyCandidateSource {
     }
 }
 
+/// Lease TTL for a dispatched stage attempt. `expires_at` is computed
+/// deterministically from `now` (parse + Duration + Millis RFC3339) so a
+/// fixed `now` ⇒ a fixed `expires_at` (mirrors the `claim.rs:45`
+/// `to_rfc3339_opts(SecondsFormat::Millis, true)` idiom).
+const LEASE_TTL_SECS: i64 = 3600;
+
+/// The async dispatch orchestrator (#62 D7/D8). Composes the FROZEN
+/// #51/#59/#60/#61 primitives around the PURE `plan_dispatch`:
+///
+/// 1. ONE bounded GitHub call (`source.list_ready()` — AC7).
+/// 2. Read-only account-fact projection (snapshots + cooldown + leases).
+/// 3. Read-only per-candidate facts (dispatch_guard verdict + the two
+///    additive #62 read-only state queries).
+/// 4. PURE `plan_dispatch`.
+/// 5. Execute the plan: the ONLY DB writes are the existing
+///    `acquire_stage_attempt_lease` / `record_selection` /
+///    `touch_last_selected`. NO Workpad read/write anywhere. NO migration.
+pub async fn dispatch_once(
+    cfg: &crate::config::MasterConfig,
+    state: &crate::state::StateStore,
+    source: &dyn ReadyCandidateSource,
+    now: &str,
+) -> anyhow::Result<(DispatchPlan, DispatchSummary)> {
+    use anyhow::Context as _;
+
+    // ---- 1. lane capacity from enabled workers.
+    let lane_capacity = LaneCapacity::from_workers(&cfg.workers).total();
+
+    // ---- 2. THE one bounded GitHub call (AC7).
+    let ready: Vec<u64> = source
+        .list_ready()
+        .await
+        .context("listing ready-for-agent candidates")?;
+
+    // ---- 3. account facts (read-only).
+    let snaps = state.list_account_snapshots().await?;
+    let mut accounts: Vec<AccountFacts> = Vec::with_capacity(snaps.len());
+    for s in &snaps {
+        let active_cooldown = state
+            .active_cooldown_for(&s.account_id, now)
+            .await?
+            .is_some();
+        let active_lease_count = state.count_active_leases(&s.account_id).await?.max(0) as u32;
+        accounts.push(AccountFacts {
+            account_id: s.account_id.clone(),
+            alias: s.alias.clone(),
+            group: s.group.clone(),
+            provider: s.provider.clone(),
+            enabled: s.enabled,
+            tombstoned: s.tombstoned,
+            weight: s.weight,
+            max_concurrent_leases: s.max_concurrent_leases,
+            active_lease_count,
+            active_cooldown,
+            last_selected_at: s.last_selected_at.clone(),
+        });
+    }
+
+    // ---- 4. in-flight leases = sum of per-account active counts.
+    let in_flight_leases: u32 = accounts.iter().map(|a| a.active_lease_count).sum();
+
+    // ---- 5. per-candidate facts (read-only).
+    let mut candidates: Vec<CandidateFacts> = Vec::with_capacity(ready.len());
+    for n in &ready {
+        let existing = state.find_job_by_issue(*n as i64).await?;
+        let verdict = match crate::dispatch_guard::classify_dispatch(existing.as_ref()) {
+            crate::dispatch_guard::DispatchVerdict::Allow => DispatchVerdictKind::Allow,
+            crate::dispatch_guard::DispatchVerdict::RejectActivePr { .. } => {
+                DispatchVerdictKind::RejectActivePr
+            }
+            crate::dispatch_guard::DispatchVerdict::RejectActiveJob { .. } => {
+                DispatchVerdictKind::RejectActiveJob
+            }
+            crate::dispatch_guard::DispatchVerdict::RejectWorkpadOccupied { .. } => {
+                DispatchVerdictKind::RejectWorkpadOccupied
+            }
+            crate::dispatch_guard::DispatchVerdict::SurfaceAmbiguous { .. } => {
+                DispatchVerdictKind::SurfaceAmbiguous
+            }
+        };
+        let job = existing.as_ref().map(|j| JobFacts {
+            job_id: j.job_id.clone(),
+            attempt_id: j.attempt_id.clone(),
+            state: j.state.clone(),
+            stage: j.stage.clone(),
+            pr_number: j.pr_number.clone(),
+        });
+        let job_has_active_lease = match &job {
+            Some(jf) => state.job_has_active_lease(&jf.job_id).await?,
+            None => false,
+        };
+        let parked_all_cooldown = match &job {
+            Some(jf) => state
+                .latest_selection_for_job(&jf.job_id)
+                .await?
+                .map(|r| r.outcome_kind == "all_cooldown")
+                .unwrap_or(false),
+            None => false,
+        };
+        candidates.push(CandidateFacts {
+            issue_number: *n,
+            verdict,
+            job,
+            unresolved_dependency: false,
+            job_has_active_lease,
+            parked_all_cooldown,
+        });
+    }
+
+    // ---- 6. PURE plan.
+    let input = DispatchInput {
+        now: now.to_string(),
+        lane_capacity,
+        in_flight_leases,
+        candidates,
+        accounts,
+        policy: crate::account_selector::AccountPolicy::default(),
+        tiebreak_seed: now.to_string(),
+    };
+    let plan = plan_dispatch(&input);
+
+    // ---- 7. Execute (D8). expires_at is deterministic from `now`.
+    let expires_at = {
+        let base = chrono::DateTime::parse_from_rfc3339(now).context("parse now for expires_at")?;
+        (base + chrono::Duration::seconds(LEASE_TTL_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+
+    let mut post: Vec<DispatchAction> = Vec::with_capacity(plan.actions.len());
+    for action in plan.actions.iter().cloned() {
+        match action {
+            DispatchAction::Start {
+                issue_number,
+                ref job_id,
+                ref attempt_id,
+                ref stage,
+                ref account_id,
+                ref alias,
+                ref group,
+                rank,
+                ref audit,
+            } => {
+                let req = crate::accounts::LeaseRequest {
+                    job_id: job_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    issue_number: issue_number as i64,
+                    stage: stage.clone(),
+                    account_id: account_id.clone(),
+                };
+                match state
+                    .acquire_stage_attempt_lease(&req, now, &expires_at)
+                    .await?
+                {
+                    crate::accounts::LeaseAcquireOutcome::Acquired(_) => {
+                        let rec = crate::account_selector::SelectionRecordInput {
+                            job_id: job_id.clone(),
+                            attempt_id: attempt_id.clone(),
+                            stage: stage.clone(),
+                            policy_name: input.policy.name.clone(),
+                            eligible_count: audit.eligible_count,
+                            excluded_count: audit.excluded_count,
+                            selected_account_id: Some(account_id.clone()),
+                            selected_alias: Some(alias.clone()),
+                            selected_group: Some(group.clone()),
+                            selected_rank: Some(rank),
+                            diversity_outcome: audit.diversity_outcome.as_str().to_string(),
+                            outcome_kind: "selected".to_string(),
+                            no_selection_reason: None,
+                        };
+                        if let Err(e) = state
+                            .record_selection(
+                                &rec,
+                                &crate::account_selector::per_account_detail(audit),
+                                now,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "dispatch_once: record_selection after acquire failed (lease authoritative): {e:#}"
+                            );
+                        }
+                        if let Err(e) = state.touch_last_selected(account_id, now).await {
+                            tracing::warn!("dispatch_once: touch_last_selected failed: {e:#}");
+                        }
+                        post.push(action);
+                    }
+                    crate::accounts::LeaseAcquireOutcome::JobAlreadyLeased { .. }
+                    | crate::accounts::LeaseAcquireOutcome::AccountAtCapacity { .. } => {
+                        post.push(DispatchAction::Queued {
+                            issue_number,
+                            reason: QueuedReason::AccountCapacityExhausted,
+                        });
+                    }
+                    crate::accounts::LeaseAcquireOutcome::AccountUnavailable { .. } => {
+                        post.push(DispatchAction::Skip {
+                            issue_number,
+                            reason: CandidateDisposition::AmbiguousReconcile,
+                        });
+                    }
+                }
+            }
+            DispatchAction::NoEligibleAccount {
+                issue_number: _,
+                ref job_id,
+                ref attempt_id,
+                ref stage,
+                outcome,
+                ref no_selection_reason,
+                ref audit,
+            } => {
+                let rec = crate::account_selector::SelectionRecordInput {
+                    job_id: job_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    stage: stage.clone(),
+                    policy_name: input.policy.name.clone(),
+                    eligible_count: audit.eligible_count,
+                    excluded_count: audit.excluded_count,
+                    selected_account_id: None,
+                    selected_alias: None,
+                    selected_group: None,
+                    selected_rank: None,
+                    diversity_outcome: audit.diversity_outcome.as_str().to_string(),
+                    outcome_kind: match outcome {
+                        NoEligibleKind::AllCooldown => "all_cooldown",
+                        NoEligibleKind::Blocked => "blocked",
+                    }
+                    .to_string(),
+                    no_selection_reason: no_selection_reason.clone(),
+                };
+                if let Err(e) = state
+                    .record_selection(
+                        &rec,
+                        &crate::account_selector::per_account_detail(audit),
+                        now,
+                    )
+                    .await
+                {
+                    tracing::warn!("dispatch_once: record_selection (no-eligible) failed: {e:#}");
+                }
+                post.push(action);
+            }
+            DispatchAction::Skip { .. } | DispatchAction::Queued { .. } => {
+                post.push(action);
+            }
+        }
+    }
+
+    // ---- 8. Recompute the final summary from the post-execution actions.
+    let mut started = 0u32;
+    let mut skipped = 0u32;
+    let mut no_eligible = 0u32;
+    let mut queued = 0u32;
+    for a in &post {
+        match a {
+            DispatchAction::Start { .. } => started += 1,
+            DispatchAction::Skip { .. } => skipped += 1,
+            DispatchAction::NoEligibleAccount { .. } => no_eligible += 1,
+            DispatchAction::Queued { .. } => queued += 1,
+        }
+    }
+    let summary = DispatchSummary {
+        started,
+        skipped,
+        no_eligible,
+        queued,
+        lane_capacity: input.lane_capacity,
+        in_flight_before: input.in_flight_leases,
+    };
+    let final_plan = DispatchPlan {
+        actions: post,
+        summary,
+    };
+    Ok((final_plan, summary))
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;

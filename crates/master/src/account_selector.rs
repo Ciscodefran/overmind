@@ -424,6 +424,27 @@ pub fn select_account(
     }
 }
 
+/// Plain-data input for `state::record_selection` (the durable audit
+/// row). Composed by the caller from a `SelectionOutcome` + job/attempt
+/// context. The per-account rank/exclusion detail goes to the restricted
+/// 0600 file (via `per_account_detail`), NEVER inline in a column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionRecordInput {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub stage: String,
+    pub policy_name: String,
+    pub eligible_count: u32,
+    pub excluded_count: u32,
+    pub selected_account_id: Option<String>,
+    pub selected_alias: Option<String>,
+    pub selected_group: Option<String>,
+    pub selected_rank: Option<u32>,
+    pub diversity_outcome: String, // a DiversityOutcome::as_str() value
+    pub outcome_kind: String,      // "selected" | "all_cooldown" | "blocked"
+    pub no_selection_reason: Option<String>, // a NoSelectionReason::as_str() when blocked
+}
+
 /// D8 — the GitHub-facing ONE-LINER. Shows only sanitized alias/group (or
 /// the literal `none`), aggregate counts, sanitized policy name, and the
 /// diversity outcome. NEVER interpolates a raw account_id, credential,

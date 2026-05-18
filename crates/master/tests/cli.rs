@@ -1475,3 +1475,131 @@ fn select_account_cli_no_eligible_exits_0() {
         "stdout must not expose raw account_id off-acct; got: {stdout:?}"
     );
 }
+
+/// `dispatch-once` runs ONE deterministic parallel-dispatch round over a
+/// fake `gh` (slug + two ready candidates), prints the sanitized dispatch
+/// summary, and exits 0 — never leaking a raw account_id to stdout.
+#[test]
+fn dispatch_once_cli_prints_summary_and_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg_path = dir.path().join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: worker-01\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 2\n    enabled: true\naccounts:\n  - account_id: acct-a\n    alias: Alpha\n    group: team-a\n    provider: claude\n    credential_ref: env:ACCT_A\n    enabled: true\n    weight: 1\n  - account_id: acct-b\n    alias: Bravo\n    group: team-b\n    provider: claude\n    credential_ref: env:ACCT_B\n    enabled: true\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[
+                    overmind::accounts::AccountSnapshotInput {
+                        account_id: "acct-a".to_string(),
+                        alias: "Alpha".to_string(),
+                        group: "team-a".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:ACCT_A".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 1,
+                    },
+                    overmind::accounts::AccountSnapshotInput {
+                        account_id: "acct-b".to_string(),
+                        alias: "Bravo".to_string(),
+                        group: "team-b".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:ACCT_B".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 1,
+                    },
+                ],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-19T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+
+    // Fake `gh`, first on PATH: `repo view` -> slug; `issue list
+    // --label ready-for-agent ... --jq .[].number` -> two issue
+    // numbers; anything else -> exit 0. (Mirrors slice51_e2e.sh.)
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let gh_path = bin_dir.join("gh");
+    std::fs::write(
+        &gh_path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
+  echo "Ciscodefran/overmind"; exit 0
+fi
+if [[ "${1:-}" == "issue" && "${2:-}" == "list" ]]; then
+  printf '501\n502\n'; exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perm = std::fs::metadata(&gh_path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perm).unwrap();
+    }
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+
+    let out = Command::new(bin())
+        .env("PATH", &new_path)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("dispatch-once")
+        .arg("--repo-path")
+        .arg(&repo_dir)
+        .output()
+        .expect("spawn overmind dispatch-once");
+
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // sanitize_dispatch_summary emits: started= skipped= no_eligible=
+    // queued= lane_capacity= in_flight_before= started:[...]
+    assert!(
+        stdout.contains("started="),
+        "stdout should contain 'started='; got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("queued="),
+        "stdout should contain 'queued='; got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("lane_capacity="),
+        "stdout should contain 'lane_capacity='; got: {stdout:?}"
+    );
+    // The raw account_id must NEVER reach stdout — alias/group only.
+    assert!(
+        !stdout.contains("acct-a"),
+        "stdout must not expose raw account_id acct-a; got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("acct-b"),
+        "stdout must not expose raw account_id acct-b; got: {stdout:?}"
+    );
+}

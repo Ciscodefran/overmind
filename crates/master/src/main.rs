@@ -229,6 +229,16 @@ enum Commands {
         #[arg(long)]
         stage: String,
     },
+    /// Phase 2b (#62): run ONE deterministic parallel-dispatch round —
+    /// enumerate `ready-for-agent` candidates (one bounded GitHub call),
+    /// reconcile against the DB, select accounts, and acquire stage-
+    /// attempt leases + record selection audit for each started attempt.
+    /// Does NOT run a stage container (#63) or write a Workpad (#64).
+    DispatchOnce {
+        /// Prepared local repo (used to resolve the GitHub repo slug).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -307,6 +317,7 @@ fn main() -> ExitCode {
         Some(Commands::SelectAccount { issue, stage }) => {
             run_select_account(&cli.config, issue, &stage)
         }
+        Some(Commands::DispatchOnce { repo_path }) => run_dispatch_once(&cli.config, &repo_path),
     }
 }
 
@@ -929,6 +940,60 @@ fn run_select_account(config_path: &std::path::Path, issue: i64, stage: &str) ->
             overmind::account_selector::sanitize_selection_summary(audit, selected)
         );
         ExitCode::SUCCESS
+    })
+}
+
+fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let repo = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w.slug().to_string(),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "dispatch-once: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let source = overmind::dispatch::GhReadyCandidateSource { repo };
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::dispatch::dispatch_once(&cfg, &state, &source, &now).await {
+            Ok((plan, summary)) => {
+                println!(
+                    "{}",
+                    overmind::dispatch::sanitize_dispatch_summary(&summary, &plan.actions)
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "dispatch-once failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
     })
 }
 

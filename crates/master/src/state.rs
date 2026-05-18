@@ -1721,6 +1721,35 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX account_cooldowns_account_active_idx ON account_cooldowns(account_id, cleared_at, cooldown_until);",
     ),
+    (
+        6,
+        // Issue #61 (Phase 2b/Slice 3): account selection policy + sanitized
+        // selection audit. ADDITIVE ONLY — one nullable column on `accounts`
+        // (the #47-v3 additive-column precedent; existing rows unaffected,
+        // sync_accounts INSERT/UPDATE column lists byte-unchanged) + one new
+        // table. No FK: append-preserving audit must survive job/account
+        // cleanup (the #59 D4 / #60 D6 precedent).
+        "ALTER TABLE accounts ADD COLUMN last_selected_at TEXT;
+         CREATE TABLE account_selections (
+             selection_id        TEXT NOT NULL PRIMARY KEY,
+             job_id              TEXT NOT NULL,
+             attempt_id          TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             policy_name         TEXT NOT NULL,
+             eligible_count      INTEGER NOT NULL,
+             excluded_count      INTEGER NOT NULL,
+             selected_account_id TEXT,
+             selected_alias      TEXT,
+             selected_group      TEXT,
+             selected_rank       INTEGER,
+             diversity_outcome   TEXT NOT NULL,
+             outcome_kind        TEXT NOT NULL,
+             no_selection_reason TEXT,
+             detail_ref          TEXT,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX account_selections_job_idx ON account_selections(job_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -1796,7 +1825,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "fresh DB ends at v5");
+        assert_eq!(version, 6, "fresh DB ends at v6");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -1834,7 +1863,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "re-running migrations stays at v5");
+        assert_eq!(version, 6, "re-running migrations stays at v6");
     }
 
     #[test]
@@ -1864,7 +1893,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -1987,7 +2016,10 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        assert_eq!(
+            version, 6,
+            "fresh DB ends at v6 (Phase 2b account selection)"
+        );
         for t in [
             "accounts",
             "stage_attempts",
@@ -2023,7 +2055,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -2041,6 +2073,53 @@ mod v3_tests {
                 )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present");
+        }
+    }
+
+    #[test]
+    fn migration_v6_creates_selection_schema() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
+        let sel: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sel, 1, "account_selections table exists after v6");
+        let col: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('accounts') WHERE name='last_selected_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(col, 1, "accounts.last_selected_at column exists after v6");
+        // v1–v5 tables still present (strictly additive).
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+            "account_cooldowns",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present after v6");
         }
     }
 }

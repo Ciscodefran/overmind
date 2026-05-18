@@ -53,7 +53,7 @@ fn run_migrations_creates_v1_schema_and_records_version() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 5); // v5 (Phase 2b cooldown history) added in Issue 60
+    assert_eq!(version, 6); // v6 (Phase 2b account selection) added in Issue 61
                             // workers table exists with expected columns
     let mut cols = conn
         .prepare("SELECT name FROM pragma_table_info('workers') ORDER BY cid")
@@ -78,7 +78,7 @@ fn run_migrations_is_idempotent() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, 5, "second run did NOT bump version"); // v5 (Phase 2b cooldown history) added in Issue 60
+    assert_eq!(version, 6, "second run did NOT bump version"); // v6 (Phase 2b account selection) added in Issue 61
 }
 
 use overmind::state::StateStore;

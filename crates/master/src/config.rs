@@ -18,6 +18,8 @@ pub struct MasterConfig {
     pub workers: Vec<WorkerEntry>,
     #[serde(default)]
     pub accounts: Vec<AccountEntry>,
+    #[serde(default)]
+    pub token_cooldown: TokenCooldownConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -89,6 +91,40 @@ pub struct AccountEntry {
 
 fn default_max_concurrent_leases() -> u32 {
     1
+}
+
+/// Phase 2b (#60) operator-owned token-exhaustion cooldown policy.
+/// All fields are `serde(default)` so a config without this section
+/// uses the built-in 2h / 1min / 24h defaults. Validated by `validate()`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenCooldownConfig {
+    #[serde(default = "default_cooldown_seconds")]
+    pub default_cooldown_seconds: u64,
+    #[serde(default = "default_min_cooldown_seconds")]
+    pub min_cooldown_seconds: u64,
+    #[serde(default = "default_max_cooldown_seconds")]
+    pub max_cooldown_seconds: u64,
+}
+
+impl Default for TokenCooldownConfig {
+    fn default() -> Self {
+        Self {
+            default_cooldown_seconds: 7200,
+            min_cooldown_seconds: 60,
+            max_cooldown_seconds: 86400,
+        }
+    }
+}
+
+fn default_cooldown_seconds() -> u64 {
+    7200
+}
+fn default_min_cooldown_seconds() -> u64 {
+    60
+}
+fn default_max_cooldown_seconds() -> u64 {
+    86400
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -342,6 +378,29 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         let aliases: Vec<String> = cfg.accounts.iter().map(|a| a.alias.clone()).collect();
         if let Some(dup) = accounts::find_duplicate_alias(&aliases) {
             return Err(to_err(format!("duplicate account alias '{dup}'")));
+        }
+    }
+    {
+        let tc = &cfg.token_cooldown;
+        if tc.min_cooldown_seconds == 0
+            || tc.default_cooldown_seconds == 0
+            || tc.max_cooldown_seconds == 0
+        {
+            return Err(to_err("token_cooldown.* seconds must be > 0".to_string()));
+        }
+        if tc.min_cooldown_seconds > tc.max_cooldown_seconds {
+            return Err(to_err(format!(
+                "token_cooldown.min_cooldown_seconds ({}) > max_cooldown_seconds ({})",
+                tc.min_cooldown_seconds, tc.max_cooldown_seconds
+            )));
+        }
+        if tc.default_cooldown_seconds < tc.min_cooldown_seconds
+            || tc.default_cooldown_seconds > tc.max_cooldown_seconds
+        {
+            return Err(to_err(format!(
+                "token_cooldown.default_cooldown_seconds ({}) outside [{}, {}]",
+                tc.default_cooldown_seconds, tc.min_cooldown_seconds, tc.max_cooldown_seconds
+            )));
         }
     }
     Ok(())
@@ -1212,6 +1271,30 @@ workers:
         assert!(
             super::load_from_path(&p).is_err(),
             "dup account_id rejected"
+        );
+    }
+
+    #[test]
+    fn token_cooldown_defaults_when_absent() {
+        let yaml = "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let cfg = super::load_from_path(&p).expect("loads without token_cooldown");
+        assert_eq!(cfg.token_cooldown.default_cooldown_seconds, 7200);
+        assert_eq!(cfg.token_cooldown.min_cooldown_seconds, 60);
+        assert_eq!(cfg.token_cooldown.max_cooldown_seconds, 86400);
+    }
+
+    #[test]
+    fn token_cooldown_invalid_rejected() {
+        let bad = "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\ntoken_cooldown:\n  default_cooldown_seconds: 30\n  min_cooldown_seconds: 60\n  max_cooldown_seconds: 86400\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, bad).unwrap();
+        assert!(
+            super::load_from_path(&p).is_err(),
+            "default<min must be rejected"
         );
     }
 }

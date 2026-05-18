@@ -1446,6 +1446,28 @@ impl StateStore {
         .context("spawn_blocking count_active_leases")?
     }
 
+    /// #62 (Slice 4): does `job_id` currently hold an active (unreleased)
+    /// account lease? Read-only; the exact predicate the acquire tx's
+    /// "job has no other active lease" check uses.
+    pub async fn job_has_active_lease(&self, job_id: &str) -> Result<bool> {
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT lease_id FROM account_leases WHERE job_id=?1 AND released_at IS NULL LIMIT 1",
+                    [&job_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .context("job_has_active_lease query")?;
+            Ok(found.is_some())
+        })
+        .await
+        .context("spawn_blocking job_has_active_lease")?
+    }
+
     /// Stamp `accounts.last_selected_at` for `account_id` (the LRU input
     /// the pure selector reads). Strictly additive: ONLY `last_selected_at`
     /// is written — `updated_at` is intentionally left untouched so the
@@ -1617,6 +1639,53 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking get_selection")?
+    }
+
+    /// #62 (Slice 4): the most-recent `account_selections` row for `job_id`
+    /// (read-only). `None` when the job has no recorded selection.
+    pub async fn latest_selection_for_job(&self, job_id: &str) -> Result<Option<SelectionRow>> {
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<SelectionRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT selection_id, job_id, attempt_id, stage,
+                            policy_name, eligible_count, excluded_count,
+                            selected_account_id, selected_alias,
+                            selected_group, selected_rank, diversity_outcome,
+                            outcome_kind, no_selection_reason, detail_ref,
+                            created_at
+                     FROM account_selections WHERE job_id=?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [&job_id],
+                    |r| {
+                        Ok(SelectionRow {
+                            selection_id: r.get(0)?,
+                            job_id: r.get(1)?,
+                            attempt_id: r.get(2)?,
+                            stage: r.get(3)?,
+                            policy_name: r.get(4)?,
+                            eligible_count: r.get(5)?,
+                            excluded_count: r.get(6)?,
+                            selected_account_id: r.get::<_, Option<String>>(7)?,
+                            selected_alias: r.get::<_, Option<String>>(8)?,
+                            selected_group: r.get::<_, Option<String>>(9)?,
+                            selected_rank: r.get::<_, Option<i64>>(10)?,
+                            diversity_outcome: r.get(11)?,
+                            outcome_kind: r.get(12)?,
+                            no_selection_reason: r.get::<_, Option<String>>(13)?,
+                            detail_ref: r.get::<_, Option<String>>(14)?,
+                            created_at: r.get(15)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("latest_selection_for_job")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking latest_selection_for_job")?
     }
 
     /// Lazy eligibility query (D7): the most-recent non-cleared cooldown row
@@ -2388,5 +2457,178 @@ mod v3_tests {
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present after v6");
         }
+    }
+
+    // ── #62 (Slice 4) ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn job_has_active_lease_true_after_acquire_false_after_release() {
+        use crate::accounts::AccountSnapshotInput;
+        use crate::accounts::{AuditActorKind, LeaseAcquireOutcome, LeaseRequest, ReleaseReason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+
+        // Sync one account.
+        store
+            .sync_accounts(
+                &[AccountSnapshotInput {
+                    account_id: "acct-62a".to_string(),
+                    alias: "Alpha62".to_string(),
+                    group: "team-alpha".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:ACCT".to_string(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 2,
+                }],
+                AuditActorKind::Master,
+                "2026-05-19T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        // Claim the job.
+        store.claim_job(&row(700, "job-700")).await.unwrap();
+
+        // Before acquire: no active lease.
+        assert!(!store.job_has_active_lease("job-700").await.unwrap());
+
+        // Acquire a lease.
+        let outcome = store
+            .acquire_stage_attempt_lease(
+                &LeaseRequest {
+                    job_id: "job-700".to_string(),
+                    attempt_id: "job-700-att-1".to_string(),
+                    issue_number: 700,
+                    stage: "plan".to_string(),
+                    account_id: "acct-62a".to_string(),
+                },
+                "2026-05-19T00:01:00Z",
+                "2026-05-19T02:01:00Z",
+            )
+            .await
+            .unwrap();
+        let lease_id = match outcome {
+            LeaseAcquireOutcome::Acquired(a) => {
+                assert_eq!(a.account_id, "acct-62a");
+                a.lease_id
+            }
+            other => panic!("expected Acquired, got {other:?}"),
+        };
+
+        // After acquire: has active lease.
+        assert!(store.job_has_active_lease("job-700").await.unwrap());
+
+        // Unknown job: always false.
+        assert!(!store.job_has_active_lease("nope").await.unwrap());
+
+        // Release the lease.
+        store
+            .release_lease(
+                &lease_id,
+                ReleaseReason::Completed,
+                "2026-05-19T01:00:00Z",
+                None,
+            )
+            .await
+            .unwrap();
+
+        // After release: no active lease.
+        assert!(!store.job_has_active_lease("job-700").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn latest_selection_for_job_returns_most_recent() {
+        use crate::account_selector::SelectionRecordInput;
+        use crate::accounts::{AccountSnapshotInput, AuditActorKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+
+        // Sync one account and claim the job.
+        store
+            .sync_accounts(
+                &[AccountSnapshotInput {
+                    account_id: "acct-62b".to_string(),
+                    alias: "Beta62".to_string(),
+                    group: "team-beta".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:ACCT".to_string(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 2,
+                }],
+                AuditActorKind::Master,
+                "2026-05-19T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        store.claim_job(&row(701, "job-701")).await.unwrap();
+
+        // Record first selection (earlier, all_cooldown).
+        store
+            .record_selection(
+                &SelectionRecordInput {
+                    job_id: "job-701".to_string(),
+                    attempt_id: "job-701-att-1".to_string(),
+                    stage: "plan".to_string(),
+                    policy_name: "p-default".to_string(),
+                    eligible_count: 0,
+                    excluded_count: 1,
+                    selected_account_id: None,
+                    selected_alias: None,
+                    selected_group: None,
+                    selected_rank: None,
+                    diversity_outcome: "not_applicable".to_string(),
+                    outcome_kind: "all_cooldown".to_string(),
+                    no_selection_reason: Some("all_cooldown".to_string()),
+                },
+                "per-account-detail-early",
+                "2026-05-19T00:02:00Z",
+            )
+            .await
+            .unwrap();
+
+        // Record second selection (later, selected).
+        store
+            .record_selection(
+                &SelectionRecordInput {
+                    job_id: "job-701".to_string(),
+                    attempt_id: "job-701-att-1".to_string(),
+                    stage: "plan".to_string(),
+                    policy_name: "p-default".to_string(),
+                    eligible_count: 1,
+                    excluded_count: 0,
+                    selected_account_id: Some("acct-62b".to_string()),
+                    selected_alias: Some("Beta62".to_string()),
+                    selected_group: Some("team-beta".to_string()),
+                    selected_rank: Some(1),
+                    diversity_outcome: "not_applicable".to_string(),
+                    outcome_kind: "selected".to_string(),
+                    no_selection_reason: None,
+                },
+                "per-account-detail-late",
+                "2026-05-19T00:03:00Z",
+            )
+            .await
+            .unwrap();
+
+        // latest_selection_for_job returns the LATER row.
+        let latest = store
+            .latest_selection_for_job("job-701")
+            .await
+            .unwrap()
+            .expect("must have a row");
+        assert_eq!(latest.outcome_kind, "selected", "must return the later row");
+
+        // Unknown job: None.
+        assert!(store
+            .latest_selection_for_job("nope")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

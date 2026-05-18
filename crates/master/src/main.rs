@@ -1438,27 +1438,37 @@ fn run_execute_issue(
         let worktree = std::path::PathBuf::from(
             job.worktree_path.expect("checked Some above"),
         );
-        match overmind::plan_gate::run_execute_via_container(
+        let caps = overmind::execute_handoff::RetryCaps {
+            stage_max_attempts: cfg.retry_policy.stage_max_attempts,
+            job_max_attempts: cfg.retry_policy.job_max_attempts,
+        };
+        let cooldown_policy = overmind::token_classifier::CooldownPolicy {
+            default_seconds: cfg.token_cooldown.default_cooldown_seconds,
+            min_seconds: cfg.token_cooldown.min_cooldown_seconds,
+            max_seconds: cfg.token_cooldown.max_cooldown_seconds,
+        };
+        match overmind::plan_gate::run_execute_issue_with_handoff(
             issue_number,
             &worktree,
             &repo_slug,
             &default_branch,
             &store,
             &state,
+            caps,
+            cooldown_policy,
         )
         .await
         {
             Ok(outcome) => {
-                let reason = outcome
-                    .reason()
-                    .map(|r| format!(" ({r})"))
-                    .unwrap_or_default();
+                // #63/D14: the handoff path can return
+                // GateOutcome::Pending(ReasonCode::TestFailureNeedsProductDecision)
+                // purely as a non-Proceed CLI exit signal — surfacing that
+                // ReasonCode string here would mislead the operator (the
+                // real reason is the free-text Overmind Workpad). Drop the
+                // `outcome.reason()` interpolation entirely; the neutral
+                // Workpad pointer is the single operator-facing signal.
                 println!(
-                    "execute-issue {issue_number}: {}{reason} (lane worktree; see Overmind Workpad)",
-                    // Proceed prints "planning" via workpad_state() — but
-                    // run_execute_stage transitioned the Workpad to
-                    // `executing`; print the execute-accurate label so
-                    // the CLI line is not misleading.
+                    "execute-issue {issue_number}: {} (lane worktree; see Overmind Workpad)",
                     match outcome {
                         overmind::plan_gate::GateOutcome::Proceed => "executing",
                         _ => outcome.workpad_state(),

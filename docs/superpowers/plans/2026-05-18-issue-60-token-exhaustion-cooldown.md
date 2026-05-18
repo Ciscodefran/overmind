@@ -1192,6 +1192,16 @@ Task-7 Step-3 was descriptive (not a verbatim code block), so these are code fix
 
 **Synced by:** implementer commits `c2678c5` (Task 7) + `5b24e88` (the I-1/M-1/M-2/M-4 fixes) + the plan-sync commit recorded alongside this review.
 
+### D3 (Task 9) — `grep -vE` invert-filter exits 1 under `set -Eeuo pipefail`
+
+**Symptom:** the slice60_e2e accounts.rs freeze check ends in `… | grep -vE '<allowed-additions>'`; when ALL lines are filtered (the expected pass case — only the allowed additive lines exist) `grep -v` exits 1, which `set -Eeuo pipefail` treats as fatal, aborting the e2e on success.
+
+**Root cause:** `grep -v` exits 1 on "no lines selected"; under `pipefail` that aborts. (Plan Task-9 Step-1 is descriptive bash, not a verbatim block — this is a bash-idiom fix within the task, recorded for the audit trail.)
+
+**Correction:** append `|| true` to that pipeline — empty output = zero unexpected additions = pass; assertion semantics identical. e2e tail `[slice60_e2e] ALL OK`; no plan logic changed.
+
+**Synced by:** implementer Task-9 commit `353f081`.
+
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 
 ---

@@ -438,9 +438,7 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
     {
         let rp = &cfg.retry_policy;
         if rp.stage_max_attempts == 0 || rp.job_max_attempts == 0 {
-            return Err(to_err(
-                "retry_policy.* attempts must be >= 1".to_string(),
-            ));
+            return Err(to_err("retry_policy.* attempts must be >= 1".to_string()));
         }
         if rp.stage_max_attempts > rp.job_max_attempts {
             return Err(to_err(format!(
@@ -1362,6 +1360,9 @@ workers:
         let p = dir.path().join("c.yaml");
         std::fs::write(&p, bad).unwrap();
         let err = super::load_from_path(&p).expect_err("stage>job must reject");
-        assert!(format!("{err}").contains("retry_policy.stage_max_attempts"), "{err}");
+        assert!(
+            format!("{err}").contains("retry_policy.stage_max_attempts"),
+            "{err}"
+        );
     }
 }

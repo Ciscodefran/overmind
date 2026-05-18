@@ -1555,11 +1555,21 @@ pub async fn reroute_or_pend(
         .ok()
         .and_then(|t| crate::stage::parse_stage_output(&t).ok());
     let log = std::fs::read_to_string(
-        worktree_path.join(".overmind").join("logs").join("execute.log"),
+        worktree_path
+            .join(".overmind")
+            .join("logs")
+            .join("execute.log"),
     )
     .unwrap_or_default();
-    let stderr_tail: String = log.lines().rev().take(40).collect::<Vec<_>>()
-        .into_iter().rev().collect::<Vec<_>>().join("\n");
+    let stderr_tail: String = log
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let latest_sel = state.latest_selection_for_job(&job.job_id).await?;
     let exhausted_alias = latest_sel
@@ -1584,13 +1594,10 @@ pub async fn reroute_or_pend(
     }
 
     let provider = "execute";
-    let err_msg = parsed.as_ref().and_then(|o| o.error.as_ref().map(|e| e.message.clone()));
-    let ci = eh::project_classifier_input(
-        provider,
-        err_msg.as_deref(),
-        "",
-        &stderr_tail,
-    );
+    let err_msg = parsed
+        .as_ref()
+        .and_then(|o| o.error.as_ref().map(|e| e.message.clone()));
+    let ci = eh::project_classifier_input(provider, err_msg.as_deref(), "", &stderr_tail);
     let classification = crate::token_classifier::classify_token_exhaustion(&ci);
     let is_exhaustion = classification.may_auto_cooldown();
     let now = crate::protocol::now_rfc3339();
@@ -1604,19 +1611,21 @@ pub async fn reroute_or_pend(
     );
     let (cl_reason, cl_conf, cl_source) = match &classification {
         crate::token_classifier::Classification::ExhaustedParsed {
-            reason, confidence, source, ..
+            reason,
+            confidence,
+            source,
+            ..
         } => (reason.as_str(), confidence.as_str(), source.as_str()),
         crate::token_classifier::Classification::ExhaustedFallback {
-            reason, confidence, source,
+            reason,
+            confidence,
+            source,
         } => (reason.as_str(), confidence.as_str(), source.as_str()),
         _ => ("unknown", "low", "none"),
     };
-    let resolved = crate::token_classifier::resolve_cooldown_until(
-        &classification,
-        &cooldown_policy,
-        &now,
-    )
-    .map_err(|e| anyhow::anyhow!("resolve_cooldown_until: {e}"))?;
+    let resolved =
+        crate::token_classifier::resolve_cooldown_until(&classification, &cooldown_policy, &now)
+            .map_err(|e| anyhow::anyhow!("resolve_cooldown_until: {e}"))?;
     if let Some(exhausted_id) = exhausted_account_id.as_deref() {
         let rec = crate::token_classifier::CooldownRecordInput {
             account_id: exhausted_id.to_string(),
@@ -1644,18 +1653,16 @@ pub async fn reroute_or_pend(
         commits: branch_local_commits(worktree_path),
     };
     let safety = eh::classify_handoff_safety(&git_facts, &ctx);
-    let safe_handoff =
-        matches!(safety, eh::HandoffSafety::Clean | eh::HandoffSafety::DirtyRecoverable);
-    let stage_attempts =
-        state.count_stage_attempts(&job.job_id, "execute").await?.max(0) as u32;
-    let job_attempts = state.count_job_attempts(&job.job_id).await?.max(0) as u32;
-    let decision = eh::decide_retry(
-        stage_attempts,
-        job_attempts,
-        &caps,
-        safe_handoff,
-        false,
+    let safe_handoff = matches!(
+        safety,
+        eh::HandoffSafety::Clean | eh::HandoffSafety::DirtyRecoverable
     );
+    let stage_attempts = state
+        .count_stage_attempts(&job.job_id, "execute")
+        .await?
+        .max(0) as u32;
+    let job_attempts = state.count_job_attempts(&job.job_id).await?.max(0) as u32;
+    let decision = eh::decide_retry(stage_attempts, job_attempts, &caps, safe_handoff, false);
     let classifier_summary = format!("{classification:?}");
     let manifest_rel = format!(".overmind/handoff/execute-{from_sa}.json");
 
@@ -1691,8 +1698,7 @@ pub async fn reroute_or_pend(
         let manifest_path = handoff_dir.join(format!("execute-{from_sa}.json"));
         std::fs::write(
             &manifest_path,
-            serde_json::to_string_pretty(&manifest)
-                .context("serialize handoff manifest")?,
+            serde_json::to_string_pretty(&manifest).context("serialize handoff manifest")?,
         )
         .with_context(|| format!("writing {}", manifest_path.display()))?;
         Ok(())
@@ -1840,9 +1846,7 @@ pub async fn reroute_or_pend(
             };
             let policy = crate::account_selector::AccountPolicy::default();
             match crate::account_selector::select_account(&candidates, &policy, &sel_ctx) {
-                crate::account_selector::SelectionOutcome::Selected {
-                    account_id, ..
-                } => {
+                crate::account_selector::SelectionOutcome::Selected { account_id, .. } => {
                     let expires_at = {
                         let base = chrono::DateTime::parse_from_rfc3339(&now)
                             .context("parse now for expires_at")?;
@@ -1892,9 +1896,17 @@ pub async fn reroute_or_pend(
                         }
                         _ => {
                             fallback_pending(
-                                store, state, &job, issue_number, &from_sa,
-                                safety, &manifest_rel, &raw_evidence,
-                                &decision.detail, &now, &write_manifest,
+                                store,
+                                state,
+                                &job,
+                                issue_number,
+                                &from_sa,
+                                safety,
+                                &manifest_rel,
+                                &raw_evidence,
+                                &decision.detail,
+                                &now,
+                                &write_manifest,
                             )
                             .await
                         }
@@ -1902,9 +1914,17 @@ pub async fn reroute_or_pend(
                 }
                 _ => {
                     fallback_pending(
-                        store, state, &job, issue_number, &from_sa,
-                        safety, &manifest_rel, &raw_evidence,
-                        &decision.detail, &now, &write_manifest,
+                        store,
+                        state,
+                        &job,
+                        issue_number,
+                        &from_sa,
+                        safety,
+                        &manifest_rel,
+                        &raw_evidence,
+                        &decision.detail,
+                        &now,
+                        &write_manifest,
                     )
                     .await
                 }
@@ -2007,9 +2027,7 @@ fn git_worktree_facts(wt: &Path) -> crate::execute_handoff::GitWorktreeFacts {
 /// keys) — falling back to `next_action` for `next_step`. Pure read of
 /// already-parsed JSON; the values are UNTRUSTED (sanitized by
 /// `compose_manifest`).
-fn stage_progress(
-    parsed: Option<&crate::stage::StageOutput>,
-) -> (Option<String>, Option<String>) {
+fn stage_progress(parsed: Option<&crate::stage::StageOutput>) -> (Option<String>, Option<String>) {
     let Some(o) = parsed else { return (None, None) };
     let last = o
         .workpad_update
@@ -2036,7 +2054,12 @@ fn plan_spec_files(wt: &Path) -> Vec<String> {
     std::process::Command::new("git")
         .args(["-C"])
         .arg(wt)
-        .args(["ls-files", "--", "docs/superpowers/plans", "docs/superpowers/specs"])
+        .args([
+            "ls-files",
+            "--",
+            "docs/superpowers/plans",
+            "docs/superpowers/specs",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())

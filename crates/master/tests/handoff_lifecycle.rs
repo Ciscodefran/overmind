@@ -6,12 +6,10 @@
 //! partial_execute_needs_handoff (AC4); retry cap → pending
 //! retry_limit_needs_operator_review (AC6); schema is v7.
 
-use std::io::Write;
-
 use overmind::accounts::{AccountSnapshotInput, AuditActorKind, LeaseRequest};
 use overmind::execute_handoff::{
-    classify_handoff_safety, compose_manifest, decide_retry, GitWorktreeFacts,
-    HandoffSafety, ManifestContext, RetryCaps, RetryDecisionKind,
+    classify_handoff_safety, compose_manifest, decide_retry, GitWorktreeFacts, HandoffSafety,
+    ManifestContext, RetryCaps, RetryDecisionKind,
 };
 use overmind::plan_gate::{reroute_or_pend, GateOutcome};
 use overmind::state::{JobRow, StateStore};
@@ -40,10 +38,7 @@ impl FakeWp {
 }
 #[async_trait::async_trait]
 impl overmind::workpad::WorkpadStore for FakeWp {
-    async fn find(
-        &self,
-        issue: u64,
-    ) -> anyhow::Result<Option<overmind::workpad::WorkpadComment>> {
+    async fn find(&self, issue: u64) -> anyhow::Result<Option<overmind::workpad::WorkpadComment>> {
         Ok(self.0.lock().unwrap().get(&issue).cloned())
     }
     async fn create(
@@ -62,12 +57,7 @@ impl overmind::workpad::WorkpadStore for FakeWp {
         self.0.lock().unwrap().insert(issue, c.clone());
         Ok(c)
     }
-    async fn update(
-        &self,
-        issue: u64,
-        comment_id: &str,
-        body: &str,
-    ) -> anyhow::Result<()> {
+    async fn update(&self, issue: u64, comment_id: &str, body: &str) -> anyhow::Result<()> {
         let mut g = self.0.lock().unwrap();
         let c = g
             .get_mut(&issue)
@@ -153,9 +143,16 @@ fn mk_worktree(exhaustion: bool, dirty: bool, next_step: bool) -> tempfile::Temp
     let p = d.path();
     let run = |args: &[&str]| {
         let st = std::process::Command::new("git")
-            .args(["-C"]).arg(p).args(args)
-            .output().expect("git");
-        assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+            .args(["-C"])
+            .arg(p)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            st.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
     };
     run(&["init", "-q"]);
     run(&["config", "user.email", "t@t"]);
@@ -235,23 +232,50 @@ async fn seed_failed_attempt_on_a(store: &StateStore, job: &JobRow) {
 #[test]
 fn pure_leaf_safety_manifest_and_retry_compose() {
     // AC1/AC2/AC5/AC6 pure-leaf coverage (no DB) — fast determinism.
-    let git = GitWorktreeFacts { dirty: true, changed_files: vec!["a".into()], diff_captured: true };
+    let git = GitWorktreeFacts {
+        dirty: true,
+        changed_files: vec!["a".into()],
+        diff_captured: true,
+    };
     let ctx = ManifestContext {
         last_completed_step: Some("did x".into()),
         next_step: Some("do y".into()),
         plan_spec_files: vec!["docs/superpowers/plans/p.md".into()],
         commits: vec!["abc1234".into()],
     };
-    assert_eq!(classify_handoff_safety(&git, &ctx), HandoffSafety::DirtyRecoverable);
-    let m = compose_manifest("sa1","j1",63,"AcctA","g1",&git,&ctx,HandoffSafety::DirtyRecoverable,Some("handoff-sa1.txt"),"rate_limited");
+    assert_eq!(
+        classify_handoff_safety(&git, &ctx),
+        HandoffSafety::DirtyRecoverable
+    );
+    let m = compose_manifest(
+        "sa1",
+        "j1",
+        63,
+        "AcctA",
+        "g1",
+        &git,
+        &ctx,
+        HandoffSafety::DirtyRecoverable,
+        Some("handoff-sa1.txt"),
+        "rate_limited",
+    );
     let j = serde_json::to_string(&m).unwrap();
     assert!(j.contains("\"handoff_safety\":\"dirty_recoverable\""));
     assert!(j.contains("\"restricted_evidence_ref\":\"handoff-sa1.txt\""));
     assert!(!j.contains("account_id"));
-    let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
-    assert_eq!(decide_retry(3,3,&caps,true,false).kind, RetryDecisionKind::PendingRetryLimit);
+    let caps = RetryCaps {
+        stage_max_attempts: 3,
+        job_max_attempts: 6,
+    };
+    assert_eq!(
+        decide_retry(3, 3, &caps, true, false).kind,
+        RetryDecisionKind::PendingRetryLimit
+    );
     // MINOR-4: !safe_handoff is the DISTINCT PendingNeedsHandoff kind.
-    assert_eq!(decide_retry(0,0,&caps,false,false).kind, RetryDecisionKind::PendingNeedsHandoff);
+    assert_eq!(
+        decide_retry(0, 0, &caps, false, false).kind,
+        RetryDecisionKind::PendingNeedsHandoff
+    );
 }
 
 #[tokio::test]
@@ -263,7 +287,11 @@ async fn token_exhaustion_safe_handoff_reroutes_to_different_account() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
-        .sync_accounts(&[acct("acct-a", "g-a"), acct("acct-b", "g-b")], AuditActorKind::Master, NOW)
+        .sync_accounts(
+            &[acct("acct-a", "g-a"), acct("acct-b", "g-b")],
+            AuditActorKind::Master,
+            NOW,
+        )
         .await
         .unwrap();
     let wt = mk_worktree(true, true, true);
@@ -272,7 +300,10 @@ async fn token_exhaustion_safe_handoff_reroutes_to_different_account() {
     seed_failed_attempt_on_a(&store, &job).await;
     let wp = FakeWp::new();
     wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
-    let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
+    let caps = RetryCaps {
+        stage_max_attempts: 3,
+        job_max_attempts: 6,
+    };
     let out = reroute_or_pend(
         63,
         wt.path(),
@@ -284,40 +315,68 @@ async fn token_exhaustion_safe_handoff_reroutes_to_different_account() {
     )
     .await
     .unwrap();
-    assert!(matches!(out, GateOutcome::Proceed), "safe handoff reroutes: {out:?}");
+    assert!(
+        matches!(out, GateOutcome::Proceed),
+        "safe handoff reroutes: {out:?}"
+    );
     // AC1/MAJOR-1: the manifest file exists with the required keys, a
     // POPULATED (non-null) restricted_evidence_ref pointing at the 0600
     // file basename, + NO raw acct id / provider blob.
     let mp = wt.path().join(".overmind/handoff");
-    let files: Vec<_> = std::fs::read_dir(&mp).unwrap().filter_map(|e| e.ok()).collect();
+    let files: Vec<_> = std::fs::read_dir(&mp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
     assert_eq!(files.len(), 1, "one manifest written");
     let body = std::fs::read_to_string(files[0].path()).unwrap();
     let mj: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(body.contains("\"handoff_safety\""));
     assert!(body.contains("\"stage\": \"execute\""));
-    let rref = mj["restricted_evidence_ref"].as_str()
+    let rref = mj["restricted_evidence_ref"]
+        .as_str()
         .expect("restricted_evidence_ref populated (MAJOR-1, never null)");
-    assert!(rref.starts_with("handoff-") && rref.ends_with(".txt"), "ref={rref}");
+    assert!(
+        rref.starts_with("handoff-") && rref.ends_with(".txt"),
+        "ref={rref}"
+    );
     // the ref points at an actual 0600 restricted file basename.
     let restricted = dir.path().join("restricted").join(rref);
-    assert!(restricted.is_file(), "0600 restricted file exists: {restricted:?}");
-    assert!(!body.contains("acct-a\""), "no raw account_id in manifest: {body}");
-    assert!(!body.contains("exceeded your current quota"), "no raw provider blob: {body}");
+    assert!(
+        restricted.is_file(),
+        "0600 restricted file exists: {restricted:?}"
+    );
+    assert!(
+        !body.contains("acct-a\""),
+        "no raw account_id in manifest: {body}"
+    );
+    assert!(
+        !body.contains("exceeded your current quota"),
+        "no raw provider blob: {body}"
+    );
     // AC5: a NEW stage_attempt linked retry-of the failed one.
     let db = dir.path().join("state.db");
     assert_eq!(count(&db, "SELECT count(*) FROM stage_attempts"), 2);
     assert_eq!(
-        count(&db, "SELECT count(*) FROM stage_attempts WHERE retry_of_stage_attempt_id IS NOT NULL"),
+        count(
+            &db,
+            "SELECT count(*) FROM stage_attempts WHERE retry_of_stage_attempt_id IS NOT NULL"
+        ),
         1
     );
     // CRIT-1: the rerouted lease is on acct-b (≠ the exhausted acct-a),
     // GUARANTEED by the cooldown hard-filter, NOT soft diversity.
     assert_eq!(
-        count(&db, "SELECT count(*) FROM account_leases WHERE account_id='acct-b' AND released_at IS NULL"),
+        count(
+            &db,
+            "SELECT count(*) FROM account_leases WHERE account_id='acct-b' AND released_at IS NULL"
+        ),
         1
     );
     assert_eq!(
-        count(&db, "SELECT count(*) FROM account_leases WHERE account_id='acct-a' AND released_at IS NULL"),
+        count(
+            &db,
+            "SELECT count(*) FROM account_leases WHERE account_id='acct-a' AND released_at IS NULL"
+        ),
         0,
         "the exhausted account must NOT hold an active lease after reroute"
     );
@@ -335,22 +394,47 @@ async fn token_exhaustion_safe_handoff_reroutes_to_different_account() {
         1
     );
     // a handoff_events row with decision='retry'
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_events WHERE decision='retry'"), 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM handoff_events WHERE decision='retry'"
+        ),
+        1
+    );
 
     // MINOR-1: a SECOND invocation over the SAME failed attempt is a
     // no-op (idempotency guard keyed on from_stage_attempt_id) — no
     // extra stage_attempt / lease / handoff_events / cooldown rows.
     let out2 = reroute_or_pend(
-        63, wt.path(), &wp, &store, caps, COOLDOWN_POLICY,
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
         GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
     )
     .await
     .unwrap();
-    assert!(matches!(out2, GateOutcome::Failed(_)), "2nd call short-circuits: {out2:?}");
-    assert_eq!(count(&db, "SELECT count(*) FROM stage_attempts"), 2, "no extra attempt");
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_events"), 1, "no extra handoff row");
+    assert!(
+        matches!(out2, GateOutcome::Failed(_)),
+        "2nd call short-circuits: {out2:?}"
+    );
     assert_eq!(
-        count(&db, "SELECT count(*) FROM account_cooldowns WHERE account_id='acct-a'"),
+        count(&db, "SELECT count(*) FROM stage_attempts"),
+        2,
+        "no extra attempt"
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM handoff_events"),
+        1,
+        "no extra handoff row"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM account_cooldowns WHERE account_id='acct-a'"
+        ),
         1,
         "no double cooldown on re-invocation"
     );
@@ -363,7 +447,11 @@ async fn plain_test_failure_returns_original_failed_with_no_manifest() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
-        .sync_accounts(&[acct("acct-a", "g-a"), acct("acct-b", "g-b")], AuditActorKind::Master, NOW)
+        .sync_accounts(
+            &[acct("acct-a", "g-a"), acct("acct-b", "g-b")],
+            AuditActorKind::Master,
+            NOW,
+        )
         .await
         .unwrap();
     let wt = mk_worktree(false, true, true); // exhaustion=false
@@ -372,21 +460,43 @@ async fn plain_test_failure_returns_original_failed_with_no_manifest() {
     seed_failed_attempt_on_a(&store, &job).await;
     let wp = FakeWp::new();
     wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
-    let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
+    let caps = RetryCaps {
+        stage_max_attempts: 3,
+        job_max_attempts: 6,
+    };
     let out = reroute_or_pend(
-        63, wt.path(), &wp, &store, caps, COOLDOWN_POLICY,
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
         GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
     )
     .await
     .unwrap();
     assert!(
-        matches!(out, GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput)),
+        matches!(
+            out,
+            GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput)
+        ),
         "non-exhaustion returns the ORIGINAL Failed unchanged: {out:?}"
     );
-    assert!(!wt.path().join(".overmind/handoff").exists(), "no manifest dir for a plain test failure");
+    assert!(
+        !wt.path().join(".overmind/handoff").exists(),
+        "no manifest dir for a plain test failure"
+    );
     let db = dir.path().join("state.db");
-    assert_eq!(count(&db, "SELECT count(*) FROM handoff_events"), 0, "no handoff_events row");
-    assert_eq!(count(&db, "SELECT count(*) FROM account_cooldowns"), 0, "no cooldown for a plain failure");
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM handoff_events"),
+        0,
+        "no handoff_events row"
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM account_cooldowns"),
+        0,
+        "no cooldown for a plain failure"
+    );
 }
 
 #[tokio::test]
@@ -404,9 +514,17 @@ async fn ambiguous_handoff_sets_pending_partial_execute_needs_handoff() {
     seed_failed_attempt_on_a(&store, &job).await;
     let wp = FakeWp::new();
     wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
-    let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
+    let caps = RetryCaps {
+        stage_max_attempts: 3,
+        job_max_attempts: 6,
+    };
     let out = reroute_or_pend(
-        63, wt.path(), &wp, &store, caps, COOLDOWN_POLICY,
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
         GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
     )
     .await
@@ -414,10 +532,16 @@ async fn ambiguous_handoff_sets_pending_partial_execute_needs_handoff() {
     assert!(matches!(out, GateOutcome::Pending(_)));
     let body = wp.find(63).await.unwrap().unwrap().body;
     assert!(body.contains("partial_execute_needs_handoff"), "{body}");
-    assert!(!body.contains("exceeded your current quota"), "sanitized: {body}");
+    assert!(
+        !body.contains("exceeded your current quota"),
+        "sanitized: {body}"
+    );
     let db = dir.path().join("state.db");
     assert_eq!(
-        count(&db, "SELECT count(*) FROM handoff_events WHERE decision='partial_execute_needs_handoff'"),
+        count(
+            &db,
+            "SELECT count(*) FROM handoff_events WHERE decision='partial_execute_needs_handoff'"
+        ),
         1
     );
 }
@@ -433,7 +557,11 @@ async fn job_cap_independently_pends_retry_limit() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
-        .sync_accounts(&[acct("acct-a", "g-a"), acct("acct-b", "g-b")], AuditActorKind::Master, NOW)
+        .sync_accounts(
+            &[acct("acct-a", "g-a"), acct("acct-b", "g-b")],
+            AuditActorKind::Master,
+            NOW,
+        )
         .await
         .unwrap();
     let wt = mk_worktree(true, true, true);
@@ -449,10 +577,20 @@ async fn job_cap_independently_pends_retry_limit() {
             stage: "verify".to_string(),
             account_id: "acct-a".to_string(),
         };
-        if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) =
-            store.acquire_stage_attempt_lease(&req, NOW, "2026-05-19T01:00:00.000Z").await.unwrap()
+        if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) = store
+            .acquire_stage_attempt_lease(&req, NOW, "2026-05-19T01:00:00.000Z")
+            .await
+            .unwrap()
         {
-            store.release_lease(&a.lease_id, overmind::accounts::ReleaseReason::TokenExhausted, NOW, None).await.unwrap();
+            store
+                .release_lease(
+                    &a.lease_id,
+                    overmind::accounts::ReleaseReason::TokenExhausted,
+                    NOW,
+                    None,
+                )
+                .await
+                .unwrap();
         }
     }
     // 1 prior 'execute' attempt + the failed one (seed below) ⇒ stage
@@ -464,26 +602,47 @@ async fn job_cap_independently_pends_retry_limit() {
         stage: "execute".to_string(),
         account_id: "acct-a".to_string(),
     };
-    if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) =
-        store.acquire_stage_attempt_lease(&rq, NOW, "2026-05-19T01:00:00.000Z").await.unwrap()
+    if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) = store
+        .acquire_stage_attempt_lease(&rq, NOW, "2026-05-19T01:00:00.000Z")
+        .await
+        .unwrap()
     {
-        store.release_lease(&a.lease_id, overmind::accounts::ReleaseReason::TokenExhausted, NOW, None).await.unwrap();
+        store
+            .release_lease(
+                &a.lease_id,
+                overmind::accounts::ReleaseReason::TokenExhausted,
+                NOW,
+                None,
+            )
+            .await
+            .unwrap();
     }
     seed_failed_attempt_on_a(&store, &job).await; // execute attempt #2
     let wp = FakeWp::new();
     wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
     // stage cap 5 (NOT hit: execute count = 2), job cap 6 (HIT: 4 verify
     // + 2 execute = 6).
-    let caps = RetryCaps { stage_max_attempts: 5, job_max_attempts: 6 };
+    let caps = RetryCaps {
+        stage_max_attempts: 5,
+        job_max_attempts: 6,
+    };
     let out = reroute_or_pend(
-        63, wt.path(), &wp, &store, caps, COOLDOWN_POLICY,
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
         GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
     )
     .await
     .unwrap();
     assert!(matches!(out, GateOutcome::Pending(_)));
     let body = wp.find(63).await.unwrap().unwrap().body;
-    assert!(body.contains("retry_limit_needs_operator_review"), "JOB cap hit independently: {body}");
+    assert!(
+        body.contains("retry_limit_needs_operator_review"),
+        "JOB cap hit independently: {body}"
+    );
     let db = dir.path().join("state.db");
     assert_eq!(
         count(&db, "SELECT count(*) FROM handoff_events WHERE decision='retry_limit_needs_operator_review'"),
@@ -496,7 +655,11 @@ async fn retry_cap_sets_pending_retry_limit_needs_operator_review() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
-        .sync_accounts(&[acct("acct-a", "g-a"), acct("acct-b", "g-b")], AuditActorKind::Master, NOW)
+        .sync_accounts(
+            &[acct("acct-a", "g-a"), acct("acct-b", "g-b")],
+            AuditActorKind::Master,
+            NOW,
+        )
         .await
         .unwrap();
     let wt = mk_worktree(true, true, true);
@@ -512,18 +675,36 @@ async fn retry_cap_sets_pending_retry_limit_needs_operator_review() {
             stage: "execute".to_string(),
             account_id: "acct-a".to_string(),
         };
-        if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) =
-            store.acquire_stage_attempt_lease(&req, NOW, "2026-05-19T01:00:00.000Z").await.unwrap()
+        if let overmind::accounts::LeaseAcquireOutcome::Acquired(a) = store
+            .acquire_stage_attempt_lease(&req, NOW, "2026-05-19T01:00:00.000Z")
+            .await
+            .unwrap()
         {
-            store.release_lease(&a.lease_id, overmind::accounts::ReleaseReason::TokenExhausted, NOW, None).await.unwrap();
+            store
+                .release_lease(
+                    &a.lease_id,
+                    overmind::accounts::ReleaseReason::TokenExhausted,
+                    NOW,
+                    None,
+                )
+                .await
+                .unwrap();
         }
     }
     seed_failed_attempt_on_a(&store, &job).await; // execute attempt #3
     let wp = FakeWp::new();
     wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
-    let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
+    let caps = RetryCaps {
+        stage_max_attempts: 3,
+        job_max_attempts: 6,
+    };
     let out = reroute_or_pend(
-        63, wt.path(), &wp, &store, caps, COOLDOWN_POLICY,
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
         GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
     )
     .await
@@ -545,7 +726,10 @@ async fn retry_cap_sets_pending_retry_limit_needs_operator_review() {
         1
     );
     // schema is v7.
-    assert_eq!(count(&db, "SELECT COALESCE(MAX(version),0) FROM schema_version"), 7);
+    assert_eq!(
+        count(&db, "SELECT COALESCE(MAX(version),0) FROM schema_version"),
+        7
+    );
 }
 
 #[test]
@@ -559,9 +743,8 @@ fn handoff_pending_cli_line_has_no_misleading_reason_code() {
     // The CLI line format string is `"{} (lane worktree; ...)"` with NO
     // `{reason}` placeholder (Task 7 Step 2b), so the rendered line
     // cannot contain the code. This pins the regression.
-    let pending = GateOutcome::Pending(
-        overmind::stage::ReasonCode::TestFailureNeedsProductDecision,
-    );
+    let pending =
+        GateOutcome::Pending(overmind::stage::ReasonCode::TestFailureNeedsProductDecision);
     assert_eq!(
         pending.reason(),
         Some("test_failure_needs_product_decision"),

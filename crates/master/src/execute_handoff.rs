@@ -85,10 +85,7 @@ pub struct ManifestContext {
 /// - `Ambiguous`: everything else (dirty with no next_step, no
 ///   changed-files capture, or no diff capture; OR clean with no
 ///   next_step — cannot safely resume without a next step).
-pub fn classify_handoff_safety(
-    git: &GitWorktreeFacts,
-    ctx: &ManifestContext,
-) -> HandoffSafety {
+pub fn classify_handoff_safety(git: &GitWorktreeFacts, ctx: &ManifestContext) -> HandoffSafety {
     let has_next = ctx
         .next_step
         .as_deref()
@@ -187,9 +184,7 @@ pub fn compose_manifest(
             .and_then(|s| crate::accounts::sanitize_detail(Some(s))),
         handoff_safety: safety.as_str().to_string(),
         restricted_evidence_ref: restricted_evidence_ref.map(|s| s.to_string()),
-        classifier_summary: crate::token_classifier::bounded_master_detail(
-            classifier_summary_raw,
-        ),
+        classifier_summary: crate::token_classifier::bounded_master_detail(classifier_summary_raw),
     }
 }
 
@@ -330,7 +325,11 @@ mod execute_handoff_tests {
 
     #[test]
     fn clean_when_not_dirty_and_next_step_present() {
-        let git = GitWorktreeFacts { dirty: false, changed_files: vec![], diff_captured: false };
+        let git = GitWorktreeFacts {
+            dirty: false,
+            changed_files: vec![],
+            diff_captured: false,
+        };
         let ctx = ManifestContext {
             last_completed_step: Some("step 3".into()),
             next_step: Some("run cargo test".into()),
@@ -367,18 +366,53 @@ mod execute_handoff_tests {
             diff_captured: true,
         };
         // missing next_step
-        let c1 = ManifestContext { last_completed_step: None, next_step: None, plan_spec_files: vec![], commits: vec![] };
-        assert_eq!(classify_handoff_safety(&base_git, &c1), HandoffSafety::Ambiguous);
+        let c1 = ManifestContext {
+            last_completed_step: None,
+            next_step: None,
+            plan_spec_files: vec![],
+            commits: vec![],
+        };
+        assert_eq!(
+            classify_handoff_safety(&base_git, &c1),
+            HandoffSafety::Ambiguous
+        );
         // empty next_step is treated as absent
-        let c2 = ManifestContext { last_completed_step: None, next_step: Some("   ".into()), plan_spec_files: vec![], commits: vec![] };
-        assert_eq!(classify_handoff_safety(&base_git, &c2), HandoffSafety::Ambiguous);
+        let c2 = ManifestContext {
+            last_completed_step: None,
+            next_step: Some("   ".into()),
+            plan_spec_files: vec![],
+            commits: vec![],
+        };
+        assert_eq!(
+            classify_handoff_safety(&base_git, &c2),
+            HandoffSafety::Ambiguous
+        );
         // dirty, next_step present, but no diff captured
-        let no_diff = GitWorktreeFacts { dirty: true, changed_files: vec!["x".into()], diff_captured: false };
-        let c3 = ManifestContext { last_completed_step: None, next_step: Some("go".into()), plan_spec_files: vec![], commits: vec![] };
-        assert_eq!(classify_handoff_safety(&no_diff, &c3), HandoffSafety::Ambiguous);
+        let no_diff = GitWorktreeFacts {
+            dirty: true,
+            changed_files: vec!["x".into()],
+            diff_captured: false,
+        };
+        let c3 = ManifestContext {
+            last_completed_step: None,
+            next_step: Some("go".into()),
+            plan_spec_files: vec![],
+            commits: vec![],
+        };
+        assert_eq!(
+            classify_handoff_safety(&no_diff, &c3),
+            HandoffSafety::Ambiguous
+        );
         // clean but no next_step -> ambiguous (cannot resume blind)
-        let clean = GitWorktreeFacts { dirty: false, changed_files: vec![], diff_captured: false };
-        assert_eq!(classify_handoff_safety(&clean, &c1), HandoffSafety::Ambiguous);
+        let clean = GitWorktreeFacts {
+            dirty: false,
+            changed_files: vec![],
+            diff_captured: false,
+        };
+        assert_eq!(
+            classify_handoff_safety(&clean, &c1),
+            HandoffSafety::Ambiguous
+        );
     }
 
     #[test]
@@ -395,8 +429,14 @@ mod execute_handoff_tests {
             commits: vec!["abc1234".into(), "def5678".into()],
         };
         let m = compose_manifest(
-            "sa-1", "job-1", 63, "Pool63A", "team-63a",
-            &git, &ctx, HandoffSafety::DirtyRecoverable,
+            "sa-1",
+            "job-1",
+            63,
+            "Pool63A",
+            "team-63a",
+            &git,
+            &ctx,
+            HandoffSafety::DirtyRecoverable,
             Some("handoff-sa-1.txt"),
             "rate_limited high structured_code",
         );
@@ -406,20 +446,32 @@ mod execute_handoff_tests {
         assert_eq!(m.changed_files, vec!["src/a.rs", "src/b.rs"]);
         assert_eq!(m.commits, vec!["abc1234", "def5678"]);
         assert_eq!(m.plan_spec_files, vec!["docs/plan.md"]);
-        assert_eq!(m.restricted_evidence_ref.as_deref(), Some("handoff-sa-1.txt"));
+        assert_eq!(
+            m.restricted_evidence_ref.as_deref(),
+            Some("handoff-sa-1.txt")
+        );
         // untrusted last_completed_step with a credential shape is redacted
         assert_eq!(m.last_completed_step.as_deref(), Some("[redacted]"));
         assert_eq!(m.next_step.as_deref(), Some("finish module b"));
         // serializes to JSON with NO raw account_id key and NO raw provider blob
         let j = serde_json::to_string(&m).unwrap();
         assert!(j.contains("\"handoff_safety\":\"dirty_recoverable\""));
-        assert!(!j.contains("ghp_0123456789abcdef"), "raw secret must not survive: {j}");
-        assert!(!j.contains("account_id"), "raw account_id key must not appear: {j}");
+        assert!(
+            !j.contains("ghp_0123456789abcdef"),
+            "raw secret must not survive: {j}"
+        );
+        assert!(
+            !j.contains("account_id"),
+            "raw account_id key must not appear: {j}"
+        );
     }
 
     #[test]
     fn decide_retry_caps_and_integrity_paths() {
-        let caps = RetryCaps { stage_max_attempts: 3, job_max_attempts: 6 };
+        let caps = RetryCaps {
+            stage_max_attempts: 3,
+            job_max_attempts: 6,
+        };
         // within caps, safe handoff -> Retry
         let d = decide_retry(1, 2, &caps, true, false);
         assert_eq!(d.kind, RetryDecisionKind::Retry);
@@ -458,7 +510,10 @@ mod execute_handoff_tests {
         assert!(ci.stderr_tail.contains("exceeded your current quota"));
         match crate::token_classifier::classify_token_exhaustion(&ci) {
             crate::token_classifier::Classification::ExhaustedFallback { reason, .. } => {
-                assert_eq!(reason, crate::token_classifier::ClassifierReason::QuotaExhausted);
+                assert_eq!(
+                    reason,
+                    crate::token_classifier::ClassifierReason::QuotaExhausted
+                );
             }
             other => panic!("expected ExhaustedFallback, got {other:?}"),
         }

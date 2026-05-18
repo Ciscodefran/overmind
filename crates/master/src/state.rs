@@ -2120,7 +2120,10 @@ impl StateStore {
                 }
                 let file_path = restricted_dir.join(&filename);
                 std::fs::write(&file_path, ev).with_context(|| {
-                    format!("writing restricted handoff evidence {}", file_path.display())
+                    format!(
+                        "writing restricted handoff evidence {}",
+                        file_path.display()
+                    )
                 })?;
                 #[cfg(unix)]
                 {
@@ -2209,10 +2212,7 @@ impl StateStore {
     /// single-shot idempotency guard so a re-invocation of
     /// `reroute_or_pend` over the SAME failed attempt is a no-op (no
     /// double manifest/cooldown/acquire). Read-only.
-    pub async fn handoff_event_exists_for_from(
-        &self,
-        from_stage_attempt_id: &str,
-    ) -> Result<bool> {
+    pub async fn handoff_event_exists_for_from(&self, from_stage_attempt_id: &str) -> Result<bool> {
         let pool = self.pool.clone();
         let from_sa = from_stage_attempt_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<bool> {
@@ -2695,10 +2695,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            version, 7,
-            "fresh DB ends at v7 (Phase 2b execute handoff)"
-        );
+        assert_eq!(version, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
         for t in [
             "accounts",
             "stage_attempts",
@@ -2807,25 +2804,48 @@ mod v3_tests {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         super::run_migrations(&mut conn).unwrap();
         let v: i64 = conn
-            .query_row("SELECT COALESCE(MAX(version),0) FROM schema_version", [], |r| r.get(0))
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
         // new table present
         let h: i64 = conn
-            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='handoff_events'", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='handoff_events'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(h, 1, "handoff_events table exists after v7");
         // two new nullable columns on stage_attempts
         for c in ["retry_of_stage_attempt_id", "attempt_kind"] {
             let n: i64 = conn
-                .query_row("SELECT count(*) FROM pragma_table_info('stage_attempts') WHERE name=?1", [c], |r| r.get(0))
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('stage_attempts') WHERE name=?1",
+                    [c],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(n, 1, "stage_attempts has column {c} after v7");
         }
         // v4-v6 tables still present (additive).
-        for t in ["accounts", "stage_attempts", "account_leases", "account_audit_events", "account_cooldowns", "account_selections"] {
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+            "account_cooldowns",
+            "account_selections",
+        ] {
             let m: i64 = conn
-                .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0))
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present after v7");
         }

@@ -211,7 +211,7 @@ ok "D10 Phase-2a gate/stage/workpad/claim/PR/dispatch/lane byte-unchanged"
 # #59 accounts.rs: only the two additive AuditEventKind variants + pin bump.
 # grep -vE exits 1 when all lines are filtered (none match the invert pattern),
 # which under set -e would abort; `|| true` keeps the pipeline exit 0.
-ACCTS_EXTRA="$(cd "$ROOT" && git diff origin/main -- crates/master/src/accounts.rs \
+ACCTS_EXTRA="$(git -C "$ROOT" diff origin/main -- crates/master/src/accounts.rs \
   | grep -E '^\+' \
   | grep -vE 'CooldownStarted|CooldownCleared|cooldown_started|cooldown_cleared|^\+\+\+|ALL\.len\(\), 8' \
   || true)"

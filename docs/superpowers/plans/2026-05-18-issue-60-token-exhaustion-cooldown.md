@@ -1149,7 +1149,7 @@ git commit -m "Issue 60: cooldown-clear CLI verb + Phase-2a/#59 compatibility as
 
 - [ ] **Step 2:** `chmod +x` + `OVERMIND_E2E=1 bash scripts/test/slice60_e2e.sh` → `[slice60_e2e] ALL OK`; confirm self-skip.
 
-- [ ] **Step 3: Gates** — `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` zero; full workspace recipe (report actual count + the `1 ignored` preserved).
+- [ ] **Step 3: Gates** — `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings` zero; **`shellcheck scripts/install.sh scripts/lib/*.sh scripts/test/*.sh tests/test_cidr.sh` exit 0 (CI runs this — D5: any new `sliceNN_e2e.sh` must be SC2015-clean; avoid `cd X && cmd … || true`, use `git -C`/`pipeline || true`)**; full workspace recipe (report actual count + the `1 ignored` preserved).
 
 - [ ] **Step 4: Self-Review** — re-read issue #60's 7 ACs vs `git diff --stat origin/main`; map each AC→task; placeholder scan (no TODO/unimplemented!/panic! in non-test code); type/name consistency (the `token_classifier::`/`accounts::` names used in state.rs/main.rs match definitions). Report the AC→task table + any gap.
 
@@ -1213,6 +1213,18 @@ Task-7 Step-3 was descriptive (not a verbatim code block), so these are code fix
 **Verified post-fix:** clippy `-D warnings` zero; fmt clean; `cooldown_lifecycle` 8 pass (incl. the new regression + the still-green D9 no-leak); e2e `[slice60_e2e] ALL OK`; full workspace **525 passed, 1 ignored**; tree clean.
 
 **Synced by:** implementer commit `93887ef` + the plan-sync commit recorded alongside the final holistic review.
+
+### D5 (post-PR CI) — CI shellcheck (`scripts/test/*.sh`) flagged SC2015 in slice60_e2e.sh; local Task-9 gates didn't run shellcheck
+
+**Symptom:** PR #66 CI job `lint + cargo + cidr` failed in 13s at the `shellcheck scripts/install.sh scripts/lib/*.sh scripts/test/*.sh tests/test_cidr.sh` step: SC2015 (`A && B || C` is not if-then-else) on `slice60_e2e.sh:214` — the D3 `|| true` line had the form `$(cd "$ROOT" && git diff … | grep | grep || true)`, i.e. `cd && git … || true`.
+
+**Root cause:** the plan's Task-9 gates were `cargo fmt`/`clippy`/`cargo test` only — CI ALSO runs `shellcheck` over `scripts/test/*.sh`, which the local per-task pipeline never executed. (#59's slice59_e2e.sh happened to be SC2015-clean; #60's D3 `cd && … || true` introduced it.)
+
+**Correction:** rewrote the line as `$(git -C "$ROOT" diff … | grep | grep || true)` — using `git -C` instead of `cd "$ROOT" &&` makes it a pure `pipeline || true` (no `A && B || C`), SC2015-clean. Verified: the full CI command `shellcheck scripts/install.sh scripts/lib/*.sh scripts/test/*.sh tests/test_cidr.sh` exits 0; `OVERMIND_E2E=1 bash scripts/test/slice60_e2e.sh` still `[slice60_e2e] ALL OK`.
+
+**Reusable lesson (for #61–#64):** Task-9's gate set MUST include `shellcheck scripts/install.sh scripts/lib/*.sh scripts/test/*.sh tests/test_cidr.sh` (exit 0) BEFORE the controller opens the PR — and any new `sliceNN_e2e.sh` must avoid `cd X && cmd … || true` (use `git -C`/`pipeline || true`). Future slice plans add a shellcheck step to Task 9 Step 3.
+
+**Synced by:** the post-PR shellcheck-fix commit (slice60_e2e.sh + this plan entry).
 
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 

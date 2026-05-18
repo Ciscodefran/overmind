@@ -330,8 +330,7 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
             accounts::validate_group(&a.group).map_err(ctx)?;
             accounts::validate_credential_ref(&a.credential_ref).map_err(ctx)?;
             accounts::validate_weight(a.weight).map_err(ctx)?;
-            accounts::validate_max_concurrent_leases(a.max_concurrent_leases)
-                .map_err(ctx)?;
+            accounts::validate_max_concurrent_leases(a.max_concurrent_leases).map_err(ctx)?;
             if a.provider.trim().is_empty() {
                 return Err(to_err(format!("accounts[{idx}]: provider is empty")));
             }
@@ -1210,6 +1209,9 @@ workers:
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.yaml");
         std::fs::write(&p, dup_id).unwrap();
-        assert!(super::load_from_path(&p).is_err(), "dup account_id rejected");
+        assert!(
+            super::load_from_path(&p).is_err(),
+            "dup account_id rejected"
+        );
     }
 }

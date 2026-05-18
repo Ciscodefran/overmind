@@ -876,10 +876,9 @@ fn input_from(provider: &str, body: &str) -> ClassifierInput {
         http_status,
         retry_after_seconds: retry_after,
         reset_at_rfc3339: None,
-        headers: if retry_after.is_some() {
-            vec![("retry-after".into(), retry_after.unwrap().to_string())]
-        } else {
-            vec![]
+        headers: match retry_after {
+            Some(v) => vec![("retry-after".into(), v.to_string())],
+            None => vec![],
         },
         stdout_tail: String::new(),
         stderr_tail: body.into(),
@@ -1168,6 +1167,16 @@ git commit -m "Issue 60: slice60_e2e — offline cooldown/classifier smoke + Pha
 ---
 
 ## Execution-discovered plan defect
+
+### D1 (Task 4) — verbatim test code tripped clippy `unnecessary_unwrap` under `-D warnings`
+
+**Symptom:** the plan's Task-4 Step-2 `input_from` used `if retry_after.is_some() { vec![(.., retry_after.unwrap()..)] } else { vec![] }`; `cargo clippy --workspace --all-targets -- -D warnings` (a D-level gate) rejected `retry_after.unwrap()` as `clippy::unnecessary_unwrap`.
+
+**Root cause:** the plan authored an `is_some()`+`unwrap()` idiom; clippy requires the pattern-match form. (Same defect class as #59's clippy-vs-verbatim-plan defects.)
+
+**Correction (plan==code synced):** Task-4 Step-2 `headers:` now uses `match retry_after { Some(v) => vec![(.., v.to_string())], None => vec![] }` — semantically identical, clippy-clean. No test semantics changed; Task 4 = **512 passed, 1 ignored**, fmt/clippy clean.
+
+**Synced by:** implementer Task-4 commit `b01ea08` (code) + the plan-sync commit recorded alongside the Task-4 review.
 
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 

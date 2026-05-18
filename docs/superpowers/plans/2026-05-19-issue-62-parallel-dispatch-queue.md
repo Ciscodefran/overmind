@@ -331,14 +331,18 @@ git commit -m "Issue 62: CONTEXT.md — Phase 2b parallel dispatch queue domain 
 - [ ] **Step 2: Create `dispatch.rs` with the macro + 3 closed enums + failing pin test** — copy the `closed_enum!` macro VERBATIM from `crates/master/src/account_selector.rs` (the leading no-serde comment + the `macro_rules! closed_enum { … }` block — open that file and copy bytes-exactly), then:
 
 ```rust
-//! Phase 2b (#62) deterministic parallel-dispatch scheduler. The
-//! `plan_dispatch` core is PURE (no I/O, no sqlite, no tokio, no gh, no
-//! time); the `dispatch_once` orchestrator does the bounded GitHub list
-//! + DB reads and composes the FROZEN #51/#59/#60/#61 primitives plus
-//! two additive read-only state queries. It never runs a stage container
-//! (#63) and never writes a Workpad (#64). Scheduler results are a
-//! SEPARATE vocabulary from Workpad ReasonCode / WorkpadState /
-//! DispatchVerdict / account_selector enums (#62 adds none).
+//! Phase 2b (#62) deterministic parallel-dispatch scheduler. The `plan_dispatch`
+//! core is PURE (no I/O, no sqlite, no tokio, no gh, no time); the
+//! `dispatch_once` orchestrator does the bounded GitHub list + DB reads and
+//! composes the FROZEN #51/#59/#60/#61 primitives plus two additive read-only
+//! state queries. It never runs a stage container (issue #63) and never writes a
+//! Workpad (issue #64). Scheduler results are a SEPARATE vocabulary from Workpad
+//! ReasonCode / WorkpadState / DispatchVerdict / account_selector enums
+//! (issue #62 adds none).
+// EXEC-DISCOVERED D2: clippy `doc_markdown` under `-D warnings` treats a
+// `(#NN)` token at the START of a wrapped `//!` line as a markdown list/anchor
+// → write `(issue #NN)` and keep no `(#NN)` at a line start (Task 2 ran only
+// `cargo test`, not clippy, so this surfaced in Task 3's clippy gate).
 
 // <paste the closed_enum! macro + its leading no-serde comment from
 //  account_selector.rs VERBATIM here>
@@ -399,7 +403,7 @@ git commit -m "Issue 62: dispatch skeleton + CandidateDisposition/QueuedReason/N
 ```rust
 #[test]
 fn lane_capacity_sums_enabled_workers_only() {
-    use overmind::config::{WorkerEntry, WorkerOs};
+    use crate::config::{WorkerEntry, WorkerOs};   // EXEC-DISCOVERED D1: lib `#[cfg(test)]` modules reference the crate via `crate::`, NOT `overmind::` (the crate's own external name is not in scope inside its own lib tests)
     let workers = vec![
         WorkerEntry { id: "w1".into(), host: "h".into(), ssh_user: "u".into(), os: WorkerOs::Ubuntu, max_lanes: 2, enabled: true },
         WorkerEntry { id: "w2".into(), host: "h".into(), ssh_user: "u".into(), os: WorkerOs::Ubuntu, max_lanes: 5, enabled: false },
@@ -718,6 +722,10 @@ git commit -m "Issue 62: slice62_e2e — offline parallel-dispatch smoke + Phase
 ---
 
 ## Execution-discovered plan defect
+
+**D1 (Task 3, fixed + plan-synced):** the Task 3 test snippet used `use overmind::config::{WorkerEntry, WorkerOs}` — invalid inside the crate's OWN lib `#[cfg(test)]` module (the crate's external name is not in scope there). Root cause: plan authored the snippet as if it were an integration test. Fix: `use crate::config::{WorkerEntry, WorkerOs}` (semantically identical, correctly scoped). Plan synced (Task 3 Step 1 snippet). LESSON for Tasks 4/5/6: any lib `#[cfg(test)] mod` reference to a sibling module uses `crate::`, NOT `overmind::` (integration tests in `crates/master/tests/` DO use `overmind::`).
+
+**D2 (Task 2 latent, surfaced Task 3, fixed + plan-synced):** the Task 2 `//!` module-doc block had `(#63)`/`(#64)`/`(#62)`; clippy `doc_markdown` under `-D warnings` treats a `(#NN)` at the start of a wrapped `//!` line as markdown → 4 clippy errors. Task 2 ran only `cargo test` (not clippy) so it passed Task 2 and surfaced at Task 3's clippy gate. Fix: reflow to `(issue #NN)` with no `(#NN)` at any line start (meaning-preserving; the macro + 3 enums byte-unchanged — re-verified macro byte-identical to account_selector.rs post-fix). Plan synced (Task 2 doc block). LESSON: every task that adds Rust runs the clippy gate at its OWN step or the next task inherits the failure.
 
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#61 convention. Note especially: the `closed_enum!` macro is copied from account_selector.rs (no serde) — verify it compiles; the `WorkerEntry`/`WorkerOs` real field set in Task 3 — VERIFIED config.rs:64-71 + `WorkerOs{Ubuntu,Macos}`; the `gh_json` spawn_blocking/Command idiom in Task 5 — read workpad.rs ≈line 273; the `classify_dispatch` `DispatchVerdict` variants in Task 7 — read dispatch_guard.rs, match ALL 5 exactly; the `LeaseRequest` field set + `LeaseAcquireOutcome` variants in Task 7 — read accounts.rs; the `expires_at` construction PINNED in D8 (`chrono::DateTime::parse_from_rfc3339(now)? + Duration::seconds(3600)` → `to_rfc3339_opts(Millis,true)`, `LEASE_TTL_SECS=3600`); the two state readers are ADDITIVE read-only (no migration/no existing-method change) — Task 6 Step 5 self-check + Task 8 Step 5 freeze; the PRE-EXISTING `run_reaper_ticks_at_configured_interval` flake — use `--no-fail-fast` + isolated re-run, NOT a #62 regression; clippy `-D warnings` + the CI `shellcheck` gate (#60 D5) BOTH run before the PR; the Phase-2a + #59/#60/#61 + workflow.rs/config.rs freeze MUST be byte-empty and state.rs additive-only.)
 

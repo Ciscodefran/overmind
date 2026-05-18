@@ -357,6 +357,63 @@ pub fn resolve_cooldown_until(
     })
 }
 
+/// Input record for `StateStore::record_cooldown` (plain data, no I/O).
+/// The caller projects a `Classification` + account info into this struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooldownRecordInput {
+    pub account_id: String,
+    pub provider: String,
+    /// `ClassifierReason::as_str()` output
+    pub classifier_reason: String,
+    /// `Confidence::as_str()` output
+    pub confidence: String,
+    /// `ClassificationSource::as_str()` output
+    pub source: String,
+    pub stage_attempt_id: Option<String>,
+    pub cooldown_started_at: String,
+    pub cooldown_until: String,
+    /// Sanitized clamp evidence from `resolve_cooldown_until`, if any.
+    pub clamp_evidence: Option<String>,
+}
+
+/// Outcome of `StateStore::clear_cooldown` (closed, idempotent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CooldownClearOutcome {
+    Cleared,
+    NoActiveCooldown,
+}
+
+/// A lazily-resolved active cooldown (read view; sanitized fields only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveCooldown {
+    pub cooldown_id: String,
+    pub account_id: String,    // internal — NEVER rendered to operator
+    pub account_alias: String, // sanitized display snapshot
+    pub account_group: String, // sanitized display snapshot
+    pub provider: String,
+    pub classifier_reason: String,
+    pub confidence: String,
+    pub cooldown_until: String,
+    pub raw_evidence_ref: Option<String>,
+}
+
+/// Operator-visible one-liner: alias/group/reason/confidence/until +
+/// the restricted-evidence REF id only. Omits raw errors, credential
+/// refs, billing, emails, and the raw internal account_id (D8/AC7).
+pub fn sanitize_cooldown_summary(a: &ActiveCooldown) -> String {
+    let alias = crate::accounts::sanitize_detail(Some(&a.account_alias))
+        .unwrap_or_else(|| "[redacted]".into());
+    let group = crate::accounts::sanitize_detail(Some(&a.account_group))
+        .unwrap_or_else(|| "[redacted]".into());
+    format!(
+        "account {alias} (group {group}) cooling down: {} ({}) until {} [evidence:{}]",
+        a.classifier_reason,
+        a.confidence,
+        a.cooldown_until,
+        a.raw_evidence_ref.as_deref().unwrap_or("none")
+    )
+}
+
 #[cfg(test)]
 mod token_classifier_tests {
     use super::*;

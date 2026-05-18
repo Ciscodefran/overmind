@@ -239,6 +239,30 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2b (#64): operator op — disable an account (it becomes a
+    /// HARD selection exclusion). Idempotent; appends an audit event.
+    AccountDisable {
+        /// Account identity to disable.
+        #[arg(long, value_name = "ACCOUNT_ID")]
+        account: String,
+    },
+    /// Phase 2b (#64): operator op — re-enable a disabled account.
+    /// Idempotent; appends an audit event.
+    AccountEnable {
+        /// Account identity to enable.
+        #[arg(long, value_name = "ACCOUNT_ID")]
+        account: String,
+    },
+    /// Phase 2b (#64): operator op — reset an account's health: clear
+    /// any active token-exhaustion cooldown AND re-enable it (Phase-2b
+    /// has no live auth probe — that is Phase-2c — so reset-health is a
+    /// composite of cooldown-clear + enable, not an auth_health column).
+    /// Idempotent; appends audit events for whatever it changed.
+    AccountResetHealth {
+        /// Account identity whose health to reset.
+        #[arg(long, value_name = "ACCOUNT_ID")]
+        account: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -318,6 +342,11 @@ fn main() -> ExitCode {
             run_select_account(&cli.config, issue, &stage)
         }
         Some(Commands::DispatchOnce { repo_path }) => run_dispatch_once(&cli.config, &repo_path),
+        Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
+        Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
+        Some(Commands::AccountResetHealth { account }) => {
+            run_account_reset_health(&cli.config, &account)
+        }
     }
 }
 
@@ -788,6 +817,156 @@ fn run_cooldown_clear(config_path: &std::path::Path, account_id: &str) -> ExitCo
                 ExitCode::from(1)
             }
         }
+    })
+}
+
+fn run_set_account_enabled(
+    config_path: &std::path::Path,
+    account_id: &str,
+    enabled: bool,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let verb = if enabled {
+        "account-enable"
+    } else {
+        "account-disable"
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        match state
+            .set_account_enabled(
+                account_id,
+                enabled,
+                overmind::accounts::AuditActorKind::Operator,
+                &overmind::protocol::now_rfc3339(),
+                None,
+            )
+            .await
+        {
+            Ok(overmind::state::AccountEnableOutcome::Changed) => {
+                let what = if enabled { "enabled" } else { "disabled" };
+                println!("{verb}: {what} account={account_id}");
+                ExitCode::SUCCESS
+            }
+            Ok(overmind::state::AccountEnableOutcome::Unchanged) => {
+                let what = if enabled { "enabled" } else { "disabled" };
+                println!("{verb}: unchanged (already {what}) account={account_id}");
+                ExitCode::SUCCESS
+            }
+            Ok(overmind::state::AccountEnableOutcome::NotFound) => {
+                let _ = writeln!(io::stderr(), "{verb}: unknown account={account_id}");
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "{verb} failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_account_disable(config_path: &std::path::Path, account_id: &str) -> ExitCode {
+    run_set_account_enabled(config_path, account_id, false)
+}
+
+fn run_account_enable(config_path: &std::path::Path, account_id: &str) -> ExitCode {
+    run_set_account_enabled(config_path, account_id, true)
+}
+
+fn run_account_reset_health(config_path: &std::path::Path, account_id: &str) -> ExitCode {
+    // Phase-2b reset-health = composite clear-cooldown + enable (D1: no
+    // auth_health column; Phase-2c adds the live probe). Both ops are
+    // idempotent so this is safe to re-run.
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let now = overmind::protocol::now_rfc3339();
+        let cleared = match state
+            .clear_cooldown(
+                account_id,
+                overmind::accounts::AuditActorKind::Operator,
+                &now,
+                None,
+            )
+            .await
+        {
+            Ok(overmind::token_classifier::CooldownClearOutcome::Cleared) => "cleared",
+            Ok(overmind::token_classifier::CooldownClearOutcome::NoActiveCooldown) => "none",
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "account-reset-health (clear) failed: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let enabled = match state
+            .set_account_enabled(
+                account_id,
+                true,
+                overmind::accounts::AuditActorKind::Operator,
+                &now,
+                None,
+            )
+            .await
+        {
+            Ok(overmind::state::AccountEnableOutcome::Changed) => "enabled",
+            Ok(overmind::state::AccountEnableOutcome::Unchanged) => "already-enabled",
+            Ok(overmind::state::AccountEnableOutcome::NotFound) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "account-reset-health: unknown account={account_id}"
+                );
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "account-reset-health (enable) failed: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        println!("account-reset-health: account={account_id} cooldown={cleared} {enabled}");
+        ExitCode::SUCCESS
     })
 }
 

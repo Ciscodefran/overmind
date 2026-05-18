@@ -1226,6 +1226,18 @@ Task-7 Step-3 was descriptive (not a verbatim code block), so these are code fix
 
 **Synced by:** the post-PR shellcheck-fix commit (slice60_e2e.sh + this plan entry).
 
+### D6 (post-CI PR review — gemini, ACCEPTED & APPLIED per the /goal "개선" step)
+
+**Finding (gemini-code-assist, high):** `record_cooldown` performed blocking FS I/O (`restricted_dir()` → `create_dir_all`+`set_permissions`, and `std::fs::write` of the evidence file) directly in the `async fn` body, OUTSIDE `spawn_blocking`, blocking the async executor thread.
+
+**Evaluation:** genuine, behavior-identical, correctness/perf-correct, and aligns with the established codebase pattern (#59 runs all blocking rusqlite/FS in `spawn_blocking`). Per the [[issue-45-51-workflow]] "개선" lesson (apply genuine behavior-identical improvements post-CI; decline only out-of-scope), APPLIED.
+
+**Correction:** the restricted-dir resolution + `create_dir_all`/`set_permissions(0700)` + `std::fs::write`/`set_permissions(0600)` moved INTO the existing `spawn_blocking` closure, still BEFORE `conn.transaction()` (orphan-safe ordering preserved within the blocking task — a tx rollback leaves at most an unreferenced file, never a dangling `raw_evidence_ref`). Restricted dir computed as pure non-blocking path math (`self.path.parent().join("restricted")`) before the closure; the now-dead `restricted_dir()` helper removed. Behavior byte-identical (same dir/perms/filename/ref/audit/return).
+
+**Verified:** clippy `-D warnings` zero; fmt clean; `cooldown_lifecycle` 8 pass; shellcheck exit 0; e2e `[slice60_e2e] ALL OK`; full workspace **525 passed, 1 ignored** (unchanged — behavior-identical). Replied on PR #66.
+
+**Synced by:** implementer commit `b2ea81d` + this plan-sync commit.
+
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 
 ---

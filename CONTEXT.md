@@ -196,6 +196,30 @@ _Avoid_: release status, lease reason, end code
 The closed enum for who caused an **Account Audit Event**: `master`, `operator`, `system`. Never free text.
 _Avoid_: actor type, source, who
 
+**Token Exhaustion Classifier**:
+The provider-neutral PURE function that maps a failed stage attempt's evidence (provider code/headers/reset hint, then conservative stdout/stderr patterns) to a **Classification**. It prefers structured parse, then a conservative fallback allowlist, then holds ambiguous provider failures for operator review. It NEVER decides a Workpad **Reason Code** and NEVER calls a provider.
+_Avoid_: error parser, retry detector, provider shim
+
+**Classification**:
+The closed classifier outcome: `exhausted_parsed` / `exhausted_fallback` (the only two that may create an automatic **Cooldown Record**), `ambiguous_provider_failure` (operator-review hold — NO automatic cooldown), or `not_exhaustion` (a known ordinary failure — never cools down). It is a separate vocabulary from operator-visible **Reason Code**s.
+_Avoid_: verdict, error kind, reason code
+
+**Cooldown Record**:
+An append-preserving `account_cooldowns` row: account_id + sanitized alias/group snapshots, provider, classifier reason/confidence/source, scope (`account_wide` in Phase 2b), affected `stage_attempt_id`, `cooldown_started_at`/`cooldown_until`, optional `cleared_at`/`cleared_by`, and a `raw_evidence_ref` to **Restricted Raw Evidence**. History is never deleted; manual clear only sets the clear columns + appends an **Account Audit Event**.
+_Avoid_: cooldown flag, ban row, penalty
+
+**Cooldown Eligibility**:
+Computed LAZILY at query time — an account is cooling down iff its most-recent non-cleared **Cooldown Record** has `cooldown_until` in the future. There is NO sweeper. #60 only provides the query; dispatch consuming it is a later slice.
+_Avoid_: cooldown sweep, expiry job, reaper
+
+**Cooldown Policy**:
+The operator-owned `token_cooldown:` config (default/min/max cooldown seconds). A provider reset hint takes precedence over the default but is sanity-clamped to [min,max] with recorded clamp evidence.
+_Avoid_: backoff config, retry policy
+
+**Restricted Raw Evidence**:
+The raw provider stderr/stdout/headers that triggered a **Classification**, written ONLY to a restricted master-side artifact (`<db-dir>/restricted/cooldown-<id>.txt`, 0700/0600) and referenced by `raw_evidence_ref`. It is NEVER inlined into a **Cooldown Record** display column, the **Overmind Workpad**, a PR, or **Stage Output**. Operator-visible summaries are sanitized (no raw errors, credential refs, billing, emails, or raw internal account ids).
+_Avoid_: error blob, raw log column, evidence text
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -235,6 +259,10 @@ _Avoid_: actor type, source, who
 - A job acquires exactly one **Account Lease** per **Stage Attempt** through an atomic single SQLite transaction that, together, selects the account's **Lease Capacity**, asserts the job has no other active lease, creates the `stage_attempts` + `account_leases` rows, and appends a `LeaseAcquired` **Account Audit Event**. Release is idempotent and appends a `LeaseReleased` event with a closed **Release Reason**.
 - Phase 2b account/lease/audit state is strictly additive over Phase 2a: `jobs.account` and the Phase-2a Workpad / **Stage Output** / **Plan Gate** / master-owned **PR Lifecycle** contracts are byte-unchanged. `jobs.account` is NOT the canonical account reference for Phase 2b — **Stage Attempt** + **Account Lease** + **Account Audit Event** are. Wiring lease acquisition into dispatch is a later slice; #59 only builds + tests the substrate.
 - Raw `credential_ref`, raw provider errors, emails, billing identifiers, and the internal `account_id` are never rendered to any GitHub-facing surface; only the sanitized `alias`/`group` snapshots are display values. Sanitization (`is_credential_like` / `sanitize_detail`) is a single shared chokepoint reused by config validation and DB sync.
+- The **Token Exhaustion Classifier** maps a failed stage attempt's evidence to a **Classification** preferring structured provider signals, then a conservative fallback allowlist, then an ambiguous-hold; only `exhausted_parsed`/`exhausted_fallback` may create an automatic **Cooldown Record**, `ambiguous_provider_failure` is an operator-review hold (no automatic cooldown), and the 8 known non-exhaustion causes never cool down. Classifier results are SEPARATE from operator-visible **Reason Code**s — #60 adds no new Reason Code or Workpad State.
+- A **Cooldown Record** is append-preserving: history is never deleted; **Cooldown Eligibility** is computed lazily (no sweeper); a manual clear sets the clear columns and appends a `cooldown_cleared` **Account Audit Event** (start appends `cooldown_started`). A provider reset hint takes precedence over the **Cooldown Policy** default but is sanity-clamped to [min,max] with recorded clamp evidence.
+- **Restricted Raw Evidence** never reaches GitHub-facing surfaces; the **Cooldown Record** stores only a `raw_evidence_ref`, and operator-visible cooldown summaries reuse the #59 sanitization chokepoints (`sanitize_detail`/`is_credential_like`) — no raw errors, credential refs, billing, emails, or raw internal account ids.
+- #60 is strictly additive over Phase 2a and #59: the Workpad / **Stage Output** / **Plan Gate** / **PR Lifecycle** contracts and the #59 account/lease/sync API are byte-unchanged (the only #59 touch is the additive `cooldown_started`/`cooldown_cleared` **Audit Event Kind** variants). Wiring the classifier into the live Execute path and cooldown into dispatch are later slices.
 
 ## Example Dialogue
 

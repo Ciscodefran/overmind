@@ -164,6 +164,38 @@ _Avoid_: recovery state, reconcile table, replay log, durable checkpoint
 The AC2 status block `render_workpad_body` emits so an observer (incl. an over-12-minute run) sees, in the **Overmind Workpad** body, the live-on-observation status: current stage, last heartbeat (the one new `WorkpadClaim.last_heartbeat_at` field, threaded from the re-read `JobRow.last_heartbeat_at`; `n/a` when none), running-command/wait-condition (the `BlockedInfo` reason/action for `pending`/`blocked`, else `stage <stage> running`), continue-waiting (pure `continue_waiting_for(WorkpadState)`), and human-intervention (pure `human_intervention_for(WorkpadState)`). It is derived deterministically from the existing `state`+`stage`+`BlockedInfo` + the one new `last_heartbeat_at` field — NO new **Workpad State**, NO new **Reason Code**, NO migration. Phase 2a stages run synchronously: the Workpad exposes status WHEN OBSERVED (between/after stage writes, and for over-budget/`pending`/`blocked` states), NOT mid-stage live telemetry — true real-time telemetry during a running stage is the Phase-2c long-running-container model (OUT).
 _Avoid_: live telemetry, heartbeat stream, progress bar, status feed
 
+**Account Inventory**:
+The operator-owned desired-state list of LLM accounts in the master config's `accounts:` section. Each **Account Entry** carries an internal stable `account_id` slug (NEVER rendered to GitHub), a sanitized display `alias` and `group`, a `provider`, a `credential_ref` (a *reference* — env var / file / token name — NEVER an inline secret), `enabled`, `weight`, and `max_concurrent_leases` (default 1). It is desired state; dispatch reads DB current state (the **Account Snapshot**), not the config directly.
+_Avoid_: account list, credentials block, provider config
+
+**Account Snapshot**:
+The durable `accounts` table row the master syncs from the **Account Inventory**: the validated account columns plus `tombstoned`, `created_at`, `updated_at`. Config is desired state; this snapshot is current state. Removed accounts are **tombstoned** (`tombstoned=1`), never deleted — audit history is preserved. The Phase-2a `jobs.account` column is explicitly NOT canonical for any Phase 2b behavior.
+_Avoid_: account cache, accounts copy, synced config
+
+**Stage Attempt**:
+One audited attempt to run a stage for a job, recorded in `stage_attempts` with a fresh `stage_attempt_id`. Stage attempts (with **Account Leases**) — not `jobs.account` — are the Phase-2b audit source of truth for which account ran which stage.
+_Avoid_: retry row, attempt counter, stage run
+
+**Account Lease**:
+The durable `account_leases` row a job holds for the duration of one **Stage Attempt** on one account. Acquired and released through an atomic single SQLite transaction that selects account **Lease Capacity** and creates the active lease together. A job has at most one active stage-attempt lease at a time; an account has at most `max_concurrent_leases` active leases. The lease snapshots the account `alias`/`group` at acquire time. **Account Lease** limits and worker/lane (`max_lanes`) limits are separate concepts.
+_Avoid_: account lock, slot, reservation, mutex
+
+**Lease Capacity**:
+An account's `max_concurrent_leases` (default 1, `>1` supported). The atomic acquire transaction rejects with `AccountAtCapacity` when the account already has that many active (`released_at IS NULL`) leases.
+_Avoid_: account limit, concurrency cap, max slots
+
+**Account Audit Event**:
+An append-only `account_audit_events` row recording an account/lease lifecycle event. `event_kind` is a closed **Audit Event Kind**; `actor_kind` is a closed **Audit Actor Kind**; free-text `detail` is sanitized (`is_credential_like` → `[redacted]`). Audit history is never deleted, including on tombstone. Raw credential refs, raw provider errors, emails, billing identifiers, and the internal `account_id` are never written to a GitHub-facing display value (only sanitized `alias`/`group` are display snapshots).
+_Avoid_: audit log line, event record, history blob
+
+**Release Reason**:
+The closed enum carried on a released **Account Lease** and its `LeaseReleased` **Account Audit Event**: `completed`, `failed`, `token_exhausted`, `superseded`, `expired`, `operator_released`, `cancelled`. Never free text.
+_Avoid_: release status, lease reason, end code
+
+**Audit Actor Kind**:
+The closed enum for who caused an **Account Audit Event**: `master`, `operator`, `system`. Never free text.
+_Avoid_: actor type, source, who
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -199,6 +231,10 @@ _Avoid_: live telemetry, heartbeat stream, progress bar, status feed
 - Before a new **Lane Claim**, `claim-issue` runs the read-only **Duplicate-Dispatch Guard** (`dispatch_guard::guard_dispatch` → `find_job_by_issue` → the pure `classify_dispatch`) and acts on the returned **Dispatch Verdict**: no prior row → `Allow` → the unchanged claim flow; ANY prior row → a reject/surface verdict → a loud stderr line + exit 2 + NO `claim_job` (a second lane/PR for an issue with an active job, an active PR via `JobRow.pr_number.is_some()`, or a `pending`/`blocked`/`pr_opened` **Overmind Workpad** is rejected; an ambiguous/`failed` prior attempt is surfaced as `failed`/`pending`, not a new lane). The guard is READ-ONLY (no Workpad write/correction — that is #42; no recovery — that is Phase 2c) and there is no `--force`/auto-retry (Phase 2a "no stale-job auto-restart"). No new **Reason Code** (`ActiveOvermindPrExists` is referenced only for the `RejectActivePr` label); no migration; `schema_version` stays 3.
 - The existing **Runtime Durable Record** (`JobRow`) IS the minimal **Reconciliation State** for Phase-2c recovery: Phase 2a only WRITES it (claim → run-lane → execute → verify → open-pr) and never auto-recovers from it; #51 documents the Phase-2c-seed contract and asserts a post-pipeline `JobRow` carries the reconciliation-critical fields (`worktree_path`, `branch_name`, `stage_output_path`, `pr_number`, `pr_url`, `last_heartbeat_at`, `state`, `stage`) — NO migration, NO new struct/table. Dead-container/stale-job/lease/replay/orphan recovery and Workpad-vs-DB reconciliation are Phase 2c / #42 (OUT of #51).
 - The **Overmind Workpad** body exposes **Workpad Liveness Exposure** — a deterministic AC2 status block in `render_workpad_body` (current stage, last heartbeat or `n/a`, running-command/wait-condition, continue-waiting, human-intervention) derived from the existing `state`+`stage`+`BlockedInfo` plus the ONE new additive `WorkpadClaim.last_heartbeat_at: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`; the value is already the #47 v3 `JobRow.last_heartbeat_at` — NO migration; serde-default so already-persisted Workpad bodies still parse). Phase 2a stages run synchronously; the Workpad exposes status when observed, not mid-stage live telemetry (that is Phase 2c). NO new **Workpad State** (the closed 8-variant set is unchanged), NO new **Reason Code**.
+- The master syncs the operator-owned **Account Inventory** (config desired state) into durable **Account Snapshot** rows: new accounts are inserted, changed accounts updated, and accounts absent from config are **tombstoned** (never deleted) — every change appends an **Account Audit Event**. The sync is one atomic SQLite transaction and re-validates every entry (defense in depth) so a partial/invalid sync is never persisted.
+- A job acquires exactly one **Account Lease** per **Stage Attempt** through an atomic single SQLite transaction that, together, selects the account's **Lease Capacity**, asserts the job has no other active lease, creates the `stage_attempts` + `account_leases` rows, and appends a `LeaseAcquired` **Account Audit Event**. Release is idempotent and appends a `LeaseReleased` event with a closed **Release Reason**.
+- Phase 2b account/lease/audit state is strictly additive over Phase 2a: `jobs.account` and the Phase-2a Workpad / **Stage Output** / **Plan Gate** / master-owned **PR Lifecycle** contracts are byte-unchanged. `jobs.account` is NOT the canonical account reference for Phase 2b — **Stage Attempt** + **Account Lease** + **Account Audit Event** are. Wiring lease acquisition into dispatch is a later slice; #59 only builds + tests the substrate.
+- Raw `credential_ref`, raw provider errors, emails, billing identifiers, and the internal `account_id` are never rendered to any GitHub-facing surface; only the sanitized `alias`/`group` snapshots are display values. Sanitization (`is_credential_like` / `sanitize_detail`) is a single shared chokepoint reused by config validation and DB sync.
 
 ## Example Dialogue
 

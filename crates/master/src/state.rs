@@ -1189,28 +1189,6 @@ impl StateStore {
     // Phase 2b / Slice 2 (#60): cooldown ops
     // -----------------------------------------------------------------------
 
-    /// Resolve the restricted evidence directory:
-    /// `<dir-of(self.path)>/restricted/`. Creates it with mode 0700 if
-    /// it does not exist. Returns the path.
-    fn restricted_dir(&self) -> Result<std::path::PathBuf> {
-        let dir = self
-            .path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("state DB path has no parent"))?
-            .join("restricted");
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("creating restricted dir {}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o700);
-            if let Err(e) = std::fs::set_permissions(&dir, perms) {
-                tracing::warn!("setting 0700 on {}: {e}", dir.display());
-            }
-        }
-        Ok(dir)
-    }
-
     /// Record a cooldown for an account. Resolves the restricted dir,
     /// optionally writes `cooldown-<uuid>.txt` (0600) if `raw_evidence` is
     /// `Some`, INSERTs the `account_cooldowns` row (alias/group snapshot
@@ -1231,36 +1209,57 @@ impl StateStore {
         now: &str,
     ) -> Result<String> {
         use crate::accounts::AuditEventKind;
-        // Resolve restricted dir before entering spawn_blocking (accesses self.path).
-        let restricted_dir = self.restricted_dir()?;
+        // Pure path math (non-blocking): compute the restricted dir path from
+        // self.path without touching the filesystem. The actual create_dir_all /
+        // set_permissions / fs::write calls happen inside spawn_blocking below.
+        let restricted_dir: std::path::PathBuf = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("state DB path has no parent"))?
+            .join("restricted");
 
         let cooldown_id = uuid::Uuid::new_v4().to_string();
-        let raw_evidence_ref: Option<String> = if let Some(evidence) = raw_evidence {
-            let filename = format!("cooldown-{cooldown_id}.txt");
-            let file_path = restricted_dir.join(&filename);
-            // Orphan-safe: evidence file is written BEFORE the DB tx; if the tx rolls back the file is unreferenced (no dangling raw_evidence_ref) — never the dangerous inverse.
-            std::fs::write(&file_path, evidence)
-                .with_context(|| format!("writing restricted evidence {}", file_path.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o600);
-                if let Err(e) = std::fs::set_permissions(&file_path, perms) {
-                    tracing::warn!("setting 0600 on {}: {e}", file_path.display());
-                }
-            }
-            Some(filename)
-        } else {
-            None
-        };
+        let raw_evidence_owned: Option<String> = raw_evidence.map(|s| s.to_string());
 
         let pool = self.pool.clone();
         let rec = rec.clone();
         let now = now.to_string();
         let cooldown_id_clone = cooldown_id.clone();
-        let raw_evidence_ref_clone = raw_evidence_ref.clone();
 
         tokio::task::spawn_blocking(move || -> Result<()> {
+            // M-4 Orphan-safe: inside spawn_blocking the evidence file is written
+            // BEFORE the DB tx; a tx rollback leaves the file unreferenced —
+            // never a dangling raw_evidence_ref.
+            let raw_evidence_ref: Option<String> = if let Some(ref evidence) = raw_evidence_owned {
+                let filename = format!("cooldown-{cooldown_id_clone}.txt");
+                std::fs::create_dir_all(&restricted_dir).with_context(|| {
+                    format!("creating restricted dir {}", restricted_dir.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o700);
+                    if let Err(e) = std::fs::set_permissions(&restricted_dir, perms) {
+                        tracing::warn!("setting 0700 on {}: {e}", restricted_dir.display());
+                    }
+                }
+                let file_path = restricted_dir.join(&filename);
+                std::fs::write(&file_path, evidence).with_context(|| {
+                    format!("writing restricted evidence {}", file_path.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o600);
+                    if let Err(e) = std::fs::set_permissions(&file_path, perms) {
+                        tracing::warn!("setting 0600 on {}: {e}", file_path.display());
+                    }
+                }
+                Some(filename)
+            } else {
+                None
+            };
+
             let mut conn = pool.lock().expect("state store mutex poisoned");
             let tx = conn.transaction().context("begin record_cooldown tx")?;
 
@@ -1300,7 +1299,7 @@ impl StateStore {
                     rec.stage_attempt_id,
                     rec.cooldown_started_at,
                     rec.cooldown_until,
-                    raw_evidence_ref_clone,
+                    raw_evidence_ref,
                     now,
                 ],
             )

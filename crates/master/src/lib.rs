@@ -1,5 +1,6 @@
 //! Overmind master library — types and helpers shared with the worker.
 
+pub mod accounts;
 pub mod amqp;
 pub mod bootstrap;
 pub mod claim;

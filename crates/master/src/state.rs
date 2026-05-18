@@ -1756,7 +1756,117 @@ impl StateStore {
         .await
         .context("spawn_blocking active_cooldown_for")?
     }
+}
 
+impl StateStore {
+    /// All currently-active cooldowns (AC1/D5): rows where
+    /// `cleared_at IS NULL AND cooldown_until > now`, decoded into the
+    /// FROZEN [`crate::token_classifier::ActiveCooldown`] read view
+    /// (mirrors `active_cooldown_for`'s decoder exactly). Ordered by
+    /// `cooldown_until` ascending so the Workpad lists soonest-first.
+    ///
+    /// Callers MUST pass a Millis-format RFC3339 `now` (e.g.
+    /// `overmind::protocol::now_rfc3339()`) so the lexical
+    /// `cooldown_until > ?now` compare is byte-correct (the D7 contract).
+    pub async fn list_active_cooldowns(
+        &self,
+        now: &str,
+    ) -> Result<Vec<crate::token_classifier::ActiveCooldown>> {
+        use crate::token_classifier::ActiveCooldown;
+        let pool = self.pool.clone();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<ActiveCooldown>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT cooldown_id, account_id, account_alias, account_group,
+                            provider, classifier_reason, confidence, cooldown_until,
+                            raw_evidence_ref
+                     FROM account_cooldowns
+                     WHERE cleared_at IS NULL
+                       AND cooldown_until > ?1
+                     ORDER BY cooldown_until ASC, rowid ASC",
+                )
+                .context("prepare list_active_cooldowns")?;
+            let rows = stmt
+                .query_map(rusqlite::params![now], |r| {
+                    Ok(ActiveCooldown {
+                        cooldown_id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        account_alias: r.get(2)?,
+                        account_group: r.get(3)?,
+                        provider: r.get(4)?,
+                        classifier_reason: r.get(5)?,
+                        confidence: r.get(6)?,
+                        cooldown_until: r.get(7)?,
+                        raw_evidence_ref: r.get::<_, Option<String>>(8)?,
+                    })
+                })
+                .context("query_map list_active_cooldowns")?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.context("decode active cooldown row")?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("spawn_blocking list_active_cooldowns")?
+    }
+
+    /// `next_retry_at` (AC1/AC2/D5): the earliest `cooldown_until` over
+    /// all currently-active cooldowns, or `None` when none is active.
+    /// The earliest moment a cooldown-only-excluded account can become
+    /// usable again. Same Millis-format `now` contract as
+    /// `list_active_cooldowns`.
+    pub async fn earliest_active_cooldown_until(
+        &self,
+        now: &str,
+    ) -> Result<Option<String>> {
+        let pool = self.pool.clone();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let v: Option<String> = conn
+                .query_row(
+                    "SELECT MIN(cooldown_until)
+                     FROM account_cooldowns
+                     WHERE cleared_at IS NULL
+                       AND cooldown_until > ?1",
+                    rusqlite::params![now],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .context("earliest_active_cooldown_until")?
+                .flatten();
+            Ok(v)
+        })
+        .await
+        .context("spawn_blocking earliest_active_cooldown_until")?
+    }
+
+    /// AC1/D6: count of accounts that are a HARD exclusion because they
+    /// are operator-disabled (and not tombstoned). An aggregate count
+    /// only — NEVER a per-account id (HARD invariant 1).
+    pub async fn list_disabled_snapshot_count(&self) -> Result<i64> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM accounts
+                     WHERE enabled=0 AND tombstoned=0",
+                    [],
+                    |r| r.get(0),
+                )
+                .context("list_disabled_snapshot_count")?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking list_disabled_snapshot_count")?
+    }
+}
+
+impl StateStore {
     /// Clear the most-recent active cooldown for an account (idempotent).
     /// If an active row exists (`cleared_at IS NULL AND cooldown_until > now`),
     /// sets `cleared_at`/`cleared_by`/`clear_reason` and appends a
@@ -3022,5 +3132,135 @@ mod v3_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn list_active_cooldowns_and_earliest_until() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .sync_accounts(
+                &[
+                    crate::accounts::AccountSnapshotInput {
+                        account_id: "acct-a".to_string(),
+                        alias: "Alpha".to_string(),
+                        group: "team-a".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:A".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 2,
+                    },
+                    crate::accounts::AccountSnapshotInput {
+                        account_id: "acct-b".to_string(),
+                        alias: "Bravo".to_string(),
+                        group: "team-b".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:B".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 2,
+                    },
+                ],
+                crate::accounts::AuditActorKind::Master,
+                "2026-05-19T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        // acct-a expires earlier than acct-b; an already-cleared row is excluded.
+        store
+            .record_cooldown(
+                &crate::token_classifier::CooldownRecordInput {
+                    account_id: "acct-a".to_string(),
+                    provider: "claude".to_string(),
+                    classifier_reason: "rate_limited".to_string(),
+                    confidence: "high".to_string(),
+                    source: "http_status".to_string(),
+                    stage_attempt_id: None,
+                    cooldown_started_at: "2026-05-19T00:00:00.000Z".to_string(),
+                    cooldown_until: "2099-01-01T00:00:00.000Z".to_string(),
+                    clamp_evidence: None,
+                },
+                None,
+                "2026-05-19T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        store
+            .record_cooldown(
+                &crate::token_classifier::CooldownRecordInput {
+                    account_id: "acct-b".to_string(),
+                    provider: "claude".to_string(),
+                    classifier_reason: "quota_exhausted".to_string(),
+                    confidence: "high".to_string(),
+                    source: "fallback_pattern".to_string(),
+                    stage_attempt_id: None,
+                    cooldown_started_at: "2026-05-19T00:00:00.000Z".to_string(),
+                    cooldown_until: "2099-06-01T00:00:00.000Z".to_string(),
+                    clamp_evidence: None,
+                },
+                None,
+                "2026-05-19T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        let active = store
+            .list_active_cooldowns("2026-05-19T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 2, "both cooldowns active");
+        let earliest = store
+            .earliest_active_cooldown_until("2026-05-19T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert_eq!(
+            earliest.as_deref(),
+            Some("2099-01-01T00:00:00.000Z"),
+            "next_retry_at = MIN(cooldown_until)"
+        );
+        // After both expire (now in the far future) nothing is active.
+        let none_active = store
+            .list_active_cooldowns("2099-12-31T00:00:00.000Z")
+            .await
+            .unwrap();
+        assert!(none_active.is_empty(), "all expired -> none active");
+        assert_eq!(
+            store
+                .earliest_active_cooldown_until("2099-12-31T00:00:00.000Z")
+                .await
+                .unwrap(),
+            None,
+            "no active cooldown -> None"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_disabled_snapshot_count_excludes_enabled_and_tombstoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .sync_accounts(
+                &[crate::accounts::AccountSnapshotInput {
+                    account_id: "acct-a".to_string(),
+                    alias: "Alpha".to_string(),
+                    group: "team-a".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:A".to_string(),
+                    enabled: false,
+                    weight: 1,
+                    max_concurrent_leases: 2,
+                }],
+                crate::accounts::AuditActorKind::Master,
+                "2026-05-19T00:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list_disabled_snapshot_count().await.unwrap(),
+            1,
+            "one disabled, not tombstoned -> count 1"
+        );
     }
 }

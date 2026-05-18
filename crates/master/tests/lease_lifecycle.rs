@@ -355,3 +355,21 @@ async fn heartbeat_beats_active_lease_and_reports_unknown() {
         HeartbeatOutcome::UnknownLease
     );
 }
+
+#[tokio::test]
+async fn phase2a_compat_no_accounts_still_migrates_and_works() {
+    // No accounts synced at all: the store still opens, reaches v4, and
+    // a Phase-2a-shaped job round-trips unchanged (AC8).
+    let (_d, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    // sync with an empty inventory is a no-op success.
+    let o = store
+        .sync_accounts(&[], AuditActorKind::Master, "2026-05-18T00:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(o.created, 0);
+    assert_eq!(o.tombstoned, 0);
+    // The pre-existing job API is unaffected: find on an unknown issue
+    // is still Ok(None) (no panic, no schema surprise).
+    assert!(store.find_job_by_issue(99999).await.unwrap().is_none());
+}

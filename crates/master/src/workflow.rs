@@ -52,6 +52,53 @@ pub struct StageSpec {
     pub skills: Vec<String>,
 }
 
+/// Issue #61: OPTIONAL workflow-manifest account-selection policy. The
+/// SERDE manifest mirror of the pure `account_selector::AccountPolicy`
+/// (kept separate so the pure leaf never depends on serde/workflow — no
+/// cycle: `workflow` may use `account_selector`, never the reverse).
+/// `.to_selector_policy()` maps it 1:1. Absent ⇒ `default()` ⇒ fully
+/// permissive (Phase-2a single-account behavior unchanged). MUST NOT
+/// carry raw account ids / credentials — `validate_shape` rejects
+/// credential-like or shape-violating strings at parse time (no live
+/// account-id cross-check here — that needs live config, deferred to #62).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkflowAccountPolicy {
+    pub name: String,
+    pub provider_allow: Vec<String>,
+    pub model_allow: Vec<String>,
+    pub runner_class_allow: Vec<String>,
+    pub stage_allow: Vec<String>,
+    pub group_allow: Vec<String>,
+    pub group_prefer: Vec<String>,
+}
+
+impl WorkflowAccountPolicy {
+    /// Map the serde manifest policy to the pure selector policy (1:1).
+    pub fn to_selector_policy(&self) -> crate::account_selector::AccountPolicy {
+        crate::account_selector::AccountPolicy {
+            name: self.name.clone(),
+            provider_allow: self.provider_allow.clone(),
+            model_allow: self.model_allow.clone(),
+            runner_class_allow: self.runner_class_allow.clone(),
+            stage_allow: self.stage_allow.clone(),
+            group_allow: self.group_allow.clone(),
+            group_prefer: self.group_prefer.clone(),
+        }
+    }
+
+    /// Every policy string, for parse-time validation.
+    fn all_strings(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str())
+            .chain(self.provider_allow.iter().map(String::as_str))
+            .chain(self.model_allow.iter().map(String::as_str))
+            .chain(self.runner_class_allow.iter().map(String::as_str))
+            .chain(self.stage_allow.iter().map(String::as_str))
+            .chain(self.group_allow.iter().map(String::as_str))
+            .chain(self.group_prefer.iter().map(String::as_str))
+    }
+}
+
 /// The parsed Workflow Manifest frontmatter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +112,11 @@ pub struct WorkflowManifest {
     /// `artifact_dir_resolved`). Always git-excluded, never committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_dir: Option<String>,
+    /// Issue #61: optional account-selection policy (provider/model/
+    /// runner-class + sanitized group allow/prefer). Absent ⇒ default
+    /// ⇒ permissive. Raw account ids / credentials rejected at parse.
+    #[serde(default)]
+    pub account_policy: WorkflowAccountPolicy,
     pub stages: Vec<StageSpec>,
 }
 
@@ -341,6 +393,34 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
             });
         }
     }
+    // Issue #61: an OPTIONAL account_policy must never carry raw account
+    // ids or credential references in a repo workflow file (AC2). The
+    // conservative #61 rule: reject any credential-like string and any
+    // value containing `:` / `=` / whitespace / `/` (an account-id slug
+    // could embed these; a live configured-account-id cross-check needs
+    // live config and is deferred to #62 — Framing 3). Group/provider/
+    // model/stage/runner-class labels never need those chars.
+    for s in m.account_policy.all_strings() {
+        if crate::accounts::is_credential_like(s) {
+            return Err(WorkflowError::Schema {
+                path: path.to_path_buf(),
+                detail: "account_policy contains a credential-like value (raw \
+                     account ids / credentials are forbidden in workflow files)"
+                    .to_string(),
+            });
+        }
+        if s.chars()
+            .any(|c| c == ':' || c == '=' || c == '/' || c.is_whitespace())
+        {
+            return Err(WorkflowError::Schema {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "account_policy value {s:?} is shape-violating (no `:` `=` \
+                     `/` or whitespace allowed in a sanitized policy label)"
+                ),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -592,6 +672,7 @@ mod render_tests {
         WorkflowManifest {
             version: 1,
             artifact_dir: None,
+            account_policy: WorkflowAccountPolicy::default(),
             stages: vec![
                 StageSpec {
                     id: "plan".into(),
@@ -750,6 +831,7 @@ mod artifact_dir_tests {
         let m = WorkflowManifest {
             version: 1,
             artifact_dir: Some(".custom".to_string()),
+            account_policy: WorkflowAccountPolicy::default(),
             stages: vec![],
         };
         let json = serde_json::to_value(&m).unwrap();
@@ -757,6 +839,7 @@ mod artifact_dir_tests {
         let m_none = WorkflowManifest {
             version: 1,
             artifact_dir: None,
+            account_policy: WorkflowAccountPolicy::default(),
             stages: vec![],
         };
         let json_none = serde_json::to_value(&m_none).unwrap();
@@ -823,5 +906,86 @@ mod artifact_dir_tests {
         let f = write_tmp(body);
         let loaded = load(f.path()).expect("nested relative artifact_dir is valid");
         assert_eq!(loaded.manifest.artifact_dir_resolved(), ".overmind/sub");
+    }
+
+    // Issue #61: OPTIONAL account_policy manifest block. Absent ⇒
+    // permissive default; valid policy round-trips and maps 1:1 to the
+    // pure selector; credential-like / shape-violating strings rejected
+    // at parse time via the existing Schema path.
+
+    #[test]
+    fn account_policy_absent_is_permissive_default() {
+        let f = write_tmp(WITHOUT);
+        let loaded = load(f.path()).expect("valid manifest without account_policy");
+        assert_eq!(
+            loaded.manifest.account_policy,
+            WorkflowAccountPolicy::default()
+        );
+        assert_eq!(
+            loaded.manifest.account_policy.to_selector_policy(),
+            crate::account_selector::AccountPolicy::default()
+        );
+    }
+
+    #[test]
+    fn valid_account_policy_parses() {
+        let body = "---\nversion: 1\naccount_policy:\n  name: pool-a\n  provider_allow: [claude]\n  model_allow: [sonnet]\n  runner_class_allow: [std]\n  stage_allow: [execute]\n  group_allow: [team-a]\n  group_prefer: [team-a]\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let loaded = load(f.path()).expect("valid manifest with account_policy");
+        let ap = &loaded.manifest.account_policy;
+        assert_eq!(ap.name, "pool-a");
+        assert_eq!(ap.provider_allow, vec!["claude".to_string()]);
+        assert_eq!(ap.model_allow, vec!["sonnet".to_string()]);
+        assert_eq!(ap.runner_class_allow, vec!["std".to_string()]);
+        assert_eq!(ap.stage_allow, vec!["execute".to_string()]);
+        assert_eq!(ap.group_allow, vec!["team-a".to_string()]);
+        assert_eq!(ap.group_prefer, vec!["team-a".to_string()]);
+        let sel = ap.to_selector_policy();
+        assert_eq!(
+            sel,
+            crate::account_selector::AccountPolicy {
+                name: "pool-a".to_string(),
+                provider_allow: vec!["claude".to_string()],
+                model_allow: vec!["sonnet".to_string()],
+                runner_class_allow: vec!["std".to_string()],
+                stage_allow: vec!["execute".to_string()],
+                group_allow: vec!["team-a".to_string()],
+                group_prefer: vec!["team-a".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn account_policy_credential_like_is_rejected() {
+        let body = "---\nversion: 1\naccount_policy:\n  provider_allow: [\"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("credential-like account_policy must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(
+                    detail.contains("account_policy"),
+                    "detail names account_policy: {detail}"
+                );
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+        assert_eq!(err.reason_code(), "invalid_workflow");
+    }
+
+    #[test]
+    fn account_policy_shape_violating_is_rejected() {
+        let body = "---\nversion: 1\naccount_policy:\n  group_allow: [\"a/b\"]\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test\"\n---\n# docs\n";
+        let f = write_tmp(body);
+        let err = load(f.path()).expect_err("shape-violating account_policy must be rejected");
+        match &err {
+            WorkflowError::Schema { detail, .. } => {
+                assert!(
+                    detail.contains("account_policy"),
+                    "detail names account_policy: {detail}"
+                );
+            }
+            other => panic!("expected Schema, got {other:?}"),
+        }
+        assert_eq!(err.reason_code(), "invalid_workflow");
     }
 }

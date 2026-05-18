@@ -397,6 +397,69 @@ pub struct SyncOutcome {
     pub unchanged: usize,
 }
 
+/// One stage-attempt lease request (#59 AC5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRequest {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub issue_number: i64,
+    pub stage: String,
+    pub account_id: String,
+}
+
+/// The lease handed back on a successful acquire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcquiredLease {
+    pub lease_id: String,
+    pub stage_attempt_id: String,
+    pub account_id: String,
+    pub account_alias: String,
+    pub account_group: String,
+    pub acquired_at: String,
+    pub expires_at: String,
+}
+
+/// Why an account cannot satisfy an acquire (closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountUnavailableReason {
+    Unknown,
+    Tombstoned,
+    Disabled,
+}
+
+/// Result of `state::acquire_stage_attempt_lease` (closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseAcquireOutcome {
+    Acquired(AcquiredLease),
+    AccountUnavailable {
+        account_id: String,
+        reason: AccountUnavailableReason,
+    },
+    JobAlreadyLeased {
+        existing_lease_id: String,
+    },
+    AccountAtCapacity {
+        account_id: String,
+        max: u32,
+    },
+}
+
+/// Result of `state::release_lease` (closed, idempotent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    Released,
+    AlreadyReleased,
+    UnknownLease,
+}
+
+/// Result of `state::heartbeat_lease` (closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    Beat,
+    AlreadyReleased,
+    UnknownLease,
+}
+
 #[cfg(test)]
 mod accounts_tests {
     use super::*;

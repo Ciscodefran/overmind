@@ -5,6 +5,10 @@ use overmind::accounts::{
     AccountSnapshotInput, AuditActorKind, ReleaseReason,
 };
 use overmind::state::StateStore;
+use overmind::accounts::{
+    AccountUnavailableReason, HeartbeatOutcome, LeaseAcquireOutcome,
+    LeaseRequest, ReleaseOutcome,
+};
 
 fn tmp_url() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -74,4 +78,212 @@ async fn sync_creates_updates_and_tombstones_preserving_audit() {
     assert_eq!(o3.untombstoned, 1);
     let snap_b2 = store.get_account_snapshot("acct-b").await.unwrap().unwrap();
     assert!(!snap_b2.tombstoned);
+}
+
+fn req(job: &str, account: &str) -> LeaseRequest {
+    LeaseRequest {
+        job_id: job.to_string(),
+        attempt_id: format!("{job}-a1"),
+        issue_number: 59,
+        stage: "execute".to_string(),
+        account_id: account.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn lease_capacity_one_active_per_job_and_audit_completeness() {
+    let (_d, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(
+            &[input("acct-a", "Alpha", 1), input("acct-b", "Beta", 2)],
+            AuditActorKind::Master,
+            "2026-05-18T00:00:00Z",
+        )
+        .await
+        .unwrap();
+
+    // Acquire on acct-a (capacity 1) for job-1.
+    let o = store
+        .acquire_stage_attempt_lease(
+            &req("job-1", "acct-a"),
+            "2026-05-18T00:00:01Z",
+            "2026-05-18T02:00:01Z",
+        )
+        .await
+        .unwrap();
+    let lease1 = match o {
+        LeaseAcquireOutcome::Acquired(a) => a,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+    assert_eq!(lease1.account_alias, "Alpha"); // snapshot copied
+
+    // Same job, second acquire -> JobAlreadyLeased.
+    let o2 = store
+        .acquire_stage_attempt_lease(
+            &req("job-1", "acct-b"),
+            "2026-05-18T00:00:02Z",
+            "2026-05-18T02:00:02Z",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        o2,
+        LeaseAcquireOutcome::JobAlreadyLeased { .. }
+    ));
+
+    // Different job on acct-a (capacity 1, already 1 active) -> AtCapacity.
+    let o3 = store
+        .acquire_stage_attempt_lease(
+            &req("job-2", "acct-a"),
+            "2026-05-18T00:00:03Z",
+            "2026-05-18T02:00:03Z",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        o3,
+        LeaseAcquireOutcome::AccountAtCapacity { max: 1, .. }
+    ));
+
+    // acct-b has capacity 2 -> two different jobs both acquire.
+    for j in ["job-3", "job-4"] {
+        let r = store
+            .acquire_stage_attempt_lease(
+                &req(j, "acct-b"),
+                "2026-05-18T00:00:04Z",
+                "2026-05-18T02:00:04Z",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(r, LeaseAcquireOutcome::Acquired(_)), "{j}");
+    }
+    // Third job on acct-b -> AtCapacity (max 2).
+    let o5 = store
+        .acquire_stage_attempt_lease(
+            &req("job-5", "acct-b"),
+            "2026-05-18T00:00:05Z",
+            "2026-05-18T02:00:05Z",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        o5,
+        LeaseAcquireOutcome::AccountAtCapacity { max: 2, .. }
+    ));
+
+    // AC6: the LeaseAcquired audit row carries every required field.
+    let ev = store
+        .latest_lease_audit_event(&lease1.lease_id)
+        .await
+        .unwrap()
+        .expect("lease_acquired event exists");
+    assert_eq!(ev.event_kind, "lease_acquired");
+    assert_eq!(ev.account_id.as_deref(), Some("acct-a"));
+    assert_eq!(ev.account_alias.as_deref(), Some("Alpha"));
+    assert_eq!(ev.job_id.as_deref(), Some("job-1"));
+    assert_eq!(ev.stage_attempt_id.as_deref(), Some(lease1.stage_attempt_id.as_str()));
+    assert!(ev.detail.is_some());
+    // No credential ref ever leaks into a display/detail column.
+    assert!(!ev.detail.as_deref().unwrap().contains("env:ACCT"));
+
+    // AC6 (UNION): the linked account_leases row carries the remaining
+    // required fields (attempt_id/stage/expires_at/heartbeat_at/...),
+    // joined by lease_id. Together with the audit row above, every AC6
+    // field is demonstrably present + sanitized.
+    let lr = store
+        .get_account_lease(&lease1.lease_id)
+        .await
+        .unwrap()
+        .expect("lease row exists");
+    assert_eq!(lr.job_id, "job-1");
+    assert_eq!(lr.attempt_id, "job-1-a1");
+    assert_eq!(lr.stage, "execute");
+    assert_eq!(lr.account_id, "acct-a");
+    assert_eq!(lr.account_alias, "Alpha");
+    assert_eq!(lr.stage_attempt_id, lease1.stage_attempt_id);
+    assert!(!lr.expires_at.is_empty());
+    assert!(lr.heartbeat_at.is_some());
+    assert!(lr.released_at.is_none());
+    // account_id is internal — never an alias/group/detail value (D9).
+    assert_ne!(ev.account_alias.as_deref(), Some("acct-a"));
+    assert_ne!(ev.account_group.as_deref(), Some("acct-a"));
+
+    // Release is idempotent.
+    let rel = store
+        .release_lease(&lease1.lease_id, ReleaseReason::Completed, "2026-05-18T03:00:00Z", Some("done"))
+        .await
+        .unwrap();
+    assert_eq!(rel, ReleaseOutcome::Released);
+    let rel2 = store
+        .release_lease(&lease1.lease_id, ReleaseReason::Completed, "2026-05-18T03:00:01Z", None)
+        .await
+        .unwrap();
+    assert_eq!(rel2, ReleaseOutcome::AlreadyReleased);
+    assert_eq!(
+        store.release_lease("no-such", ReleaseReason::Cancelled, "x", None).await.unwrap(),
+        ReleaseOutcome::UnknownLease
+    );
+
+    // After release, acct-a frees up: job-2 can now acquire.
+    let o6 = store
+        .acquire_stage_attempt_lease(
+            &req("job-2", "acct-a"),
+            "2026-05-18T03:10:00Z",
+            "2026-05-18T05:10:00Z",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(o6, LeaseAcquireOutcome::Acquired(_)));
+
+    // heartbeat updates the active lease; released lease -> AlreadyReleased.
+    let hb = store.heartbeat_lease(&lease1.lease_id, "2026-05-18T03:20:00Z").await.unwrap();
+    assert_eq!(hb, HeartbeatOutcome::AlreadyReleased);
+}
+
+#[tokio::test]
+async fn acquire_rejects_unknown_disabled_tombstoned_accounts() {
+    let (_d, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    assert!(matches!(
+        store
+            .acquire_stage_attempt_lease(&req("j", "ghost"), "t", "t2")
+            .await
+            .unwrap(),
+        LeaseAcquireOutcome::AccountUnavailable {
+            reason: AccountUnavailableReason::Unknown,
+            ..
+        }
+    ));
+    let mut disabled = input("acct-x", "X", 1);
+    disabled.enabled = false;
+    store
+        .sync_accounts(&[disabled], AuditActorKind::Master, "t")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .acquire_stage_attempt_lease(&req("j", "acct-x"), "t", "t2")
+            .await
+            .unwrap(),
+        LeaseAcquireOutcome::AccountUnavailable {
+            reason: AccountUnavailableReason::Disabled,
+            ..
+        }
+    ));
+    // Tombstone it (absent from a later sync) -> Tombstoned.
+    store
+        .sync_accounts(&[], AuditActorKind::Master, "t2")
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .acquire_stage_attempt_lease(&req("j", "acct-x"), "t", "t2")
+            .await
+            .unwrap(),
+        LeaseAcquireOutcome::AccountUnavailable {
+            reason: AccountUnavailableReason::Tombstoned,
+            ..
+        }
+    ));
 }

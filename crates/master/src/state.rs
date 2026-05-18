@@ -154,6 +154,40 @@ pub struct AccountSnapshot {
     pub updated_at: String,
 }
 
+/// A persisted `account_audit_events` row (read view, AC6 assertions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountAuditEventRow {
+    pub event_id: String,
+    pub event_kind: String,
+    pub actor_kind: String,
+    pub account_id: Option<String>,
+    pub account_alias: Option<String>,
+    pub account_group: Option<String>,
+    pub lease_id: Option<String>,
+    pub stage_attempt_id: Option<String>,
+    pub job_id: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: String,
+}
+
+/// A persisted `account_leases` row (read view, AC6-union assertions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLeaseRow {
+    pub lease_id: String,
+    pub account_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub stage: String,
+    pub stage_attempt_id: String,
+    pub account_alias: String,
+    pub account_group: String,
+    pub acquired_at: String,
+    pub expires_at: String,
+    pub heartbeat_at: Option<String>,
+    pub released_at: Option<String>,
+    pub release_reason: Option<String>,
+}
+
 impl StateStore {
     /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
     /// runs migrations, and chmods the file to 0640.
@@ -785,6 +819,340 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking count_account_audit_events")?
+    }
+
+    /// Acquire one stage-attempt lease for a job on an account, ATOMICALLY
+    /// (#59 AC5): one transaction selects capacity + asserts the job has
+    /// no other active lease + creates the stage_attempt + the active
+    /// lease + a LeaseAcquired audit row. `max_concurrent_leases` (default
+    /// 1, >1 honoured) is read from the account row.
+    pub async fn acquire_stage_attempt_lease(
+        &self,
+        req: &crate::accounts::LeaseRequest,
+        now: &str,
+        expires_at: &str,
+    ) -> Result<crate::accounts::LeaseAcquireOutcome> {
+        use crate::accounts::{
+            AccountUnavailableReason as AUR, AcquiredLease, AuditEventKind,
+            LeaseAcquireOutcome as Out,
+        };
+        let pool = self.pool.clone();
+        let req = req.clone();
+        let now = now.to_string();
+        let expires_at = expires_at.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Out> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin acquire tx")?;
+            // (1) account must exist, be enabled, not tombstoned.
+            let acct: Option<(String, String, i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT alias, account_group, enabled, tombstoned,
+                            max_concurrent_leases
+                     FROM accounts WHERE account_id=?1",
+                    [&req.account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .context("select account for acquire")?;
+            let (alias, group, enabled, tombstoned, max_leases) = match acct {
+                None => {
+                    return Ok(Out::AccountUnavailable {
+                        account_id: req.account_id,
+                        reason: AUR::Unknown,
+                    })
+                }
+                Some(a) => a,
+            };
+            if tombstoned != 0 {
+                return Ok(Out::AccountUnavailable {
+                    account_id: req.account_id,
+                    reason: AUR::Tombstoned,
+                });
+            }
+            if enabled == 0 {
+                return Ok(Out::AccountUnavailable {
+                    account_id: req.account_id,
+                    reason: AUR::Disabled,
+                });
+            }
+            // (2) the job must have NO active lease.
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT lease_id FROM account_leases
+                     WHERE job_id=?1 AND released_at IS NULL LIMIT 1",
+                    [&req.job_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .context("check job active lease")?;
+            if let Some(existing_lease_id) = existing {
+                return Ok(Out::JobAlreadyLeased { existing_lease_id });
+            }
+            // (3) account capacity.
+            let active: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM account_leases
+                     WHERE account_id=?1 AND released_at IS NULL",
+                    [&req.account_id],
+                    |r| r.get(0),
+                )
+                .context("count active account leases")?;
+            if active >= max_leases {
+                return Ok(Out::AccountAtCapacity {
+                    account_id: req.account_id,
+                    max: max_leases as u32,
+                });
+            }
+            // (4) stage_attempt + (5) active lease + (6) audit.
+            let stage_attempt_id = uuid::Uuid::new_v4().to_string();
+            let lease_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO stage_attempts
+                   (stage_attempt_id, job_id, attempt_id, issue_number,
+                    stage, account_id, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![
+                    stage_attempt_id, req.job_id, req.attempt_id,
+                    req.issue_number, req.stage, req.account_id, now,
+                ],
+            )
+            .context("insert stage_attempt")?;
+            tx.execute(
+                "INSERT INTO account_leases
+                   (lease_id, account_id, job_id, attempt_id, stage,
+                    stage_attempt_id, account_alias, account_group,
+                    acquired_at, expires_at, heartbeat_at,
+                    released_at, release_reason)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?9,NULL,NULL)",
+                rusqlite::params![
+                    lease_id, req.account_id, req.job_id, req.attempt_id,
+                    req.stage, stage_attempt_id, alias, group, now,
+                    expires_at,
+                ],
+            )
+            .context("insert account_lease")?;
+            // Short human one-liner only — attempt_id/stage/expires_at/
+            // heartbeat_at live as COLUMNS on account_leases/stage_attempts
+            // (AC6 across rows, MAJOR-1). Keep this free of '=' and of a
+            // long-entropy blob so the corrected sanitize_detail keeps it.
+            let detail = crate::accounts::sanitize_detail(Some(&format!(
+                "lease acquired for stage {}",
+                req.stage
+            )));
+            tx.execute(
+                "INSERT INTO account_audit_events
+                   (event_id, event_kind, actor_kind, actor_id,
+                    account_id, account_alias, account_group,
+                    lease_id, stage_attempt_id, job_id, detail, created_at)
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    AuditEventKind::LeaseAcquired.as_str(),
+                    crate::accounts::AuditActorKind::Master.as_str(),
+                    req.account_id, alias, group, lease_id,
+                    stage_attempt_id, req.job_id, detail, now,
+                ],
+            )
+            .context("append lease_acquired audit")?;
+            tx.commit().context("commit acquire")?;
+            Ok(Out::Acquired(AcquiredLease {
+                lease_id,
+                stage_attempt_id,
+                account_id: req.account_id,
+                account_alias: alias,
+                account_group: group,
+                acquired_at: now,
+                expires_at,
+            }))
+        })
+        .await
+        .context("spawn_blocking acquire_stage_attempt_lease")?
+    }
+
+    /// Release a lease (idempotent). Appends a LeaseReleased audit row
+    /// with the closed ReleaseReason + sanitized detail.
+    pub async fn release_lease(
+        &self,
+        lease_id: &str,
+        reason: crate::accounts::ReleaseReason,
+        now: &str,
+        detail: Option<&str>,
+    ) -> Result<crate::accounts::ReleaseOutcome> {
+        use crate::accounts::{AuditEventKind, ReleaseOutcome as Out};
+        let pool = self.pool.clone();
+        let lease_id = lease_id.to_string();
+        let now = now.to_string();
+        let detail = crate::accounts::sanitize_detail(detail);
+        tokio::task::spawn_blocking(move || -> Result<Out> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin release tx")?;
+            let cur: Option<(Option<String>, String, String, String)> = tx
+                .query_row(
+                    "SELECT released_at, account_id, account_alias, job_id
+                     FROM account_leases WHERE lease_id=?1",
+                    [&lease_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .context("select lease for release")?;
+            let (released_at, account_id, alias, job_id) = match cur {
+                None => return Ok(Out::UnknownLease),
+                Some(c) => c,
+            };
+            if released_at.is_some() {
+                return Ok(Out::AlreadyReleased);
+            }
+            tx.execute(
+                "UPDATE account_leases SET released_at=?2, release_reason=?3
+                 WHERE lease_id=?1",
+                rusqlite::params![lease_id, now, reason.as_str()],
+            )
+            .context("mark lease released")?;
+            tx.execute(
+                "INSERT INTO account_audit_events
+                   (event_id, event_kind, actor_kind, actor_id,
+                    account_id, account_alias, account_group,
+                    lease_id, stage_attempt_id, job_id, detail, created_at)
+                 VALUES (?1,?2,?3,NULL,?4,?5,NULL,?6,NULL,?7,?8,?9)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    AuditEventKind::LeaseReleased.as_str(),
+                    crate::accounts::AuditActorKind::Master.as_str(),
+                    account_id, alias, lease_id, job_id,
+                    detail.map(|d| format!("{}: {}", reason.as_str(), d))
+                        .or_else(|| Some(reason.as_str().to_string())),
+                    now,
+                ],
+            )
+            .context("append lease_released audit")?;
+            tx.commit().context("commit release")?;
+            Ok(Out::Released)
+        })
+        .await
+        .context("spawn_blocking release_lease")?
+    }
+
+    /// Bump an active lease's heartbeat (#59 AC6 heartbeat field). The
+    /// stale-lease reaper that consumes this is Phase 2c (OUT of #59).
+    pub async fn heartbeat_lease(
+        &self,
+        lease_id: &str,
+        now: &str,
+    ) -> Result<crate::accounts::HeartbeatOutcome> {
+        use crate::accounts::HeartbeatOutcome as Out;
+        let pool = self.pool.clone();
+        let lease_id = lease_id.to_string();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Out> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let released: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT released_at FROM account_leases WHERE lease_id=?1",
+                    [&lease_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .context("select lease for heartbeat")?;
+            match released {
+                None => Ok(Out::UnknownLease),
+                Some(Some(_)) => Ok(Out::AlreadyReleased),
+                Some(None) => {
+                    conn.execute(
+                        "UPDATE account_leases SET heartbeat_at=?2
+                         WHERE lease_id=?1 AND released_at IS NULL",
+                        rusqlite::params![lease_id, now],
+                    )
+                    .context("update heartbeat")?;
+                    Ok(Out::Beat)
+                }
+            }
+        })
+        .await
+        .context("spawn_blocking heartbeat_lease")?
+    }
+
+    /// Most-recent audit event for a lease (AC6 assertions / e2e).
+    pub async fn latest_lease_audit_event(
+        &self,
+        lease_id: &str,
+    ) -> Result<Option<AccountAuditEventRow>> {
+        let pool = self.pool.clone();
+        let lease_id = lease_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<AccountAuditEventRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT event_id, event_kind, actor_kind, account_id,
+                            account_alias, account_group, lease_id,
+                            stage_attempt_id, job_id, detail, created_at
+                     FROM account_audit_events WHERE lease_id=?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [&lease_id],
+                    |r| {
+                        Ok(AccountAuditEventRow {
+                            event_id: r.get(0)?,
+                            event_kind: r.get(1)?,
+                            actor_kind: r.get(2)?,
+                            account_id: r.get(3)?,
+                            account_alias: r.get(4)?,
+                            account_group: r.get(5)?,
+                            lease_id: r.get(6)?,
+                            stage_attempt_id: r.get(7)?,
+                            job_id: r.get(8)?,
+                            detail: r.get(9)?,
+                            created_at: r.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("latest_lease_audit_event")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking latest_lease_audit_event")?
+    }
+
+    /// Read a single `account_leases` row (AC6-union assertions / e2e).
+    pub async fn get_account_lease(
+        &self,
+        lease_id: &str,
+    ) -> Result<Option<AccountLeaseRow>> {
+        let pool = self.pool.clone();
+        let lease_id = lease_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<AccountLeaseRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT lease_id, account_id, job_id, attempt_id, stage,
+                            stage_attempt_id, account_alias, account_group,
+                            acquired_at, expires_at, heartbeat_at,
+                            released_at, release_reason
+                     FROM account_leases WHERE lease_id=?1",
+                    [&lease_id],
+                    |r| {
+                        Ok(AccountLeaseRow {
+                            lease_id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            job_id: r.get(2)?,
+                            attempt_id: r.get(3)?,
+                            stage: r.get(4)?,
+                            stage_attempt_id: r.get(5)?,
+                            account_alias: r.get(6)?,
+                            account_group: r.get(7)?,
+                            acquired_at: r.get(8)?,
+                            expires_at: r.get(9)?,
+                            heartbeat_at: r.get::<_, Option<String>>(10)?,
+                            released_at: r.get::<_, Option<String>>(11)?,
+                            release_reason: r.get::<_, Option<String>>(12)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_account_lease")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_account_lease")?
     }
 }
 

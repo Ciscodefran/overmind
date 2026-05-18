@@ -1,0 +1,2 @@
+error[E0382]: borrow of moved value: `x`
+error: could not compile `overmind` due to previous error

@@ -46,6 +46,69 @@ closed_enum!(RetryDecisionKind {
     Failed => "failed",
 });
 
+/// PURE input: the git-porcelain + agent-progress facts the handoff
+/// classifier needs. The orchestrator (plan_gate.rs) projects real
+/// `git status --porcelain` / `git diff` / stage-output fields into
+/// this; the classifier never runs git itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktreeFacts {
+    /// `true` when `git status --porcelain` produced ANY line.
+    pub dirty: bool,
+    /// One entry per `git status --porcelain` path (already trimmed).
+    pub changed_files: Vec<String>,
+    /// `true` when a non-empty `git diff` snapshot was captured.
+    pub diff_captured: bool,
+}
+
+/// PURE input: the agent's semantic-progress + plan/spec context the
+/// manifest indexes (read from `StageOutput.workpad_update` /
+/// `next_action` / committed plan-spec paths by the orchestrator).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestContext {
+    /// Agent-written `last_completed_step` (untrusted free text).
+    pub last_completed_step: Option<String>,
+    /// Agent-written `next_step` (untrusted free text).
+    pub next_step: Option<String>,
+    /// Relative committed plan/spec file paths (master-derived).
+    pub plan_spec_files: Vec<String>,
+    /// Short shas of branch-local checkpoint commits (master-derived).
+    pub commits: Vec<String>,
+}
+
+/// PURE: decide handoff safety from git + agent-progress facts.
+///
+/// - `Clean`: NOT dirty AND a non-empty `next_step` is present.
+/// - `DirtyRecoverable`: dirty BUT changed_files non-empty AND a
+///   diff snapshot was captured AND a non-empty `next_step` is
+///   present (the issue's "manifest+changed files+current diff+next
+///   step are clear").
+/// - `Ambiguous`: everything else (dirty with no next_step, no
+///   changed-files capture, or no diff capture; OR clean with no
+///   next_step — cannot safely resume without a next step).
+pub fn classify_handoff_safety(
+    git: &GitWorktreeFacts,
+    ctx: &ManifestContext,
+) -> HandoffSafety {
+    let has_next = ctx
+        .next_step
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !git.dirty {
+        return if has_next {
+            HandoffSafety::Clean
+        } else {
+            HandoffSafety::Ambiguous
+        };
+    }
+    // dirty:
+    if has_next && !git.changed_files.is_empty() && git.diff_captured {
+        HandoffSafety::DirtyRecoverable
+    } else {
+        HandoffSafety::Ambiguous
+    }
+}
+
 #[cfg(test)]
 mod execute_handoff_tests {
     use super::*;
@@ -65,5 +128,58 @@ mod execute_handoff_tests {
             assert_eq!(RetryDecisionKind::parse(r.as_str()), Some(*r));
         }
         assert_eq!(HandoffSafety::parse("nope"), None);
+    }
+
+    #[test]
+    fn clean_when_not_dirty_and_next_step_present() {
+        let git = GitWorktreeFacts { dirty: false, changed_files: vec![], diff_captured: false };
+        let ctx = ManifestContext {
+            last_completed_step: Some("step 3".into()),
+            next_step: Some("run cargo test".into()),
+            plan_spec_files: vec![],
+            commits: vec![],
+        };
+        assert_eq!(classify_handoff_safety(&git, &ctx), HandoffSafety::Clean);
+    }
+
+    #[test]
+    fn dirty_recoverable_requires_changed_files_diff_and_next_step() {
+        let git = GitWorktreeFacts {
+            dirty: true,
+            changed_files: vec!["src/a.rs".into()],
+            diff_captured: true,
+        };
+        let ctx = ManifestContext {
+            last_completed_step: Some("edited a.rs".into()),
+            next_step: Some("finish b.rs".into()),
+            plan_spec_files: vec!["docs/plan.md".into()],
+            commits: vec!["abc1234".into()],
+        };
+        assert_eq!(
+            classify_handoff_safety(&git, &ctx),
+            HandoffSafety::DirtyRecoverable
+        );
+    }
+
+    #[test]
+    fn ambiguous_when_dirty_but_missing_next_step_or_diff() {
+        let base_git = GitWorktreeFacts {
+            dirty: true,
+            changed_files: vec!["src/a.rs".into()],
+            diff_captured: true,
+        };
+        // missing next_step
+        let c1 = ManifestContext { last_completed_step: None, next_step: None, plan_spec_files: vec![], commits: vec![] };
+        assert_eq!(classify_handoff_safety(&base_git, &c1), HandoffSafety::Ambiguous);
+        // empty next_step is treated as absent
+        let c2 = ManifestContext { last_completed_step: None, next_step: Some("   ".into()), plan_spec_files: vec![], commits: vec![] };
+        assert_eq!(classify_handoff_safety(&base_git, &c2), HandoffSafety::Ambiguous);
+        // dirty, next_step present, but no diff captured
+        let no_diff = GitWorktreeFacts { dirty: true, changed_files: vec!["x".into()], diff_captured: false };
+        let c3 = ManifestContext { last_completed_step: None, next_step: Some("go".into()), plan_spec_files: vec![], commits: vec![] };
+        assert_eq!(classify_handoff_safety(&no_diff, &c3), HandoffSafety::Ambiguous);
+        // clean but no next_step -> ambiguous (cannot resume blind)
+        let clean = GitWorktreeFacts { dirty: false, changed_files: vec![], diff_captured: false };
+        assert_eq!(classify_handoff_safety(&clean, &c1), HandoffSafety::Ambiguous);
     }
 }

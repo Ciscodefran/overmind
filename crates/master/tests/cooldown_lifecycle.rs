@@ -399,9 +399,10 @@ async fn record_cooldown_with_clamp_evidence_persisted() {
 }
 
 /// AC8 — No token_cooldown config: store still migrates to v5 and #59 lease/sync APIs work.
+/// Schema_version is asserted == 5 explicitly (Task 8 AC8).
 #[tokio::test]
 async fn phase2b_compat_no_cooldown_config_still_migrates_v5() {
-    let (_dir, url) = tmp_url();
+    let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     // sync with empty inventory is a no-op.
     let o = store
@@ -418,4 +419,16 @@ async fn phase2b_compat_no_cooldown_config_still_migrates_v5() {
         .await
         .unwrap();
     assert!(result.is_none());
+
+    // Explicit schema_version == 5 assertion (Task 8 AC8).
+    let db_path = dir.path().join("state.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open db for schema check");
+    let version: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query schema_version");
+    assert_eq!(version, 5, "schema_version must be 5 after migration");
 }

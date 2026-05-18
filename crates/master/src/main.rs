@@ -208,6 +208,13 @@ enum Commands {
     /// Sync the operator-owned account inventory (config desired state)
     /// into the durable account snapshot (Phase 2b #59). Idempotent.
     SyncAccounts,
+    /// Clear an active token-exhaustion cooldown for the given account
+    /// (Phase 2b #60). Idempotent: exits 0 even if no cooldown is active.
+    CooldownClear {
+        /// Account identity whose active cooldown to clear.
+        #[arg(long, value_name = "ACCOUNT_ID")]
+        account: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -282,6 +289,7 @@ fn main() -> ExitCode {
             repo_path,
         }) => run_open_pr_issue(&cli.config, issue_number, &repo_path),
         Some(Commands::SyncAccounts) => run_sync_accounts(&cli.config),
+        Some(Commands::CooldownClear { account }) => run_cooldown_clear(&cli.config, &account),
     }
 }
 
@@ -698,6 +706,57 @@ fn run_sync_accounts(config_path: &std::path::Path) -> ExitCode {
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "sync-accounts failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_cooldown_clear(config_path: &std::path::Path, account_id: &str) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        match state
+            .clear_cooldown(
+                account_id,
+                overmind::accounts::AuditActorKind::Operator,
+                &overmind::protocol::now_rfc3339(),
+                None,
+            )
+            .await
+        {
+            Ok(overmind::token_classifier::CooldownClearOutcome::Cleared) => {
+                println!("cooldown-clear: cleared account={account_id}");
+                ExitCode::SUCCESS
+            }
+            Ok(overmind::token_classifier::CooldownClearOutcome::NoActiveCooldown) => {
+                println!("cooldown-clear: no active cooldown account={account_id}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "cooldown-clear failed: {e:#}");
                 ExitCode::from(1)
             }
         }

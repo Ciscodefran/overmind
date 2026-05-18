@@ -20,6 +20,8 @@ pub struct MasterConfig {
     pub accounts: Vec<AccountEntry>,
     #[serde(default)]
     pub token_cooldown: TokenCooldownConfig,
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -125,6 +127,36 @@ fn default_min_cooldown_seconds() -> u64 {
 }
 fn default_max_cooldown_seconds() -> u64 {
     86400
+}
+
+/// Phase 2b (#63) operator-owned Execute-handoff retry caps. All fields
+/// are `serde(default)` so a config without this section uses the
+/// built-in caps (3 stage attempts / 6 job attempts). Validated by
+/// `validate()`. Mirrors `TokenCooldownConfig` (optional, defaulted —
+/// existing configs byte-compatibly still parse).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryPolicy {
+    #[serde(default = "default_stage_max_attempts")]
+    pub stage_max_attempts: u32,
+    #[serde(default = "default_job_max_attempts")]
+    pub job_max_attempts: u32,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            stage_max_attempts: default_stage_max_attempts(),
+            job_max_attempts: default_job_max_attempts(),
+        }
+    }
+}
+
+fn default_stage_max_attempts() -> u32 {
+    3
+}
+fn default_job_max_attempts() -> u32 {
+    6
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -400,6 +432,20 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
             return Err(to_err(format!(
                 "token_cooldown.default_cooldown_seconds ({}) outside [{}, {}]",
                 tc.default_cooldown_seconds, tc.min_cooldown_seconds, tc.max_cooldown_seconds
+            )));
+        }
+    }
+    {
+        let rp = &cfg.retry_policy;
+        if rp.stage_max_attempts == 0 || rp.job_max_attempts == 0 {
+            return Err(to_err(
+                "retry_policy.* attempts must be >= 1".to_string(),
+            ));
+        }
+        if rp.stage_max_attempts > rp.job_max_attempts {
+            return Err(to_err(format!(
+                "retry_policy.stage_max_attempts ({}) > job_max_attempts ({})",
+                rp.stage_max_attempts, rp.job_max_attempts
             )));
         }
     }
@@ -1296,5 +1342,26 @@ workers:
             super::load_from_path(&p).is_err(),
             "default<min must be rejected"
         );
+    }
+
+    #[test]
+    fn retry_policy_defaults_when_absent() {
+        let yaml = "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let cfg = super::load_from_path(&p).expect("loads without retry_policy");
+        assert_eq!(cfg.retry_policy.stage_max_attempts, 3);
+        assert_eq!(cfg.retry_policy.job_max_attempts, 6);
+    }
+
+    #[test]
+    fn retry_policy_invalid_rejected() {
+        let bad = "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\nretry_policy:\n  stage_max_attempts: 10\n  job_max_attempts: 2\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, bad).unwrap();
+        let err = super::load_from_path(&p).expect_err("stage>job must reject");
+        assert!(format!("{err}").contains("retry_policy.stage_max_attempts"), "{err}");
     }
 }

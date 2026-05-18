@@ -9,7 +9,9 @@
 use overmind::accounts::{AccountSnapshotInput, AuditActorKind};
 use overmind::state::StateStore;
 use overmind::token_classifier::{
-    sanitize_cooldown_summary, CooldownClearOutcome, CooldownRecordInput,
+    resolve_cooldown_until, sanitize_cooldown_summary, Classification, ClassificationSource,
+    ClassifierReason, Confidence, CooldownClearOutcome, CooldownPolicy, CooldownRecordInput,
+    ResetHint,
 };
 
 fn tmp_url() -> (tempfile::TempDir, String) {
@@ -395,6 +397,101 @@ async fn record_cooldown_with_clamp_evidence_persisted() {
     assert!(
         content.contains("clamped to 60s"),
         "evidence file must contain clamp evidence; got: {content}"
+    );
+
+    // I-1 regression: the persisted audit detail must contain the clamp text
+    // and must NOT be "[redacted]" (bounded_master_detail, not sanitize_detail).
+    let detail = store
+        .latest_audit_detail_for_account("acct-f")
+        .await
+        .unwrap();
+    let detail_str = detail.as_deref().unwrap_or("");
+    assert!(
+        detail_str.contains("clamped to"),
+        "audit detail must contain clamp evidence; got: {detail_str:?}"
+    );
+    assert_ne!(
+        detail_str, "[redacted]",
+        "audit detail must not be redacted; got: {detail_str:?}"
+    );
+}
+
+/// I-1 regression (AC5): a clamp produced by resolve_cooldown_until (retry_after 5s,
+/// policy min 60s) survives the record_cooldown → audit-detail roundtrip WITHOUT
+/// being redacted. The detail must CONTAIN "clamped to" and must NOT equal "[redacted]".
+/// D9 no-leak: the credential marker never appears in the audit detail even via this path.
+#[tokio::test]
+async fn clamp_evidence_audit_detail_survives_un_redacted() {
+    let (_dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(
+            &[acct("acct-g")],
+            AuditActorKind::Master,
+            "2026-05-18T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+
+    // Produce a clamped ResolvedCooldown (retry_after 5s; min 60s → clamp up).
+    let policy = CooldownPolicy {
+        default_seconds: 7200,
+        min_seconds: 60,
+        max_seconds: 86400,
+    };
+    let classification = Classification::ExhaustedParsed {
+        reason: ClassifierReason::RateLimited,
+        confidence: Confidence::High,
+        source: ClassificationSource::ResetHint,
+        reset_hint: Some(ResetHint {
+            retry_after_seconds: Some(5),
+            reset_at_rfc3339: None,
+        }),
+    };
+    let now_str = "2026-05-18T01:00:00.000Z";
+    let resolved = resolve_cooldown_until(&classification, &policy, now_str)
+        .expect("resolve_cooldown_until must succeed");
+    // Sanity: clamp evidence must be present (5s < 60s min).
+    let clamp_ev = resolved
+        .clamp_evidence
+        .as_deref()
+        .expect("clamp evidence must be Some for retry_after 5s with min 60s");
+    assert!(
+        clamp_ev.contains("clamped to"),
+        "clamp evidence from resolve_cooldown_until must contain 'clamped to'; got: {clamp_ev:?}"
+    );
+
+    let rec = CooldownRecordInput {
+        account_id: "acct-g".to_string(),
+        provider: "claude".to_string(),
+        classifier_reason: ClassifierReason::RateLimited.as_str().to_string(),
+        confidence: Confidence::High.as_str().to_string(),
+        source: ClassificationSource::ResetHint.as_str().to_string(),
+        stage_attempt_id: None,
+        cooldown_started_at: now_str.to_string(),
+        cooldown_until: resolved.cooldown_until_rfc3339.clone(),
+        clamp_evidence: resolved.clamp_evidence.clone(),
+    };
+    store.record_cooldown(&rec, None, now_str).await.unwrap();
+
+    // The audit detail must survive un-redacted through the persistence sink.
+    let detail = store
+        .latest_audit_detail_for_account("acct-g")
+        .await
+        .unwrap();
+    let detail_str = detail.as_deref().unwrap_or("");
+    assert!(
+        detail_str.contains("clamped to"),
+        "I-1: audit detail must contain clamp evidence after record_cooldown; got: {detail_str:?}"
+    );
+    assert_ne!(
+        detail_str, "[redacted]",
+        "I-1: audit detail must not be redacted (bounded_master_detail fix); got: {detail_str:?}"
+    );
+    // D9 no-leak: credential marker absent from the audit detail.
+    assert!(
+        !detail_str.contains("SUPERSECRETTOKEN"),
+        "D9: audit detail must not contain raw credential evidence; got: {detail_str:?}"
     );
 }
 

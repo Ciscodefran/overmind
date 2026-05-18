@@ -1219,6 +1219,11 @@ impl StateStore {
     ///
     /// Raw evidence is NEVER written into any DB column — only the restricted
     /// file; the row stores only `raw_evidence_ref`.
+    ///
+    /// Callers MUST pass Millis-format RFC3339 timestamps (e.g. from
+    /// `overmind::protocol::now_rfc3339()`) for `cooldown_started_at`,
+    /// `cooldown_until`, and `now` so the lexical `cooldown_until > ?now`
+    /// compare in `active_cooldown_for` is byte-correct (D7 contract).
     pub async fn record_cooldown(
         &self,
         rec: &crate::token_classifier::CooldownRecordInput,
@@ -1301,7 +1306,15 @@ impl StateStore {
             )
             .context("insert account_cooldowns row")?;
 
-            // Sanitized detail for the audit event.
+            // Master-authored audit detail: use bounded_master_detail (NOT
+            // sanitize_detail) because this string is entirely master-composed
+            // — closed-enum as_str() values + the master-composed clamp
+            // evidence from resolve_cooldown_until. sanitize_detail's ≥32-char
+            // entropy-blob rule would falsely redact realistic clamp sentences
+            // (e.g. "cooldown started; provider hint retry_after 5s (5s)
+            // clamped to 60s by min 60 max 86400") to "[redacted]", destroying
+            // AC5's audit evidence (I-1 / MAJOR-1 root cause at the sink).
+            // Raw provider evidence never reaches this path (D8/D9).
             let detail_str = match &rec.clamp_evidence {
                 Some(ce) => format!("cooldown started; {}", ce),
                 None => format!(
@@ -1309,7 +1322,7 @@ impl StateStore {
                     rec.classifier_reason, rec.confidence
                 ),
             };
-            let detail = crate::accounts::sanitize_detail(Some(&detail_str));
+            let detail = crate::token_classifier::bounded_master_detail(&detail_str);
 
             tx.execute(
                 "INSERT INTO account_audit_events
@@ -1343,6 +1356,10 @@ impl StateStore {
     /// Lazy eligibility query (D7): the most-recent non-cleared cooldown row
     /// for `account_id` where `cooldown_until > now`. Returns `None` when
     /// the account has no active cooldown (expired or cleared or absent).
+    ///
+    /// Callers MUST pass a Millis-format RFC3339 `now` string (e.g. from
+    /// `overmind::protocol::now_rfc3339()`) so the lexical
+    /// `cooldown_until > ?now` compare is byte-correct (D7 contract).
     pub async fn active_cooldown_for(
         &self,
         account_id: &str,

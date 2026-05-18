@@ -2,8 +2,9 @@
 //! pure cooldown-duration resolution.
 //!
 //! PURE leaf module: NO I/O, no sqlite, no tokio, no provider calls. It
-//! depends only on `crate::accounts::{sanitize_detail, is_credential_like}`
-//! for the sanitized operator summary. Classifier results are a SEPARATE
+//! depends only on `crate::accounts::sanitize_detail` (which reaches
+//! `is_credential_like` transitively) for the sanitized operator summary.
+//! Classifier results are a SEPARATE
 //! vocabulary from operator-visible Workpad `ReasonCode`s (#60 adds no
 //! new ReasonCode / WorkpadState).
 
@@ -412,6 +413,25 @@ pub fn sanitize_cooldown_summary(a: &ActiveCooldown) -> String {
         a.cooldown_until,
         a.raw_evidence_ref.as_deref().unwrap_or("none")
     )
+}
+
+/// Bound + control-strip MASTER-AUTHORED audit text (closed-enum reasons +
+/// the master-composed clamp evidence from `resolve_cooldown_until`). It is
+/// NOT run through `accounts::sanitize_detail`'s credential/entropy-blob
+/// redaction because no raw provider evidence ever reaches an audit `detail`
+/// (raw evidence goes ONLY to the restricted 0600 file — D8/D9); the only
+/// inputs here are closed-enum `as_str()` values and the master-composed
+/// clamp string from `resolve_cooldown_until`. Same rationale as
+/// `resolve_cooldown_until`'s no-sanitize note: `sanitize_detail`'s ≥32-char
+/// entropy-blob rule would falsely redact long master-authored sentences to
+/// `"[redacted]"`, hollowing AC5's audit evidence.
+pub fn bounded_master_detail(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let t = cleaned.trim();
+    t.chars().take(256).collect()
 }
 
 #[cfg(test)]

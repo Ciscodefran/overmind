@@ -1202,6 +1202,18 @@ Task-7 Step-3 was descriptive (not a verbatim code block), so these are code fix
 
 **Synced by:** implementer Task-9 commit `353f081`.
 
+### D4 (final holistic review) — I-1: clamp evidence re-redacted to `[redacted]` at the persistence sink (AC5 gap)
+
+**Symptom:** the MAJOR-1 fix was correctly applied in `token_classifier::resolve_cooldown_until` (clamp evidence master-composed, NOT through `sanitize_detail`), but `state::record_cooldown` then re-wrapped the `cooldown_started` audit detail (which embeds the clamp evidence) in `accounts::sanitize_detail` — whose ≥32-char entropy-blob rule deterministically redacts a realistic clamp string to `"[redacted]"`. `rec.clamp_evidence` is persisted ONLY in that audit detail, so AC5's "sanity-clamped WITH audit evidence" was hollowed; the prior clamp test gave false confidence (only checked a separately-supplied `raw_evidence` arg).
+
+**Root cause / locked design clarification:** there are TWO classes of audit text and they need different handling — **untrusted free-text** (operator `clear_cooldown` reason, anything non-master) → `accounts::sanitize_detail` (redaction is correct); **master-authored** text (closed-enum `as_str()` + the `resolve_cooldown_until` clamp string; NO raw provider evidence ever reaches an audit `detail` — raw evidence goes ONLY to the restricted 0600 file) → the new pure `token_classifier::bounded_master_detail(&str)` (control-strip + ≤256 truncate, NO entropy/credential redaction). `record_cooldown`'s `cooldown_started` detail uses `bounded_master_detail`; every other sink keeps `sanitize_detail`. accounts.rs stays frozen (the helper lives in the pure leaf `token_classifier.rs`).
+
+**Correction (plan==code synced):** `bounded_master_detail` added to `token_classifier.rs`; `record_cooldown` uses it for the `cooldown_started` detail; regression test `clamp_evidence_audit_detail_survives_un_redacted` (records a genuinely-clamping cooldown via `resolve_cooldown_until`, reads back `latest_audit_detail_for_account`, asserts the detail contains `"clamped to"`, is `!= "[redacted]"`, and is still credential-marker-free) + the existing clamp test strengthened to read the persisted detail. M-1 (token_classifier.rs:5 doc dropped the unused `is_credential_like`) and N-1 (Millis-format caller-contract doc on `record_cooldown`/`active_cooldown_for`) also applied.
+
+**Verified post-fix:** clippy `-D warnings` zero; fmt clean; `cooldown_lifecycle` 8 pass (incl. the new regression + the still-green D9 no-leak); e2e `[slice60_e2e] ALL OK`; full workspace **525 passed, 1 ignored**; tree clean.
+
+**Synced by:** implementer commit `93887ef` + the plan-sync commit recorded alongside the final holistic review.
+
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 
 ---

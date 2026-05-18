@@ -56,7 +56,7 @@ All rules live ONCE in `accounts.rs` pure helpers and return `Result<(), String>
 - `account_id`: non-empty; matches the internal-slug grammar `^[a-z0-9][a-z0-9_-]{0,63}$` (lowercase, bounded ≤64 — it is internal-only and never rendered, so keep it boring/safe); NOT credential-like.
 - `alias` / `group`: non-empty; ≤64 chars; every char `is_ascii_graphic() || == ' '` (no control/newline/tab); contains no `@` (rejects an email-shaped display string); NOT credential-like. These are the GitHub-safe display snapshots later slices render.
 - `credential_ref`: non-empty; ≤256 chars; NOT credential-like (it must be a *reference*, never the secret itself); no `..` path traversal; matches the safe ref grammar `^(env:[A-Z_][A-Z0-9_]*|file:/[A-Za-z0-9_./-]+|[A-Za-z0-9_./:-]{1,256})$`.
-- `is_credential_like(s) -> bool` (THE single shared heuristic, used to reject credential-like `account_id`/`alias`/`group`/`credential_ref`): true if `s` contains ASCII whitespace, OR contains `=`, OR has a known secret prefix (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox`, `AKIA`, `ASIA`, `-----BEGIN`, `Bearer `, case-insensitive), OR is a long high-entropy-ish blob (len ≥ 40 AND ≥ 32 of the chars are `[A-Za-z0-9+/=_-]` with both an ASCII letter and digit present). Conservative-but-real; documented as deliberately heuristic (a typed credential schema is out of #59 — flagged in Locked-decision notes).
+- `is_credential_like(s) -> bool` (THE single shared heuristic, used to reject credential-like `account_id`/`alias`/`group`/`credential_ref`): true if `s` contains ASCII whitespace, OR contains `=`, OR has a known secret prefix (`sk-`, `ghp_`, `gho_`, `github_pat_`, `xox`, `AKIA`, `ASIA`, `-----BEGIN`, `Bearer `, case-insensitive), OR is a long high-entropy-ish blob (len ≥ 32 AND ≥ 32 of the chars are `[A-Za-z0-9+/=_-]` with both an ASCII letter and digit present — the length gate matches the blobish gate at 32). Conservative-but-real; documented as deliberately heuristic (a typed credential schema is out of #59 — flagged in Locked-decision notes).
 - `weight`: must be `>= 1` (0 is invalid — "disabled is a separate state, not weight 0"; the issue's "invalid weights"); no explicit upper clamp (u32) but `weight == 0` is the only reject.
 - `max_concurrent_leases`: must be `>= 1` (0 invalid; default 1; >1 supported).
 - duplicate detection: `account_id` compared case-insensitively, `alias` compared case-insensitively — a duplicate of either across the inventory is rejected (`find_duplicate_account_id`, `find_duplicate_alias`).
@@ -665,7 +665,7 @@ pub fn is_credential_like(s: &str) -> bool {
     if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
-    if s.len() >= 40 {
+    if s.len() >= 32 {
         let blobish = s
             .chars()
             .filter(|c| {
@@ -2840,7 +2840,17 @@ EOF
 
 ## Execution-discovered plan defect
 
-(Executors append any defect found while implementing — symptom, root cause, the plan correction applied, and the commit that synced plan==code. Empty until execution. The #45–#51 convention: when execution finds the plan wrong, FIX the committed plan to match reality and record it here, do not silently diverge.)
+(Executors append any defect found while implementing — symptom, root cause, the plan correction applied, and the commit that synced plan==code. The #45–#51 convention: when execution finds the plan wrong, FIX the committed plan to match reality and record it here, do not silently diverge.)
+
+### D1 (Task 3) — `is_credential_like` length gate off-by-one vs the entropy test string
+
+**Symptom:** Task 3 Step 1 asserts `is_credential_like("Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3")` is `true`, but the Step-3 `is_credential_like` long-entropy-blob branch was gated on `s.len() >= 40`. That string is **39 chars** (13 × 3-char groups) — one below 40 — so it had no whitespace/`=`/known-prefix and the test would FAIL. The adversarial review did not catch this off-by-one (test string length vs the `>= 40` literal).
+
+**Root cause:** D3's prose said "len ≥ 40 AND ≥ 32 [blobish]" — the `40` was a typo/rounding inconsistent with the `blobish >= 32` companion gate and with the 39-char fixture the plan itself authored as the positive case.
+
+**Correction (plan==code synced):** the length gate is `s.len() >= 32` (matches the `blobish >= 32` gate; strictly more conservative — catches 32–39-char high-entropy blobs too, aligning with D3/D9's safety intent). D3 prose updated to "len ≥ 32 AND ≥ 32 …". Verified: all 10 `accounts_tests` pass; the other "not credential-like" fixtures (`env:CLAUDE_TOKEN`/`vault-acct-a`/`team-alpha` are all < 32 chars; `"a".repeat(400)`→256 a's has no digit so the `has_digit` guard still excludes it) are unaffected; full workspace **490 passed, 1 ignored**.
+
+**Synced by:** the implementer's Task-3 commit `85615bc` (code) + the plan-sync commit recorded alongside the Task-3 review.
 
 ---
 

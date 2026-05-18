@@ -192,7 +192,10 @@ enum Bucket {
 /// `DispatchPlan` (no I/O, time, env, RNG, or HashMap iteration into output).
 pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
     // ---- Step A: selector candidate projection (1:1, auth_health_ok=true).
-    let selector_candidates: Vec<crate::account_selector::SelectorCandidate> = input
+    // `mut` (#62 D5/EXEC-D5): the Step-D walk decrements the SELECTED
+    // account's working `active_lease_count` on each emitted Start so a
+    // later same-round candidate sees that account LeaseCapacitySaturated.
+    let mut selector_candidates: Vec<crate::account_selector::SelectorCandidate> = input
         .accounts
         .iter()
         .map(|a| crate::account_selector::SelectorCandidate {
@@ -356,7 +359,9 @@ pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
                     }
                 } else {
                     remaining -= 1;
-                    DispatchAction::Start {
+                    // Capture before `account_id` is moved into the Start.
+                    let chosen_account_id = account_id.clone();
+                    let start = DispatchAction::Start {
                         issue_number,
                         job_id,
                         attempt_id,
@@ -366,7 +371,21 @@ pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
                         group,
                         rank,
                         audit,
+                    };
+                    // #62 D6/EXEC-D5: intra-round per-account lease-slot
+                    // consumption — a same-round Start saturates its account
+                    // so the next candidate's select_account sees it
+                    // LeaseCapacitySaturated (deterministic full
+                    // multi-account utilization; AC1/AC2). Only an EMITTED
+                    // Start consumes an account slot; a Queued candidate
+                    // (lane exhausted, above) did NOT and must NOT bump.
+                    if let Some(sc) = selector_candidates
+                        .iter_mut()
+                        .find(|c| c.account_id == chosen_account_id)
+                    {
+                        sc.active_lease_count = sc.active_lease_count.saturating_add(1);
                     }
+                    start
                 }
             }
             crate::account_selector::SelectionOutcome::NoEligibleAllCooldown { audit } => {
@@ -1224,6 +1243,168 @@ mod dispatch_tests {
                 }
             ));
         }
+    }
+
+    // ---- 5b. #62 D5/EXEC-D5: intra-round per-account lease-slot consumption.
+
+    /// One account, `max_concurrent_leases:1`, `active_lease_count:0`.
+    fn acct_cap1(id: &str) -> AccountFacts {
+        AccountFacts {
+            max_concurrent_leases: 1,
+            ..acct_ok(id)
+        }
+    }
+
+    /// #62 AC1/AC2: TWO equally-weighted, never-selected, single-slot
+    /// accounts + TWO Tier-B candidates + lane_capacity 2 ⇒ TWO `Start`s
+    /// on DISTINCT accounts (the first Start saturates its account so the
+    /// second candidate's `select_account` cannot re-pick it — the #61
+    /// `LeaseCapacitySaturated` hard filter fires on the working copy).
+    /// PRE-fix this could pick the SAME account for both (per-issue seed
+    /// `"t:<issue>"` flips the weighted-LRU hash tiebreak), wasting a free
+    /// account + making `started` wall-clock-nondeterministic.
+    #[test]
+    fn two_equal_accounts_two_candidates_start_on_distinct_accounts() {
+        let accounts = vec![
+            AccountFacts {
+                account_id: "acct-x".into(),
+                alias: "acct-x-alias".into(),
+                group: "grp-x".into(),
+                provider: "anthropic".into(),
+                enabled: true,
+                tombstoned: false,
+                weight: 1,
+                max_concurrent_leases: 1,
+                active_lease_count: 0,
+                active_cooldown: false,
+                last_selected_at: None,
+            },
+            AccountFacts {
+                account_id: "acct-y".into(),
+                alias: "acct-y-alias".into(),
+                group: "grp-y".into(),
+                provider: "anthropic".into(),
+                enabled: true,
+                tombstoned: false,
+                weight: 1,
+                max_concurrent_leases: 1,
+                active_lease_count: 0,
+                active_cooldown: false,
+                last_selected_at: None,
+            },
+        ];
+        let candidates = vec![
+            cand(10, DispatchVerdictKind::Allow),
+            cand(20, DispatchVerdictKind::Allow),
+        ];
+        let inp = DispatchInput {
+            now: "2026-05-18T00:00:00Z".into(),
+            lane_capacity: 2,
+            in_flight_leases: 0,
+            candidates,
+            accounts,
+            policy: AccountPolicy::default(),
+            tiebreak_seed: "t".into(),
+        };
+        let plan = plan_dispatch(&inp);
+
+        let start_accounts: std::collections::BTreeSet<String> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                DispatchAction::Start { account_id, .. } => Some(account_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let start_count = plan
+            .actions
+            .iter()
+            .filter(|a| matches!(a, DispatchAction::Start { .. }))
+            .count();
+        assert_eq!(start_count, 2, "exactly two Starts: {plan:?}");
+        assert_eq!(
+            start_accounts.len(),
+            2,
+            "the two Starts must be on DISTINCT accounts: {plan:?}"
+        );
+        assert_eq!(
+            start_accounts,
+            ["acct-x".to_string(), "acct-y".to_string()]
+                .into_iter()
+                .collect(),
+            "both eligible accounts are utilized: {plan:?}"
+        );
+        assert_eq!(plan.summary.started, 2);
+        assert_eq!(plan.summary.queued, 0);
+        assert_eq!(plan.summary.no_eligible, 0);
+
+        // Determinism: same input ⇒ identical whole plan.
+        let plan2 = plan_dispatch(&inp);
+        assert_eq!(plan, plan2, "plan_dispatch must be deterministic");
+    }
+
+    /// #62 AC1: ONE single-slot account + TWO Tier-B candidates +
+    /// lane_capacity 2 ⇒ exactly ONE `Start`; the SECOND candidate gets
+    /// `NoEligibleAccount` (intra-round the only account is now
+    /// `LeaseCapacitySaturated`, so #61's no-eligible ladder returns
+    /// `NoSelectionReason::CapacityAllSaturated` ⇒ `Blocked`). It does NOT
+    /// take a second lease. Deterministic (double-call assert_eq).
+    #[test]
+    fn single_account_two_candidates_second_is_no_eligible_capacity() {
+        let candidates = vec![
+            cand(10, DispatchVerdictKind::Allow),
+            cand(20, DispatchVerdictKind::Allow),
+        ];
+        let inp = input(2, 0, candidates, vec![acct_cap1("solo")]);
+        let plan = plan_dispatch(&inp);
+
+        let non_skip: Vec<&DispatchAction> = plan
+            .actions
+            .iter()
+            .filter(|a| !matches!(a, DispatchAction::Skip { .. }))
+            .collect();
+        assert_eq!(non_skip.len(), 2, "two walked actions: {plan:?}");
+        // Issue 10 Starts on the only account.
+        match non_skip[0] {
+            DispatchAction::Start {
+                issue_number,
+                account_id,
+                ..
+            } => {
+                assert_eq!(*issue_number, 10);
+                assert_eq!(account_id, "solo");
+            }
+            other => panic!("expected Start for issue 10, got {other:?}"),
+        }
+        // Issue 20: the account is intra-round-saturated ⇒ #61's
+        // all-saturated ladder ⇒ NoEligibleAccount{Blocked,
+        // capacity_all_saturated}. (Documented: the single-account
+        // all-saturated #61 variant is `NoSelectionReason::
+        // CapacityAllSaturated` ⇒ `NoEligibleBlocked`, NOT AllCooldown.)
+        match non_skip[1] {
+            DispatchAction::NoEligibleAccount {
+                issue_number,
+                outcome,
+                no_selection_reason,
+                ..
+            } => {
+                assert_eq!(*issue_number, 20);
+                assert_eq!(*outcome, NoEligibleKind::Blocked);
+                assert_eq!(
+                    no_selection_reason.as_deref(),
+                    Some("capacity_all_saturated"),
+                    "single saturated account ⇒ capacity_all_saturated"
+                );
+            }
+            other => panic!("expected NoEligibleAccount for issue 20, got {other:?}"),
+        }
+        assert_eq!(plan.summary.started, 1);
+        assert_eq!(plan.summary.no_eligible, 1);
+        assert_eq!(plan.summary.queued, 0);
+
+        // Determinism: same input ⇒ identical whole plan.
+        let plan2 = plan_dispatch(&inp);
+        assert_eq!(plan, plan2, "plan_dispatch must be deterministic");
     }
 
     // ---- 6. no-eligible blocked -------------------------------------------

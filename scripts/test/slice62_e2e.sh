@@ -96,22 +96,20 @@ YAML
 REPO="$WORK/repo"
 mkdir -p "$REPO"
 
-# --- Bootstrap: sync ONE enabled account with max_concurrent_leases=2 ---
-# Determinism rationale (AC1 "deterministic eval"): the PURE `plan_dispatch`
-# does NOT decrement account availability between the two same-round
-# selections (it is a no-mutation snapshot — by design), and the per-issue
-# `tiebreak_seed` is `"<now>:<issue_number>"` with `now` = the CLI's real
-# wall clock. With TWO equally-weighted, never-selected (LRU-tied) accounts
-# the seeded-hash tiebreak can resolve BOTH issues onto the SAME account
-# for some wall-clock values (then the 2nd hits AccountAtCapacity ⇒
-# Queued) — a documented design property, NOT a defect: the canonical
-# `dispatch_lifecycle::dispatch_once_starts_parallel_leases` pins a FIXED
-# `NOW` to assert started==2 deterministically. The CLI cannot inject a
-# fixed `now`, so this offline smoke uses a single account whose
-# `max_concurrent_leases: 2` admits BOTH ready issues — selection has no
-# tie to break (one candidate), so `started=2` is deterministic while
-# still exercising REAL parallel leases / stage_attempts / selections and
-# AC1's "starts ≤ lease+lane capacity" (lane_capacity=2, leases cap=2).
+# --- Bootstrap: sync TWO enabled, equally-weighted accounts ---
+# Determinism rationale (AC1 "deterministic eval" + AC2 "concurrent jobs"):
+# the PURE `plan_dispatch` models intra-round per-account lease-slot
+# consumption — each emitted `Start` decrements the SELECTED account's
+# working `active_lease_count`, so the NEXT same-round candidate's #61
+# `select_account` sees that account `LeaseCapacitySaturated` (the hard
+# filter) and is forced onto the OTHER eligible account (#62 D6/EXEC-D5
+# fix). With TWO equally-weighted, never-selected accounts (each default
+# `max_concurrent_leases`) the two ready issues (601/602) therefore Start
+# on the TWO DISTINCT accounts DETERMINISTICALLY — the genuine AC1/AC2
+# multi-account parallel demonstration. (Pre-fix the static pre-round
+# snapshot let the per-issue seeded-hash tiebreak re-pick ONE account for
+# both issues for some wall-clock `now`, wasting the 2nd free account +
+# making `started` nondeterministic; that is now FIXED, not masked.)
 mk_cfg '  - account_id: acct-62a
     alias: Pool62A
     group: team-62a
@@ -119,10 +117,16 @@ mk_cfg '  - account_id: acct-62a
     credential_ref: env:ACCT_62A
     enabled: true
     weight: 1
-    max_concurrent_leases: 2'
+  - account_id: acct-62b
+    alias: Pool62B
+    group: team-62b
+    provider: claude
+    credential_ref: env:ACCT_62B
+    enabled: true
+    weight: 1'
 OUT="$("$BIN" --config "$WORK/c.yaml" sync-accounts)"
-echo "$OUT" | grep -q "created=1" || fail "initial sync should create 1: $OUT"
-ok "bootstrap sync-accounts created=1 (max_concurrent_leases=2)"
+echo "$OUT" | grep -q "created=2" || fail "initial sync should create 2: $OUT"
+ok "bootstrap sync-accounts created=2 (two equally-weighted accounts)"
 
 # --- AC4/no-migration: schema_version == 6, v6 tables + last_selected_at ---
 V="$(python3 - "$DB" <<'PY'
@@ -157,20 +161,29 @@ fi
 echo "$D1" | grep -q 'started=' || fail "summary missing started=: $D1"
 echo "$D1" | grep -q 'queued=' || fail "summary missing queued=: $D1"
 echo "$D1" | grep -q 'lane_capacity=' || fail "summary missing lane_capacity=: $D1"
-# AC1: deterministic eval — both ready issues (601/602) Start, bounded by
-# lane_capacity=2 and the account's max_concurrent_leases=2 (no queueing).
+# AC1/AC2: deterministic eval — both ready issues (601/602) Start in
+# parallel, bounded by lane_capacity=2; the intra-round per-account
+# lease-slot consumption (#62 D6/EXEC-D5) forces them onto the TWO
+# DISTINCT accounts deterministically (no queueing).
 echo "$D1" | grep -q 'started=2' || fail "AC1 expected started=2 (deterministic): $D1"
 echo "$D1" | grep -q 'lane_capacity=2' || fail "AC1 expected lane_capacity=2: $D1"
 echo "$D1" | grep -q 'queued=0' || fail "AC1 capacity sufficient, expected queued=0: $D1"
-if grep -q 'acct-62a' <<<"$D1"; then fail "summary leaked raw account_id acct-62a: $D1"; fi
-ok "AC1/AC5 dispatch-once deterministic started=2, sanitized summary, no raw account_id"
+if grep -qE 'acct-62a|acct-62b' <<<"$D1"; then fail "summary leaked raw account_id: $D1"; fi
+ok "AC1/AC2/AC5 dispatch-once deterministic started=2, sanitized summary, no raw account_id"
 
 # AC6: each ready issue (601/602) ⇒ a started stage attempt ⇒ 1 lease +
-# 1 stage_attempt + 1 selection-audit row.
+# 1 stage_attempt + 1 selection-audit row; AC1/AC2: the 2 active leases
+# are on the 2 DISTINCT accounts (count(DISTINCT account_id)==2).
 NL="$(python3 - "$DB" <<'PY'
 import sqlite3,sys
 c=sqlite3.connect(sys.argv[1])
 print(c.execute("SELECT count(*) FROM account_leases WHERE released_at IS NULL").fetchone()[0])
+PY
+)"
+NLD="$(python3 - "$DB" <<'PY'
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1])
+print(c.execute("SELECT count(DISTINCT account_id) FROM account_leases WHERE released_at IS NULL").fetchone()[0])
 PY
 )"
 NS="$(python3 - "$DB" <<'PY'
@@ -186,9 +199,10 @@ print(c.execute("SELECT count(*) FROM account_selections WHERE outcome_kind='sel
 PY
 )"
 [[ "$NL" == "2" ]] || fail "AC6 expected 2 active leases, got $NL"
+[[ "$NLD" == "2" ]] || fail "AC1/AC2 expected 2 leases on 2 DISTINCT accounts, got distinct=$NLD"
 [[ "$NS" == "2" ]] || fail "AC6 expected 2 stage_attempts, got $NS"
 [[ "$NSEL" == "2" ]] || fail "AC6 expected 2 selected selection-audit rows, got $NSEL"
-ok "AC6 2 leases + 2 stage_attempts + 2 selection-audit rows"
+ok "AC6 2 leases (on 2 DISTINCT accounts) + 2 stage_attempts + 2 selection-audit rows"
 
 # --- AC2/AC3: a 2nd dispatch-once is idempotent (active-leased jobs
 # excluded; the SINGLE-job no-overlapping-attempts invariant) ---

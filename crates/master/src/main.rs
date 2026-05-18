@@ -205,6 +205,9 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Sync the operator-owned account inventory (config desired state)
+    /// into the durable account snapshot (Phase 2b #59). Idempotent.
+    SyncAccounts,
 }
 
 fn main() -> ExitCode {
@@ -278,6 +281,7 @@ fn main() -> ExitCode {
             issue_number,
             repo_path,
         }) => run_open_pr_issue(&cli.config, issue_number, &repo_path),
+        Some(Commands::SyncAccounts) => run_sync_accounts(&cli.config),
     }
 }
 
@@ -629,6 +633,75 @@ fn run_reset_nfs_marker(config_path: &std::path::Path) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn run_sync_accounts(config_path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2); // codebase config-error convention
+        }
+    };
+    let mut inputs = Vec::with_capacity(cfg.accounts.len());
+    for a in &cfg.accounts {
+        match overmind::accounts::snapshot_input_from_entry(
+            &a.account_id,
+            &a.alias,
+            &a.group,
+            &a.provider,
+            &a.credential_ref,
+            a.enabled,
+            a.weight,
+            a.max_concurrent_leases,
+        ) {
+            Ok(i) => inputs.push(i),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "account {:?} invalid: {e}", a.account_id);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state =
+            match overmind::state::StateStore::open(&cfg.master.database_url).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                    return ExitCode::from(1);
+                }
+            };
+        match state
+            .sync_accounts(
+                &inputs,
+                overmind::accounts::AuditActorKind::Master,
+                &overmind::protocol::now_rfc3339(),
+            )
+            .await
+        {
+            Ok(o) => {
+                println!(
+                    "sync-accounts: created={} updated={} untombstoned={} tombstoned={} unchanged={}",
+                    o.created, o.updated, o.untombstoned, o.tombstoned, o.unchanged
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "sync-accounts failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
 }
 
 fn run_claim_issue(

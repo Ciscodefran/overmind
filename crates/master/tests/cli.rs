@@ -1125,3 +1125,31 @@ workers: []
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no enabled workers"), "stderr: {stderr}");
 }
+
+#[test]
+fn sync_accounts_cli_syncs_and_reports_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg = dir.path().join("c.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\naccounts:\n  - account_id: acct-a\n    alias: Alpha\n    group: team-a\n    provider: claude\n    credential_ref: env:ACCT_A\n    enabled: true\n    weight: 1\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg)
+        .arg("sync-accounts")
+        .output()
+        .expect("spawn overmind sync-accounts");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("created=1"), "stdout: {stdout}");
+}

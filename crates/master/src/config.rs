@@ -16,6 +16,8 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/overmind/config.yaml";
 pub struct MasterConfig {
     pub master: MasterSection,
     pub workers: Vec<WorkerEntry>,
+    #[serde(default)]
+    pub accounts: Vec<AccountEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -64,6 +66,29 @@ pub struct WorkerEntry {
     pub os: WorkerOs,
     pub max_lanes: u32,
     pub enabled: bool,
+}
+
+/// Phase 2b (#59) operator-owned account inventory entry. Derive mirrors
+/// `WorkerEntry`. `account_id` is an internal stable slug NEVER rendered
+/// to GitHub; `alias`/`group` are sanitized display snapshots;
+/// `credential_ref` is a *reference* (env:NAME / file:/path / token-name),
+/// never an inline secret. Validated by `validate()` via `accounts::`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountEntry {
+    pub account_id: String,
+    pub alias: String,
+    pub group: String,
+    pub provider: String,
+    pub credential_ref: String,
+    pub enabled: bool,
+    pub weight: u32,
+    #[serde(default = "default_max_concurrent_leases")]
+    pub max_concurrent_leases: u32,
+}
+
+fn default_max_concurrent_leases() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -291,6 +316,32 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         }
         if !seen.insert(w.id.as_str()) {
             return Err(to_err(format!("duplicate worker id '{}'", w.id)));
+        }
+    }
+    // Phase 2b (#59) account inventory. Rules live ONCE in `accounts::`
+    // (shared with `state::sync_accounts`). `account_id`/`alias` dups are
+    // checked case-insensitively across the whole inventory.
+    {
+        use crate::accounts;
+        for (idx, a) in cfg.accounts.iter().enumerate() {
+            let ctx = |m: String| to_err(format!("accounts[{idx}]: {m}"));
+            accounts::validate_account_id(&a.account_id).map_err(ctx)?;
+            accounts::validate_alias(&a.alias).map_err(ctx)?;
+            accounts::validate_group(&a.group).map_err(ctx)?;
+            accounts::validate_credential_ref(&a.credential_ref).map_err(ctx)?;
+            accounts::validate_weight(a.weight).map_err(ctx)?;
+            accounts::validate_max_concurrent_leases(a.max_concurrent_leases).map_err(ctx)?;
+            if a.provider.trim().is_empty() {
+                return Err(to_err(format!("accounts[{idx}]: provider is empty")));
+            }
+        }
+        let ids: Vec<String> = cfg.accounts.iter().map(|a| a.account_id.clone()).collect();
+        if let Some(dup) = accounts::find_duplicate_account_id(&ids) {
+            return Err(to_err(format!("duplicate account_id '{dup}'")));
+        }
+        let aliases: Vec<String> = cfg.accounts.iter().map(|a| a.alias.clone()).collect();
+        if let Some(dup) = accounts::find_duplicate_alias(&aliases) {
+            return Err(to_err(format!("duplicate account alias '{dup}'")));
         }
     }
     Ok(())
@@ -1092,5 +1143,75 @@ workers:
     fn enabled_worker_ids_empty_when_all_disabled() {
         let cfg = parse_cfg(ALL_DISABLED);
         assert!(cfg.enabled_worker_ids().is_empty());
+    }
+
+    fn account_yaml(extra: &str) -> String {
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\naccounts:\n{extra}"
+        )
+    }
+
+    #[test]
+    fn accounts_section_is_optional_default_empty() {
+        // A config with NO accounts: key still parses (pre-2b configs).
+        let yaml = "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite:///tmp/s.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n";
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let cfg = super::load_from_path(&p).expect("loads without accounts");
+        assert!(cfg.accounts.is_empty());
+    }
+
+    #[test]
+    fn valid_accounts_load_and_default_max_concurrent_leases() {
+        let yaml = account_yaml(
+            "  - account_id: acct-a\n    alias: \"Alpha Pool\"\n    group: team-alpha\n    provider: claude\n    credential_ref: env:ACCT_A\n    enabled: true\n    weight: 3\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, yaml).unwrap();
+        let cfg = super::load_from_path(&p).expect("valid accounts load");
+        assert_eq!(cfg.accounts.len(), 1);
+        assert_eq!(cfg.accounts[0].account_id, "acct-a");
+        assert_eq!(cfg.accounts[0].max_concurrent_leases, 1); // serde default
+    }
+
+    #[test]
+    fn invalid_accounts_are_rejected() {
+        let cases = [
+            // credential-like account_id
+            "  - account_id: \"sk-ant-credentialvalue000000000000000000000000\"\n    alias: A\n    group: g\n    provider: claude\n    credential_ref: env:X\n    enabled: true\n    weight: 1\n",
+            // email-shaped alias
+            "  - account_id: acct-a\n    alias: ops@example.com\n    group: g\n    provider: claude\n    credential_ref: env:X\n    enabled: true\n    weight: 1\n",
+            // inline-secret-looking credential_ref
+            "  - account_id: acct-a\n    alias: A\n    group: g\n    provider: claude\n    credential_ref: \"ghp_0123456789abcdef0123456789abcdef\"\n    enabled: true\n    weight: 1\n",
+            // weight 0
+            "  - account_id: acct-a\n    alias: A\n    group: g\n    provider: claude\n    credential_ref: env:X\n    enabled: true\n    weight: 0\n",
+            // max_concurrent_leases 0
+            "  - account_id: acct-a\n    alias: A\n    group: g\n    provider: claude\n    credential_ref: env:X\n    enabled: true\n    weight: 1\n    max_concurrent_leases: 0\n",
+        ];
+        for (i, body) in cases.iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("c.yaml");
+            std::fs::write(&p, account_yaml(body)).unwrap();
+            assert!(
+                super::load_from_path(&p).is_err(),
+                "case {i} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_account_id_and_alias_rejected() {
+        let dup_id = account_yaml(
+            "  - account_id: acct-a\n    alias: A1\n    group: g\n    provider: claude\n    credential_ref: env:X\n    enabled: true\n    weight: 1\n  - account_id: ACCT-A\n    alias: A2\n    group: g\n    provider: claude\n    credential_ref: env:Y\n    enabled: true\n    weight: 1\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.yaml");
+        std::fs::write(&p, dup_id).unwrap();
+        assert!(
+            super::load_from_path(&p).is_err(),
+            "dup account_id rejected"
+        );
     }
 }

@@ -1289,6 +1289,32 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX account_audit_events_account_idx ON account_audit_events(account_id);",
     ),
+    (
+        5,
+        // Issue #60 (Phase 2b/Slice 2): token-exhaustion cooldown history.
+        // ADDITIVE ONLY — no ALTER of prior tables. No FK: append-preserving
+        // audit must survive account/job cleanup (the #59 D4 precedent).
+        "CREATE TABLE account_cooldowns (
+             cooldown_id         TEXT NOT NULL PRIMARY KEY,
+             account_id          TEXT NOT NULL,
+             account_alias       TEXT NOT NULL,
+             account_group       TEXT NOT NULL,
+             provider            TEXT NOT NULL,
+             classifier_reason   TEXT NOT NULL,
+             confidence          TEXT NOT NULL,
+             source              TEXT NOT NULL,
+             scope               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             cooldown_started_at TEXT NOT NULL,
+             cooldown_until      TEXT NOT NULL,
+             cleared_at          TEXT,
+             cleared_by          TEXT,
+             clear_reason        TEXT,
+             raw_evidence_ref    TEXT,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX account_cooldowns_account_active_idx ON account_cooldowns(account_id, cleared_at, cooldown_until);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -1364,7 +1390,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "fresh DB ends at v4");
+        assert_eq!(version, 5, "fresh DB ends at v5");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -1402,7 +1428,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "re-running migrations stays at v4");
+        assert_eq!(version, 5, "re-running migrations stays at v5");
     }
 
     #[test]
@@ -1432,7 +1458,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -1555,7 +1581,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "fresh DB ends at v4 (Phase 2b)");
+        assert_eq!(version, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
         for t in [
             "accounts",
             "stage_attempts",
@@ -1578,5 +1604,37 @@ mod v3_tests {
             })
             .unwrap();
         assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns");
+    }
+
+    #[test]
+    fn migration_v5_creates_cooldown_table() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // v4 tables still present (additive).
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present");
+        }
     }
 }

@@ -219,7 +219,7 @@ This contract is frozen for the slice.
 - `docs/examples/config.minimal.yaml` — update the header comment (the `accounts … rejected` line) to note `accounts:` is now an optional Phase-2b section; do NOT add an `accounts:` block (keep the minimal config minimal — the slice e2e supplies its own config with accounts). **Anchor by content.**
 - `CONTEXT.md` — add the Phase 2b "Language" terms + "Relationships" + the Phase-2a-preservation invariant. **Anchor by content, NOT line number.**
 
-**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point — captured in Setup; the merged #45+#46+#47+#48+#49+#50+#51). #59 adds NO `JobRow`/`RuntimeFields`/`StageOutput`/`StageId`/`StageStatus`/`ReasonCode`/`WorkpadState`/`WorkpadClaim` shape change and `ALTER`s no existing table. The ONLY existing-test edits are the FIVE schema-version `3→4` bumps (necessary — #59 *does* migrate, unlike #51). Every other existing suite (`config.rs`, `jobs_state.rs`, `cli.rs`, `verify.rs`, `gate`/`runner`/`orchestration`/`pr_lifecycle`/`claim`/`workpad` tests) re-runs UNCHANGED. The new `AccountEntry`/`accounts` field is serde-defaulted, so every existing config fixture + `MasterConfig` constructor still compiles and parses.
+**Regression net (must stay green):** `cargo test --workspace` (baseline at this worktree's branch point — captured in Setup; the merged #45+#46+#47+#48+#49+#50+#51). #59 adds NO `JobRow`/`RuntimeFields`/`StageOutput`/`StageId`/`StageStatus`/`ReasonCode`/`WorkpadState`/`WorkpadClaim` shape change and `ALTER`s no existing table. The ONLY existing-test edits are the FIVE schema-version `3→4` bumps (necessary — #59 *does* migrate, unlike #51). Every other existing suite (`config.rs`, `jobs_state.rs`, `cli.rs`, `verify.rs`, `gate`/`runner`/`orchestration`/`pr_lifecycle`/`claim`/`workpad` tests) re-runs UNCHANGED. The new `accounts` field is `#[serde(default)]` so YAML *parsing* of every existing config is unaffected — BUT `#[serde(default)]` does NOT make non-serde `MasterConfig { … }` **struct literals** compile: Task 4 must also add a one-line `accounts: vec![],` to every existing in-tree `MasterConfig { … }` struct-literal constructor (execution-discovered: the 5 test-helper constructors in `crates/master/src/nfs.rs`, `crates/master/src/submit.rs`, `crates/master/src/tracer.rs`, `crates/master/tests/tracer.rs`, `crates/master/tests/verify.rs` — verify the exact set with `rg 'MasterConfig \{' crates/` at execution time). These are purely additive (`accounts: vec![],`, no logic change) and MUST be staged in the Task 4 commit (extend the Step-8 `git add` accordingly).
 
 **Pooled-transaction pattern note (read before Tasks 6 & 7):** `run_migrations(conn: &mut Connection)` is the ONLY in-tree `conn.transaction()` user and it takes `&mut Connection` **directly** — there is NO existing *pooled* (`StateStore`) transaction precedent (every existing pooled method does single-statement `conn.execute`/`conn.query_row` under `pool.lock()`). #59 introduces the first pooled transaction by holding the `pool.lock()` `MutexGuard` **mutably** inside `spawn_blocking`: `let mut conn = pool.lock().expect("…"); let tx = conn.transaction().context("…")?; …; tx.commit()?;`. This is CORRECT (std `MutexGuard<Connection>` derefs mutably to `Connection`; `Transaction::execute/query_row/prepare` take `&self`) but is a NEW pattern, not an established one. Every "transaction" mention below means this new pooled form — it is not claimed to mirror an existing pooled method.
 
@@ -1058,7 +1058,9 @@ Expected: baseline + 10 + 5 = **495 passed, 1 ignored** (the 5 new config tests;
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/master/src/config.rs docs/examples/config.minimal.yaml
+git add crates/master/src/config.rs docs/examples/config.minimal.yaml \
+  crates/master/src/nfs.rs crates/master/src/submit.rs crates/master/src/tracer.rs \
+  crates/master/tests/tracer.rs crates/master/tests/verify.rs
 git commit -m "Issue 59: config — AccountEntry + accounts inventory + validate() account branch (rules via accounts::)"
 ```
 
@@ -2851,6 +2853,16 @@ EOF
 **Correction (plan==code synced):** the length gate is `s.len() >= 32` (matches the `blobish >= 32` gate; strictly more conservative — catches 32–39-char high-entropy blobs too, aligning with D3/D9's safety intent). D3 prose updated to "len ≥ 32 AND ≥ 32 …". Verified: all 10 `accounts_tests` pass; the other "not credential-like" fixtures (`env:CLAUDE_TOKEN`/`vault-acct-a`/`team-alpha` are all < 32 chars; `"a".repeat(400)`→256 a's has no digit so the `has_digit` guard still excludes it) are unaffected; full workspace **490 passed, 1 ignored**.
 
 **Synced by:** the implementer's Task-3 commit `85615bc` (code) + the plan-sync commit recorded alongside the Task-3 review.
+
+### D2 (Task 4) — `#[serde(default)]` does not make non-serde `MasterConfig {}` struct literals compile
+
+**Symptom:** after adding `pub accounts: Vec<AccountEntry>` to `MasterConfig`, `cargo test --workspace` failed to compile: 5 in-tree test-helper `MasterConfig { … }` struct-literal constructors (`crates/master/src/nfs.rs`, `src/submit.rs`, `src/tracer.rs`, `tests/tracer.rs`, `tests/verify.rs`) were missing the new field.
+
+**Root cause:** the File-map "Regression net" claimed the serde-default field means "every existing `MasterConfig` constructor still compiles" — false. `#[serde(default)]` only affects *deserialization*; a Rust struct literal must name every field (no `..Default::default()` in those constructors).
+
+**Correction (plan==code synced):** File-map "Regression net" now states the 5 struct literals each need an additive `accounts: vec![],` and the Task-4 Step-8 `git add` list extended to include them. The fixes are purely additive (one line each, no test-logic change). Verified: `config::tests` 40 passed, `--test config` 16 passed, full workspace **494 passed, 1 ignored** (plan's ~495 estimate; Step 7 already licensed an observed recount), tree clean.
+
+**Synced by:** the implementer's Task-4 commit `d5eca36` (code + the 5 companion one-liners, all staged) + the plan-sync commit recorded alongside the Task-4 review.
 
 ---
 

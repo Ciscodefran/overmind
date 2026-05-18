@@ -550,7 +550,7 @@ This task ONLY enumerates and prepares; the actual v7 migration lands in Task 6.
   }
 
   /// PURE: project a parsed `StageOutput` (the FAILED execute artifact)
-  /// + log tails into a `token_classifier::ClassifierInput`. The
+  /// plus log tails into a `token_classifier::ClassifierInput`. The
   /// classifier is the FROZEN #60 leaf — #63 is its FIRST caller. We
   /// feed the structured `error.message` + the master-captured log tails;
   /// provider/headers are unknown at this layer (Phase 2b has no live
@@ -2886,6 +2886,8 @@ This task ONLY enumerates and prepares; the actual v7 migration lands in Task 6.
 > The plan==code convention still applies for ACTUAL execution discoveries below this preamble. Execution MAY append `D1`, `D2`, … entries here when a fresh subagent discovers a plan defect during a task (e.g. a paraphrased signature that differs from the real one, a missing helper, a shellcheck finding). Each entry: the defect, the fix applied in BOTH the code AND this plan, and the task it was found in.
 
 **D1 (found in Task 1 — controller-executed inventory).** The pre-execution plan (D6 + Task 1 Step 2) claimed `crates/master/tests/heartbeat_db.rs` had NO literal v6 assertion ("reads `MAX(version)` but does NOT assert a literal 6 — left unchanged"). The Task-1 grep gate proved this FALSE: `heartbeat_db.rs:56` (`assert_eq!(version, 6); // v6 … Issue 61`) and `heartbeat_db.rs:81` (`assert_eq!(version, 6, "second run did NOT bump version"); // v6 … Issue 61`) ARE literal v6 assertions. Once the Task-6 v7 migration lands, a fresh DB opens at v7 and these two would fail → `cargo test --workspace` / CI red. **Fix applied in the plan (no source yet — Task 6 will apply the source bump):** D6 corrected; Task 1 Step 1 grep `--` file list + expected list now include `heartbeat_db.rs:56/:81`; Task 1 Step 2 rewritten to a POSITIVE confirmation (expect exactly two lines); Task 6 Modify list, Step 4 bump instruction (`assert_eq!(version, 6 …)`→`7` + `// v6 …`→`// v7 …` on both lines), Step grep gate `--` list, and Step commit `git add` now all include `crates/master/tests/heartbeat_db.rs`. This entry IS the plan==code record of the fix.
+
+**D2 (found in Task 4 — two-stage code-quality review).** The plan's Task 4 Step 1 `project_classifier_input` doc comment had a lazy markdown-list continuation: the second doc line began `/// + log tails into a …`. clippy parses a doc line starting with `+ ` as a Markdown list item, so the six following continuation lines each emit `clippy::doc_lazy_continuation` ("doc list item without indentation") → `cargo clippy --workspace --all-targets -- -D warnings` (Task 9's hard slice gate) fails with 6 errors, even though Task 4's own `cargo test` gate passed (it does not run clippy). The implementer faithfully reproduced the plan byte-for-byte, so Stage-1 spec compliance was unaffected; this is a plan defect. **Fix applied in BOTH the code AND the plan:** `crates/master/src/execute_handoff.rs:281` and the plan's Task 4 Step 1 code block changed the leading `/// + log tails` → `/// plus log tails` (no doc line starts with `+ ` ⇒ no phantom list ⇒ 0 doc_lazy_continuation). Verified `cargo clippy -p overmind --lib` reports zero `doc_lazy_continuation`. Committed on top of `58ae2c4` within Task 4.
 
 ## Self-Review
 

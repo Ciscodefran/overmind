@@ -278,7 +278,7 @@ pub fn decide_retry(
 }
 
 /// PURE: project a parsed `StageOutput` (the FAILED execute artifact)
-/// + log tails into a `token_classifier::ClassifierInput`. The
+/// plus log tails into a `token_classifier::ClassifierInput`. The
 /// classifier is the FROZEN #60 leaf — #63 is its FIRST caller. We
 /// feed the structured `error.message` + the master-captured log tails;
 /// provider/headers are unknown at this layer (Phase 2b has no live

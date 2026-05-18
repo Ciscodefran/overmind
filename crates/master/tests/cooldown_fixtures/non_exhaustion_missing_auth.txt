@@ -1,0 +1,1 @@
+error: not logged in. Run `claude login` (missing ANTHROPIC_API_KEY).

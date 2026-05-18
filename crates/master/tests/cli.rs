@@ -1153,3 +1153,156 @@ fn sync_accounts_cli_syncs_and_reports_counts() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("created=1"), "stdout: {stdout}");
 }
+
+// ===== Issue 60 Task 8: cooldown-clear CLI verb =====
+
+/// cooldown-clear over a pre-seeded active cooldown prints a sanitized
+/// "cleared" line and exits 0.
+#[test]
+fn cooldown_clear_cleared_exits_0_with_cleared_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg_path = dir.path().join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+
+    // Write config with the temp DB path and one account.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers: []\naccounts:\n  - account_id: seed-acct\n    alias: Seed\n    group: team-seed\n    provider: claude\n    credential_ref: env:SEED\n    enabled: true\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+
+    // Seed the DB: open a StateStore, sync the account, record a cooldown.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[overmind::accounts::AccountSnapshotInput {
+                    account_id: "seed-acct".to_string(),
+                    alias: "Seed".to_string(),
+                    group: "team-seed".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:SEED".to_string(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 1,
+                }],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-18T00:00:00Z",
+            )
+            .await
+            .unwrap();
+        store
+            .record_cooldown(
+                &overmind::token_classifier::CooldownRecordInput {
+                    account_id: "seed-acct".to_string(),
+                    provider: "claude".to_string(),
+                    classifier_reason: "rate_limited".to_string(),
+                    confidence: "high".to_string(),
+                    source: "http_status".to_string(),
+                    stage_attempt_id: None,
+                    cooldown_started_at: "2026-05-18T00:00:00Z".to_string(),
+                    // far-future until so it is still active at clear time
+                    cooldown_until: "2099-01-01T00:00:00Z".to_string(),
+                    clamp_evidence: None,
+                },
+                None,
+                "2026-05-18T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+
+    // Invoke the CLI: cooldown-clear --account seed-acct
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("cooldown-clear")
+        .arg("--account")
+        .arg("seed-acct")
+        .output()
+        .expect("spawn overmind cooldown-clear");
+
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("cleared"),
+        "stdout should contain 'cleared'; got: {stdout:?}"
+    );
+}
+
+/// cooldown-clear when no active cooldown exists prints "no active cooldown"
+/// and exits 0.
+#[test]
+fn cooldown_clear_no_active_cooldown_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg_path = dir.path().join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers: []\naccounts:\n  - account_id: no-cd-acct\n    alias: NoCooldown\n    group: team-x\n    provider: claude\n    credential_ref: env:TOK\n    enabled: true\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+
+    // Seed the DB: sync account but record NO cooldown.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[overmind::accounts::AccountSnapshotInput {
+                    account_id: "no-cd-acct".to_string(),
+                    alias: "NoCooldown".to_string(),
+                    group: "team-x".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:TOK".to_string(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 1,
+                }],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-18T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("cooldown-clear")
+        .arg("--account")
+        .arg("no-cd-acct")
+        .output()
+        .expect("spawn overmind cooldown-clear");
+
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("no active cooldown"),
+        "stdout should contain 'no active cooldown'; got: {stdout:?}"
+    );
+}

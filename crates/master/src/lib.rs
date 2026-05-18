@@ -18,6 +18,7 @@ pub mod registry;
 pub mod stage;
 pub mod state;
 pub mod submit;
+pub mod token_classifier;
 pub mod tracer;
 pub mod verify;
 pub mod workflow;

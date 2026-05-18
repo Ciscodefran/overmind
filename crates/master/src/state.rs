@@ -159,6 +159,28 @@ pub struct AccountSnapshot {
     pub updated_at: String,
 }
 
+/// A persisted `account_cooldowns` row (read view, Task-7 assertions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CooldownRow {
+    pub cooldown_id: String,
+    pub account_id: String,
+    pub account_alias: String,
+    pub account_group: String,
+    pub provider: String,
+    pub classifier_reason: String,
+    pub confidence: String,
+    pub source: String,
+    pub scope: String,
+    pub stage_attempt_id: Option<String>,
+    pub cooldown_started_at: String,
+    pub cooldown_until: String,
+    pub cleared_at: Option<String>,
+    pub cleared_by: Option<String>,
+    pub clear_reason: Option<String>,
+    pub raw_evidence_ref: Option<String>,
+    pub created_at: String,
+}
+
 /// A persisted `account_audit_events` row (read view, AC6 assertions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountAuditEventRow {
@@ -1135,6 +1157,390 @@ impl StateStore {
         .context("spawn_blocking latest_lease_audit_event")?
     }
 
+    /// Most-recent `detail` from `account_audit_events` for a given account.
+    /// Mirrors `latest_lease_audit_event` but queries by `account_id` instead
+    /// of `lease_id`; used in tests to verify audit detail is credential-free.
+    pub async fn latest_audit_detail_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<String>> {
+        let pool = self.pool.clone();
+        let account_id = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let detail = conn
+                .query_row(
+                    "SELECT detail FROM account_audit_events
+                     WHERE account_id=?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [&account_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .context("latest_audit_detail_for_account")?
+                .flatten();
+            Ok(detail)
+        })
+        .await
+        .context("spawn_blocking latest_audit_detail_for_account")?
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2b / Slice 2 (#60): cooldown ops
+    // -----------------------------------------------------------------------
+
+    /// Record a cooldown for an account. Resolves the restricted dir,
+    /// optionally writes `cooldown-<uuid>.txt` (0600) if `raw_evidence` is
+    /// `Some`, INSERTs the `account_cooldowns` row (alias/group snapshot
+    /// copied from the `accounts` row), appends a `cooldown_started`
+    /// `account_audit_events` row, and returns `cooldown_id`.
+    ///
+    /// Raw evidence is NEVER written into any DB column — only the restricted
+    /// file; the row stores only `raw_evidence_ref`.
+    ///
+    /// Callers MUST pass Millis-format RFC3339 timestamps (e.g. from
+    /// `overmind::protocol::now_rfc3339()`) for `cooldown_started_at`,
+    /// `cooldown_until`, and `now` so the lexical `cooldown_until > ?now`
+    /// compare in `active_cooldown_for` is byte-correct (D7 contract).
+    pub async fn record_cooldown(
+        &self,
+        rec: &crate::token_classifier::CooldownRecordInput,
+        raw_evidence: Option<&str>,
+        now: &str,
+    ) -> Result<String> {
+        use crate::accounts::AuditEventKind;
+        // Pure path math (non-blocking): compute the restricted dir path from
+        // self.path without touching the filesystem. The actual create_dir_all /
+        // set_permissions / fs::write calls happen inside spawn_blocking below.
+        let restricted_dir: std::path::PathBuf = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("state DB path has no parent"))?
+            .join("restricted");
+
+        let cooldown_id = uuid::Uuid::new_v4().to_string();
+        let raw_evidence_owned: Option<String> = raw_evidence.map(|s| s.to_string());
+
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        let now = now.to_string();
+        let cooldown_id_clone = cooldown_id.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            // M-4 Orphan-safe: inside spawn_blocking the evidence file is written
+            // BEFORE the DB tx; a tx rollback leaves the file unreferenced —
+            // never a dangling raw_evidence_ref.
+            let raw_evidence_ref: Option<String> = if let Some(ref evidence) = raw_evidence_owned {
+                let filename = format!("cooldown-{cooldown_id_clone}.txt");
+                std::fs::create_dir_all(&restricted_dir).with_context(|| {
+                    format!("creating restricted dir {}", restricted_dir.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o700);
+                    if let Err(e) = std::fs::set_permissions(&restricted_dir, perms) {
+                        tracing::warn!("setting 0700 on {}: {e}", restricted_dir.display());
+                    }
+                }
+                let file_path = restricted_dir.join(&filename);
+                std::fs::write(&file_path, evidence).with_context(|| {
+                    format!("writing restricted evidence {}", file_path.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o600);
+                    if let Err(e) = std::fs::set_permissions(&file_path, perms) {
+                        tracing::warn!("setting 0600 on {}: {e}", file_path.display());
+                    }
+                }
+                Some(filename)
+            } else {
+                None
+            };
+
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin record_cooldown tx")?;
+
+            // Read alias + group snapshot from the accounts row.
+            let account_snap: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT alias, account_group FROM accounts WHERE account_id=?1",
+                    [&rec.account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .context("select account for cooldown")?;
+            let (alias, group) = account_snap.unwrap_or_else(|| {
+                // Graceful fallback: account may have been tombstoned — keep
+                // the cooldown record anchored to the account_id.
+                ("[unknown]".to_string(), "[unknown]".to_string())
+            });
+
+            tx.execute(
+                "INSERT INTO account_cooldowns
+                   (cooldown_id, account_id, account_alias, account_group,
+                    provider, classifier_reason, confidence, source, scope,
+                    stage_attempt_id, cooldown_started_at, cooldown_until,
+                    cleared_at, cleared_by, clear_reason, raw_evidence_ref,
+                    created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'account_wide',
+                         ?9,?10,?11,NULL,NULL,NULL,?12,?13)",
+                rusqlite::params![
+                    cooldown_id_clone,
+                    rec.account_id,
+                    alias,
+                    group,
+                    rec.provider,
+                    rec.classifier_reason,
+                    rec.confidence,
+                    rec.source,
+                    rec.stage_attempt_id,
+                    rec.cooldown_started_at,
+                    rec.cooldown_until,
+                    raw_evidence_ref,
+                    now,
+                ],
+            )
+            .context("insert account_cooldowns row")?;
+
+            // Master-authored audit detail: use bounded_master_detail (NOT
+            // sanitize_detail) because this string is entirely master-composed
+            // — closed-enum as_str() values + the master-composed clamp
+            // evidence from resolve_cooldown_until. sanitize_detail's ≥32-char
+            // entropy-blob rule would falsely redact realistic clamp sentences
+            // (e.g. "cooldown started; provider hint retry_after 5s (5s)
+            // clamped to 60s by min 60 max 86400") to "[redacted]", destroying
+            // AC5's audit evidence (I-1 / MAJOR-1 root cause at the sink).
+            // Raw provider evidence never reaches this path (D8/D9).
+            let detail_str = match &rec.clamp_evidence {
+                Some(ce) => format!("cooldown started; {}", ce),
+                None => format!(
+                    "cooldown started; {} {}",
+                    rec.classifier_reason, rec.confidence
+                ),
+            };
+            let detail = crate::token_classifier::bounded_master_detail(&detail_str);
+
+            tx.execute(
+                "INSERT INTO account_audit_events
+                   (event_id, event_kind, actor_kind, actor_id,
+                    account_id, account_alias, account_group,
+                    lease_id, stage_attempt_id, job_id, detail, created_at)
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,NULL,?7,NULL,?8,?9)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    AuditEventKind::CooldownStarted.as_str(),
+                    crate::accounts::AuditActorKind::Master.as_str(),
+                    rec.account_id,
+                    alias,
+                    group,
+                    rec.stage_attempt_id,
+                    detail,
+                    now,
+                ],
+            )
+            .context("append cooldown_started audit")?;
+
+            tx.commit().context("commit record_cooldown")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking record_cooldown")??;
+
+        Ok(cooldown_id)
+    }
+
+    /// Lazy eligibility query (D7): the most-recent non-cleared cooldown row
+    /// for `account_id` where `cooldown_until > now`. Returns `None` when
+    /// the account has no active cooldown (expired or cleared or absent).
+    ///
+    /// Callers MUST pass a Millis-format RFC3339 `now` string (e.g. from
+    /// `overmind::protocol::now_rfc3339()`) so the lexical
+    /// `cooldown_until > ?now` compare is byte-correct (D7 contract).
+    pub async fn active_cooldown_for(
+        &self,
+        account_id: &str,
+        now: &str,
+    ) -> Result<Option<crate::token_classifier::ActiveCooldown>> {
+        use crate::token_classifier::ActiveCooldown;
+        let pool = self.pool.clone();
+        let account_id = account_id.to_string();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<ActiveCooldown>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT cooldown_id, account_id, account_alias, account_group,
+                            provider, classifier_reason, confidence, cooldown_until,
+                            raw_evidence_ref
+                     FROM account_cooldowns
+                     WHERE account_id=?1
+                       AND cleared_at IS NULL
+                       AND cooldown_until > ?2
+                     ORDER BY cooldown_started_at DESC, rowid DESC
+                     LIMIT 1",
+                    rusqlite::params![account_id, now],
+                    |r| {
+                        Ok(ActiveCooldown {
+                            cooldown_id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            account_alias: r.get(2)?,
+                            account_group: r.get(3)?,
+                            provider: r.get(4)?,
+                            classifier_reason: r.get(5)?,
+                            confidence: r.get(6)?,
+                            cooldown_until: r.get(7)?,
+                            raw_evidence_ref: r.get::<_, Option<String>>(8)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("active_cooldown_for")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking active_cooldown_for")?
+    }
+
+    /// Clear the most-recent active cooldown for an account (idempotent).
+    /// If an active row exists (`cleared_at IS NULL AND cooldown_until > now`),
+    /// sets `cleared_at`/`cleared_by`/`clear_reason` and appends a
+    /// `cooldown_cleared` audit event → `Cleared`.
+    /// If no active cooldown → `NoActiveCooldown` (no dup audit).
+    pub async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        cleared_by: crate::accounts::AuditActorKind,
+        now: &str,
+        reason: Option<&str>,
+    ) -> Result<crate::token_classifier::CooldownClearOutcome> {
+        use crate::accounts::AuditEventKind;
+        use crate::token_classifier::CooldownClearOutcome as Out;
+        let pool = self.pool.clone();
+        let account_id = account_id.to_string();
+        let now = now.to_string();
+        let cleared_by_s = cleared_by.as_str().to_string();
+        let clear_reason = crate::accounts::sanitize_detail(reason);
+        // Capture original reason for the audit-detail sink (M-2: one sanitize per sink).
+        let reason_owned: Option<String> = reason.map(|s| s.to_string());
+
+        tokio::task::spawn_blocking(move || -> Result<Out> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin clear_cooldown tx")?;
+
+            // Find the active cooldown row.
+            let active: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT cooldown_id, account_alias, account_group
+                     FROM account_cooldowns
+                     WHERE account_id=?1
+                       AND cleared_at IS NULL
+                       AND cooldown_until > ?2
+                     ORDER BY cooldown_started_at DESC, rowid DESC
+                     LIMIT 1",
+                    rusqlite::params![account_id, now],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .context("select active cooldown for clear")?;
+
+            let (cooldown_id, alias, group) = match active {
+                None => return Ok(Out::NoActiveCooldown),
+                Some(a) => a,
+            };
+
+            tx.execute(
+                "UPDATE account_cooldowns
+                 SET cleared_at=?2, cleared_by=?3, clear_reason=?4
+                 WHERE cooldown_id=?1",
+                rusqlite::params![cooldown_id, now, cleared_by_s, clear_reason],
+            )
+            .context("update cleared_at on cooldown")?;
+
+            // M-2: audit detail is sanitized directly from the original reason (not from the
+            // already-sanitized clear_reason), ensuring exactly one sanitize_detail per sink.
+            let detail =
+                crate::accounts::sanitize_detail(reason_owned.as_deref().or(Some("manual clear")));
+
+            tx.execute(
+                "INSERT INTO account_audit_events
+                   (event_id, event_kind, actor_kind, actor_id,
+                    account_id, account_alias, account_group,
+                    lease_id, stage_attempt_id, job_id, detail, created_at)
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,NULL,NULL,NULL,?7,?8)",
+                rusqlite::params![
+                    uuid::Uuid::new_v4().to_string(),
+                    AuditEventKind::CooldownCleared.as_str(),
+                    cleared_by_s,
+                    account_id,
+                    alias,
+                    group,
+                    detail,
+                    now,
+                ],
+            )
+            .context("append cooldown_cleared audit")?;
+
+            tx.commit().context("commit clear_cooldown")?;
+            Ok(Out::Cleared)
+        })
+        .await
+        .context("spawn_blocking clear_cooldown")?
+    }
+
+    /// Read a single `account_cooldowns` row (assertions / e2e).
+    pub async fn get_cooldown(&self, cooldown_id: &str) -> Result<Option<CooldownRow>> {
+        let pool = self.pool.clone();
+        let cooldown_id = cooldown_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<CooldownRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT cooldown_id, account_id, account_alias, account_group,
+                            provider, classifier_reason, confidence, source, scope,
+                            stage_attempt_id, cooldown_started_at, cooldown_until,
+                            cleared_at, cleared_by, clear_reason, raw_evidence_ref,
+                            created_at
+                     FROM account_cooldowns WHERE cooldown_id=?1",
+                    [&cooldown_id],
+                    |r| {
+                        Ok(CooldownRow {
+                            cooldown_id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            account_alias: r.get(2)?,
+                            account_group: r.get(3)?,
+                            provider: r.get(4)?,
+                            classifier_reason: r.get(5)?,
+                            confidence: r.get(6)?,
+                            source: r.get(7)?,
+                            scope: r.get(8)?,
+                            stage_attempt_id: r.get::<_, Option<String>>(9)?,
+                            cooldown_started_at: r.get(10)?,
+                            cooldown_until: r.get(11)?,
+                            cleared_at: r.get::<_, Option<String>>(12)?,
+                            cleared_by: r.get::<_, Option<String>>(13)?,
+                            clear_reason: r.get::<_, Option<String>>(14)?,
+                            raw_evidence_ref: r.get::<_, Option<String>>(15)?,
+                            created_at: r.get(16)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_cooldown")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_cooldown")?
+    }
+
     /// Read a single `account_leases` row (AC6-union assertions / e2e).
     pub async fn get_account_lease(&self, lease_id: &str) -> Result<Option<AccountLeaseRow>> {
         let pool = self.pool.clone();
@@ -1289,6 +1695,32 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX account_audit_events_account_idx ON account_audit_events(account_id);",
     ),
+    (
+        5,
+        // Issue #60 (Phase 2b/Slice 2): token-exhaustion cooldown history.
+        // ADDITIVE ONLY — no ALTER of prior tables. No FK: append-preserving
+        // audit must survive account/job cleanup (the #59 D4 precedent).
+        "CREATE TABLE account_cooldowns (
+             cooldown_id         TEXT NOT NULL PRIMARY KEY,
+             account_id          TEXT NOT NULL,
+             account_alias       TEXT NOT NULL,
+             account_group       TEXT NOT NULL,
+             provider            TEXT NOT NULL,
+             classifier_reason   TEXT NOT NULL,
+             confidence          TEXT NOT NULL,
+             source              TEXT NOT NULL,
+             scope               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             cooldown_started_at TEXT NOT NULL,
+             cooldown_until      TEXT NOT NULL,
+             cleared_at          TEXT,
+             cleared_by          TEXT,
+             clear_reason        TEXT,
+             raw_evidence_ref    TEXT,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX account_cooldowns_account_active_idx ON account_cooldowns(account_id, cleared_at, cooldown_until);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -1364,7 +1796,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "fresh DB ends at v4");
+        assert_eq!(version, 5, "fresh DB ends at v5");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -1402,7 +1834,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "re-running migrations stays at v4");
+        assert_eq!(version, 5, "re-running migrations stays at v5");
     }
 
     #[test]
@@ -1432,7 +1864,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -1555,7 +1987,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 4, "fresh DB ends at v4 (Phase 2b)");
+        assert_eq!(version, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
         for t in [
             "accounts",
             "stage_attempts",
@@ -1578,5 +2010,37 @@ mod v3_tests {
             })
             .unwrap();
         assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns");
+    }
+
+    #[test]
+    fn migration_v5_creates_cooldown_table() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // v4 tables still present (additive).
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present");
+        }
     }
 }

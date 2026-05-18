@@ -115,6 +115,7 @@ fn cfg_for_db(db_url: &str) -> MasterConfig {
         },
         workers: vec![],
         accounts: vec![],
+        token_cooldown: Default::default(),
     }
 }
 

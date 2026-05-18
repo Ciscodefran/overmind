@@ -26,3 +26,5 @@ workers:
     os: ubuntu
     max_lanes: 1
     enabled: true
+
+# token_cooldown: is an optional Phase-2b section (#60) — omit to accept defaults (2h/60s/24h).

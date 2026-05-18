@@ -239,6 +239,23 @@ pub struct AccountLeaseRow {
     pub release_reason: Option<String>,
 }
 
+/// A persisted `handoff_events` row (read view, #63 AC5/AC6 assertions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffEventRow {
+    pub handoff_id: String,
+    pub job_id: String,
+    pub issue_number: i64,
+    pub stage: String,
+    pub from_stage_attempt_id: String,
+    pub to_stage_attempt_id: Option<String>,
+    pub handoff_safety: String,
+    pub decision: String,
+    pub manifest_path: Option<String>,
+    pub restricted_evidence_ref: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: String,
+}
+
 impl StateStore {
     /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
     /// runs migrations, and chmods the file to 0640.
@@ -1916,6 +1933,303 @@ impl StateStore {
         .await
         .context("spawn_blocking get_account_lease")?
     }
+
+    /// #63: the most-recent account_lease row for a job (read-only;
+    /// the FAILED execute attempt's lease — release + stage_attempt
+    /// source). `None` when the job never leased.
+    pub async fn get_account_lease_for_job_latest(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<AccountLeaseRow>> {
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<AccountLeaseRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT lease_id, account_id, job_id, attempt_id, stage,
+                            stage_attempt_id, account_alias, account_group,
+                            acquired_at, expires_at, heartbeat_at,
+                            released_at, release_reason
+                     FROM account_leases WHERE job_id=?1
+                     ORDER BY acquired_at DESC, rowid DESC LIMIT 1",
+                    [&job_id],
+                    |r| {
+                        Ok(AccountLeaseRow {
+                            lease_id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            job_id: r.get(2)?,
+                            attempt_id: r.get(3)?,
+                            stage: r.get(4)?,
+                            stage_attempt_id: r.get(5)?,
+                            account_alias: r.get(6)?,
+                            account_group: r.get(7)?,
+                            acquired_at: r.get(8)?,
+                            expires_at: r.get(9)?,
+                            heartbeat_at: r.get::<_, Option<String>>(10)?,
+                            released_at: r.get::<_, Option<String>>(11)?,
+                            release_reason: r.get::<_, Option<String>>(12)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_account_lease_for_job_latest")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_account_lease_for_job_latest")?
+    }
+
+    /// #63 AC5: link a just-acquired stage_attempt as a retry of a
+    /// previous one. Additive UPDATE on the two v7 nullable columns;
+    /// the FROZEN acquire path is untouched. Idempotent-safe (a 2nd
+    /// call simply re-sets the same values). `attempt_kind` is an
+    /// `execute_handoff::AttemptKind::as_str()` value.
+    pub async fn link_retry_attempt(
+        &self,
+        stage_attempt_id: &str,
+        retry_of_stage_attempt_id: &str,
+        attempt_kind: &str,
+    ) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let (sa, prev, kind) = (
+            stage_attempt_id.to_string(),
+            retry_of_stage_attempt_id.to_string(),
+            attempt_kind.to_string(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n = conn
+                .execute(
+                    "UPDATE stage_attempts
+                     SET retry_of_stage_attempt_id=?2, attempt_kind=?3
+                     WHERE stage_attempt_id=?1",
+                    params![sa, prev, kind],
+                )
+                .with_context(|| format!("link_retry_attempt {sa}"))?;
+            anyhow::ensure!(n == 1, "link_retry_attempt: stage_attempt {sa} not found");
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking link_retry_attempt")?
+    }
+
+    /// #63 AC6: count stage attempts already recorded for a job+stage
+    /// (the per-STAGE retry-cap input). Read-only.
+    pub async fn count_stage_attempts(&self, job_id: &str, stage: &str) -> Result<i64> {
+        let pool = self.pool.clone();
+        let (job_id, stage) = (job_id.to_string(), stage.to_string());
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM stage_attempts WHERE job_id=?1 AND stage=?2",
+                    rusqlite::params![job_id, stage],
+                    |r| r.get(0),
+                )
+                .context("count_stage_attempts")?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking count_stage_attempts")?
+    }
+
+    /// #63 AC6 (MAJOR-2): count ALL stage attempts for a job across
+    /// EVERY stage (the GENUINELY INDEPENDENT per-JOB retry-cap input
+    /// — NOT an alias of `count_stage_attempts`; no `stage` filter).
+    /// Read-only.
+    pub async fn count_job_attempts(&self, job_id: &str) -> Result<i64> {
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM stage_attempts WHERE job_id=?1",
+                    rusqlite::params![job_id],
+                    |r| r.get(0),
+                )
+                .context("count_job_attempts")?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking count_job_attempts")?
+    }
+
+    /// #63 AC1/AC4/AC6: record a handoff decision (append-only). If
+    /// `raw_evidence` is `Some`, the raw classifier evidence is written
+    /// to a restricted 0600 `handoff-<handoff_id>.txt` BEFORE the DB tx
+    /// (orphan-safe — a rollback leaves an unreferenced file, never a
+    /// dangling ref; the #60/#61 template). The row stores only the
+    /// filename in `restricted_evidence_ref`, never the body. Returns
+    /// `handoff_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_handoff_event(
+        &self,
+        job_id: &str,
+        issue_number: i64,
+        stage: &str,
+        from_stage_attempt_id: &str,
+        to_stage_attempt_id: Option<&str>,
+        handoff_safety: &str,
+        decision: &str,
+        manifest_path: Option<&str>,
+        raw_evidence: Option<&str>,
+        detail: Option<&str>,
+        now: &str,
+    ) -> Result<String> {
+        let restricted_dir: std::path::PathBuf = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("state DB path has no parent"))?
+            .join("restricted");
+        let handoff_id = uuid::Uuid::new_v4().to_string();
+        let raw_owned: Option<String> = raw_evidence.map(|s| s.to_string());
+        // Master-composed detail -> bounded (NOT sanitize_detail: the
+        // #60 lesson — the >=32-char entropy rule would [redacted] long
+        // master-authored sentences; raw provider text never reaches
+        // this column, only the 0600 file).
+        let detail_bounded: Option<String> =
+            detail.map(crate::token_classifier::bounded_master_detail);
+        let pool = self.pool.clone();
+        let (job_id, stage, from_sa) = (
+            job_id.to_string(),
+            stage.to_string(),
+            from_stage_attempt_id.to_string(),
+        );
+        let to_sa = to_stage_attempt_id.map(|s| s.to_string());
+        let safety = handoff_safety.to_string();
+        let decision = decision.to_string();
+        let manifest_path = manifest_path.map(|s| s.to_string());
+        let now = now.to_string();
+        let hid = handoff_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let restricted_ref: Option<String> = if let Some(ref ev) = raw_owned {
+                let filename = format!("handoff-{hid}.txt");
+                std::fs::create_dir_all(&restricted_dir).with_context(|| {
+                    format!("creating restricted dir {}", restricted_dir.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o700);
+                    if let Err(e) = std::fs::set_permissions(&restricted_dir, perms) {
+                        tracing::warn!("setting 0700 on {}: {e}", restricted_dir.display());
+                    }
+                }
+                let file_path = restricted_dir.join(&filename);
+                std::fs::write(&file_path, ev).with_context(|| {
+                    format!("writing restricted handoff evidence {}", file_path.display())
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o600);
+                    if let Err(e) = std::fs::set_permissions(&file_path, perms) {
+                        tracing::warn!("setting 0600 on {}: {e}", file_path.display());
+                    }
+                }
+                Some(filename)
+            } else {
+                None
+            };
+            let conn = pool.lock().expect("state store mutex poisoned");
+            conn.execute(
+                "INSERT INTO handoff_events
+                   (handoff_id, job_id, issue_number, stage,
+                    from_stage_attempt_id, to_stage_attempt_id,
+                    handoff_safety, decision, manifest_path,
+                    restricted_evidence_ref, detail, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                rusqlite::params![
+                    hid,
+                    job_id,
+                    issue_number,
+                    stage,
+                    from_sa,
+                    to_sa,
+                    safety,
+                    decision,
+                    manifest_path,
+                    restricted_ref,
+                    detail_bounded,
+                    now,
+                ],
+            )
+            .context("insert handoff_events row")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking record_handoff_event")??;
+        Ok(handoff_id)
+    }
+
+    /// Read a single `handoff_events` row (#63 assertions / e2e).
+    pub async fn get_handoff_event(&self, handoff_id: &str) -> Result<Option<HandoffEventRow>> {
+        let pool = self.pool.clone();
+        let id = handoff_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<HandoffEventRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT handoff_id, job_id, issue_number, stage,
+                            from_stage_attempt_id, to_stage_attempt_id,
+                            handoff_safety, decision, manifest_path,
+                            restricted_evidence_ref, detail, created_at
+                     FROM handoff_events WHERE handoff_id=?1",
+                    [&id],
+                    |r| {
+                        Ok(HandoffEventRow {
+                            handoff_id: r.get(0)?,
+                            job_id: r.get(1)?,
+                            issue_number: r.get(2)?,
+                            stage: r.get(3)?,
+                            from_stage_attempt_id: r.get(4)?,
+                            to_stage_attempt_id: r.get::<_, Option<String>>(5)?,
+                            handoff_safety: r.get(6)?,
+                            decision: r.get(7)?,
+                            manifest_path: r.get::<_, Option<String>>(8)?,
+                            restricted_evidence_ref: r.get::<_, Option<String>>(9)?,
+                            detail: r.get::<_, Option<String>>(10)?,
+                            created_at: r.get(11)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_handoff_event")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_handoff_event")?
+    }
+
+    /// #63 (MINOR-1): does a terminal `handoff_events` row already
+    /// exist for this FAILED `from_stage_attempt_id`? Used as the
+    /// single-shot idempotency guard so a re-invocation of
+    /// `reroute_or_pend` over the SAME failed attempt is a no-op (no
+    /// double manifest/cooldown/acquire). Read-only.
+    pub async fn handoff_event_exists_for_from(
+        &self,
+        from_stage_attempt_id: &str,
+    ) -> Result<bool> {
+        let pool = self.pool.clone();
+        let from_sa = from_stage_attempt_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM handoff_events
+                     WHERE from_stage_attempt_id=?1",
+                    rusqlite::params![from_sa],
+                    |r| r.get(0),
+                )
+                .context("handoff_event_exists_for_from")?;
+            Ok(n > 0)
+        })
+        .await
+        .context("spawn_blocking handoff_event_exists_for_from")?
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The
@@ -2086,6 +2400,35 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX account_selections_job_idx ON account_selections(job_id);",
     ),
+    (
+        7,
+        // Issue #63 (Phase 2b/Slice 5): Execute handoff + account reroute.
+        // ADDITIVE ONLY. Two nullable columns on `stage_attempts` for the
+        // AC5 retry-of linkage (the #47-v3 / #61-v6 additive-column
+        // precedent — existing rows unaffected AND the FROZEN
+        // acquire_stage_attempt_lease INSERT column list stays
+        // byte-unchanged because it simply omits the new nullable
+        // columns) + one new append-only table for the AC1/AC4/AC6
+        // handoff decisions. No FK: the audit must survive job/account
+        // cleanup (the #59 D4 / #60 D6 / #61 v6 precedent).
+        "ALTER TABLE stage_attempts ADD COLUMN retry_of_stage_attempt_id TEXT;
+         ALTER TABLE stage_attempts ADD COLUMN attempt_kind TEXT;
+         CREATE TABLE handoff_events (
+             handoff_id           TEXT NOT NULL PRIMARY KEY,
+             job_id               TEXT NOT NULL,
+             issue_number         INTEGER NOT NULL,
+             stage                TEXT NOT NULL,
+             from_stage_attempt_id TEXT NOT NULL,
+             to_stage_attempt_id  TEXT,
+             handoff_safety       TEXT NOT NULL,
+             decision             TEXT NOT NULL,
+             manifest_path        TEXT,
+             restricted_evidence_ref TEXT,
+             detail               TEXT,
+             created_at           TEXT NOT NULL
+         );
+         CREATE INDEX handoff_events_job_idx ON handoff_events(job_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -2161,7 +2504,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6, "fresh DB ends at v6");
+        assert_eq!(version, 7, "fresh DB ends at v7");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -2199,7 +2542,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6, "re-running migrations stays at v6");
+        assert_eq!(version, 7, "re-running migrations stays at v7");
     }
 
     #[test]
@@ -2229,7 +2572,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -2353,8 +2696,8 @@ mod v3_tests {
             )
             .unwrap();
         assert_eq!(
-            version, 6,
-            "fresh DB ends at v6 (Phase 2b account selection)"
+            version, 7,
+            "fresh DB ends at v7 (Phase 2b execute handoff)"
         );
         for t in [
             "accounts",
@@ -2391,7 +2734,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
+        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -2423,7 +2766,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
+        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -2456,6 +2799,35 @@ mod v3_tests {
                 )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present after v6");
+        }
+    }
+
+    #[test]
+    fn migration_v7_creates_handoff_schema_additively() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row("SELECT COALESCE(MAX(version),0) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        // new table present
+        let h: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='handoff_events'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(h, 1, "handoff_events table exists after v7");
+        // two new nullable columns on stage_attempts
+        for c in ["retry_of_stage_attempt_id", "attempt_kind"] {
+            let n: i64 = conn
+                .query_row("SELECT count(*) FROM pragma_table_info('stage_attempts') WHERE name=?1", [c], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "stage_attempts has column {c} after v7");
+        }
+        // v4-v6 tables still present (additive).
+        for t in ["accounts", "stage_attempts", "account_leases", "account_audit_events", "account_cooldowns", "account_selections"] {
+            let m: i64 = conn
+                .query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1", [t], |r| r.get(0))
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present after v7");
         }
     }
 

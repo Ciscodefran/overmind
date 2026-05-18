@@ -72,8 +72,8 @@ async fn migration_reaches_v6_and_snapshots_list() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        6,
-        "schema_version must be 6 after migration"
+        7,
+        "schema_version must be 7 after migration"
     );
 }
 
@@ -301,8 +301,8 @@ async fn record_selection_writes_row_and_restricted_detail() {
     );
 }
 
-/// AC7 — a no-accounts config still migrates to v6: empty sync is a no-op,
-/// list is empty, unknown snapshot is None, schema_version == 6.
+/// AC7 — a no-accounts config still migrates to v7: empty sync is a no-op,
+/// list is empty, unknown snapshot is None, schema_version == 7.
 #[tokio::test]
 async fn no_accounts_config_still_migrates_to_v6() {
     let (dir, url) = tmp_url();
@@ -321,17 +321,17 @@ async fn no_accounts_config_still_migrates_to_v6() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        6,
-        "schema_version must be 6 even with no accounts"
+        7,
+        "schema_version must be 7 even with no accounts"
     );
 }
 
 /// AC7 — #61 did not regress #45/#59/#60: a fresh store with no accounts
-/// and no policy config is still v6 and the pre-existing APIs behave
+/// and no policy config is still v7 and the pre-existing APIs behave
 /// exactly as before. A #45-era job lookup on an unknown issue is None,
 /// an empty sync is a no-op, and an unknown account's cooldown is None.
 #[tokio::test]
-async fn no_accounts_or_policy_config_still_v6_and_apis_behave() {
+async fn no_accounts_or_policy_config_still_v7_and_apis_behave() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
 
@@ -361,7 +361,7 @@ async fn no_accounts_or_policy_config_still_v6_and_apis_behave() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        6,
-        "schema_version must be 6 with no accounts/policy config"
+        7,
+        "schema_version must be 7 with no accounts/policy config"
     );
 }

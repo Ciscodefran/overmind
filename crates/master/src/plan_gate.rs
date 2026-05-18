@@ -2131,6 +2131,239 @@ pub async fn run_execute_issue_with_handoff(
     }
 }
 
+/// #64 (AC1/AC2/AC6): write the all-accounts-cooling-down PENDING
+/// Workpad. `BlockedInfo.reason` is the FREE-TEXT literal
+/// `"all_accounts_cooling_down"` (the #63 free-text pattern — NOT a
+/// ReasonCode / new WorkpadState; uses the existing `Pending`).
+///
+/// CRIT-1/CRIT-2 (FROZEN 256-cap fit): `write_master_pending_workpad`
+/// runs every `BlockedInfo` field through the FROZEN
+/// `token_classifier::bounded_master_detail` (a HARD 256-char
+/// `t.chars().take(256).collect()` cap — it does NOT collapse runs of
+/// spaces). `offending`/`human_action` here are therefore
+/// master-composed to fit <=256 AFTER bounding so EVERY token AC1/AC2
+/// asserts on survives. AC1's full per-account
+/// `sanitize_cooldown_summary` detail is NOT carried on the Workpad (it
+/// would overflow the 256-cap for the spec's own >=2-account scenario,
+/// silently dropping account-B); it stays in the DB (`account_cooldowns`
+/// rows + the `account_selections` selection-audit) + the restricted
+/// artifacts — the Workpad carries the sanitized AGGREGATE line below.
+/// This IS the documented AC1 contract (see D11/D12).
+///
+/// MAJOR-2 (AC1 "current stage / stage attempt"): the FROZEN #63
+/// `write_master_pending_workpad` HARDCODES `WorkpadClaim.stage =
+/// "execute"` (an honest #63 deferral, out of #64 scope), so AC1's
+/// "current stage" is delivered via the `stage=<job.stage>` prefix of
+/// THIS `offending` line, NOT the structured claim stage. A never-leased
+/// all-cooldown job has NO stage_attempt, so AC1 "stage attempt" is
+/// honestly `attempt=none` for the never-leased case and the durable
+/// `job.attempt_id` otherwise; "current stage" is always carried as
+/// `job.stage`.
+///
+/// MAJOR-1 (AC2 LOAD-BEARING transition): the final
+/// `set_job_state(&job.job_id,"pending",&job.stage,now)` is LOAD-BEARING
+/// for AC2's Tier-A resume. dispatch.rs stays byte-FROZEN; the AC2 chain
+/// is pure WIRING plus this pending transition, NOT a dispatch edit: a
+/// freshly (re)claimed `executing` all-cooldown job is Round-1
+/// `RejectActiveJob` plus `!job_has_active_lease` then Tier-A, its
+/// `select_account` returns `NoEligibleAllCooldown` so
+/// `NoEligibleKind::AllCooldown`, recorded as an `account_selections`
+/// `outcome_kind="all_cooldown"` row. Flipping the durable job to
+/// `pending` HERE makes the NEXT round map `pending` to
+/// `RejectWorkpadOccupied` and the `parked_all_cooldown &&
+/// any_account_not_cooldown` gate then promotes it Tier-A to "resume
+/// older pending before newer ready". If this transition were dropped
+/// the job would stay `executing` then `RejectActiveJob` forever and
+/// never resume — AC2 would silently fail.
+///
+/// `next_retry_at` is the FROZEN-query
+/// `state.earliest_active_cooldown_until(now)` (= earliest
+/// `cooldown_until`). Disabled accounts are surfaced ONLY as an
+/// aggregate `disabled=<n>` count (HARD invariant 1 — no per-account
+/// id); per-account alias/group are the SAME sanitized fields the FROZEN
+/// #60 `token_classifier::sanitize_cooldown_summary` renders (alias and
+/// group already sanitized via `accounts::sanitize_detail`; NEVER raw
+/// account_id/provider/quota).
+pub async fn write_all_cooldown_pending(
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+    job: &crate::state::JobRow,
+    now: &str,
+) -> Result<()> {
+    let active = state
+        .list_active_cooldowns(now)
+        .await
+        .context("all-cooldown: listing active cooldowns")?;
+    let next_retry_at = state
+        .earliest_active_cooldown_until(now)
+        .await
+        .context("all-cooldown: earliest cooldown_until")?
+        .unwrap_or_else(|| "unknown".to_string());
+    let earliest_until = next_retry_at.clone();
+    let disabled = state
+        .list_disabled_snapshot_count()
+        .await
+        .context("all-cooldown: disabled count")?;
+    let mut groups: Vec<String> = active
+        .iter()
+        .map(|c| {
+            crate::accounts::sanitize_detail(Some(&c.account_group))
+                .unwrap_or_else(|| "[redacted]".to_string())
+        })
+        .collect();
+    groups.sort();
+    groups.dedup();
+    let mut aliases: Vec<String> = active
+        .iter()
+        .map(|c| {
+            crate::accounts::sanitize_detail(Some(&c.account_alias))
+                .unwrap_or_else(|| "[redacted]".to_string())
+        })
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    let attempt = if job.attempt_id.trim().is_empty() {
+        "none".to_string()
+    } else {
+        job.attempt_id.clone()
+    };
+    let head = format!(
+        "stage={} attempt={} cooling={} earliest_until={} next_retry_at={} disabled={}",
+        job.stage,
+        attempt,
+        active.len(),
+        earliest_until,
+        next_retry_at,
+        disabled,
+    );
+    fn cap_list(items: &[String], budget: usize) -> String {
+        let mut out: Vec<&str> = Vec::new();
+        let mut used = 0usize;
+        for it in items {
+            let sep = if out.is_empty() { 0 } else { 1 };
+            if used + sep + it.len() <= budget {
+                if !out.is_empty() {
+                    used += 1;
+                }
+                used += it.len();
+                out.push(it.as_str());
+            } else {
+                break;
+            }
+        }
+        let mut dropped = items.len() - out.len();
+        if dropped == 0 {
+            return out.join(",");
+        }
+        loop {
+            let marker = format!("(+{dropped} more)");
+            let joined = out.join(",");
+            let sep = if out.is_empty() { 0 } else { 1 };
+            if out.is_empty() || joined.len() + sep + marker.len() <= budget {
+                let prefix = if out.is_empty() {
+                    String::new()
+                } else {
+                    format!("{joined},")
+                };
+                return format!("{prefix}{marker}");
+            }
+            out.pop();
+            dropped = items.len() - out.len();
+        }
+    }
+    const CAP: usize = 256;
+    let overhead = head.len() + " groups=".len() + " aliases=".len();
+    let budget_total = CAP.saturating_sub(overhead);
+    let g_budget = budget_total / 2;
+    let groups_s = cap_list(&groups, g_budget);
+    let a_budget = budget_total.saturating_sub(groups_s.len());
+    let aliases_s = cap_list(&aliases, a_budget);
+    let offending = format!("{head} groups={groups_s} aliases={aliases_s}");
+    let human_action = format!(
+        "All accounts cooling down. next_retry_at {next_retry_at}. \
+Resumes automatically; or `overmind cooldown-clear --account <id>` / \
+`overmind account-enable --account <id>` to resume sooner."
+    );
+    write_master_pending_workpad(
+        store,
+        job,
+        "all_accounts_cooling_down",
+        &offending,
+        &human_action,
+    )
+    .await
+    .context("all-cooldown: writing master pending workpad")?;
+    state
+        .set_job_state(&job.job_id, "pending", &job.stage, now)
+        .await
+        .context("all-cooldown: advancing job to pending")?;
+    Ok(())
+}
+
+/// #64 (AC1/AC2/AC3): the `dispatch-once`-with-Workpad orchestrator.
+/// Calls the FROZEN `dispatch::dispatch_once` (which records the
+/// selection audit AND, in a LATER round, performs the Tier-A "resume
+/// older pending before newer ready" promotion — but ONLY once the job
+/// is durably `pending`, which is exactly what `write_all_cooldown_
+/// pending`'s LOAD-BEARING `set_job_state(...,"pending",...)` does;
+/// see MAJOR-1 in that fn's doc), then post-processes ONLY
+/// `DispatchAction::NoEligibleAccount{outcome:AllCooldown}` actions into
+/// a PENDING all-cooldown Workpad via `write_all_cooldown_pending`
+/// (which both writes the Workpad AND performs that pending transition).
+/// A `NoEligibleKind::Blocked` action is DELIBERATELY left as-is (its
+/// `account_selections` row already carries `outcome_kind="blocked"`
+/// plus `no_selection_reason` — the AC3 distinct operator-review signal;
+/// NO all-cooldown Workpad). dispatch.rs stays byte-FROZEN. Mirrors
+/// `run_execute_issue_with_handoff` wrapping `run_execute_via_container`.
+/// Returns the unchanged `(DispatchPlan, DispatchSummary)` from
+/// `dispatch_once`.
+pub async fn dispatch_once_with_pending(
+    cfg: &crate::config::MasterConfig,
+    state: &StateStore,
+    source: &dyn crate::dispatch::ReadyCandidateSource,
+    store: &dyn WorkpadStore,
+    now: &str,
+) -> Result<(
+    crate::dispatch::DispatchPlan,
+    crate::dispatch::DispatchSummary,
+)> {
+    let (plan, summary) = crate::dispatch::dispatch_once(cfg, state, source, now)
+        .await
+        .context("dispatch_once_with_pending: dispatch_once")?;
+    for action in &plan.actions {
+        if let crate::dispatch::DispatchAction::NoEligibleAccount {
+            issue_number,
+            outcome: crate::dispatch::NoEligibleKind::AllCooldown,
+            ..
+        } = action
+        {
+            let job = state
+                .find_job_by_issue(*issue_number as i64)
+                .await
+                .with_context(|| {
+                    format!("all-cooldown: looking up job for issue {issue_number}")
+                })?;
+            match job {
+                Some(j) => {
+                    write_all_cooldown_pending(store, state, &j, now)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "all-cooldown: writing pending workpad for issue {issue_number}"
+                            )
+                        })?;
+                }
+                None => {
+                    tracing::info!(
+                        "dispatch_once_with_pending: issue {issue_number} all-cooldown with no claimed job (audit-only)"
+                    );
+                }
+            }
+        }
+    }
+    Ok((plan, summary))
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;
@@ -4228,5 +4461,243 @@ mod orchestration_tests {
         assert_eq!(row.branch_name.as_deref(), Some("overmind/issue-49"));
         // A fail-closed agent verify is `failed`, never `reviewable`.
         assert_eq!(row.state, "failed");
+    }
+}
+
+#[cfg(test)]
+mod all_cooldown_pending_tests {
+    use super::*;
+    use crate::accounts::{AccountSnapshotInput, AuditActorKind};
+    use crate::state::{JobRow, StateStore};
+    use crate::token_classifier::CooldownRecordInput;
+    // MINOR-3: `WorkpadStore` is already in scope via `use super::*;`
+    // (plan_gate.rs imports it module-wide) — import ONLY the
+    // test-only `extract_json_block`/`FakeWorkpadStore`.
+    use crate::workpad::{extract_json_block, FakeWorkpadStore};
+
+    fn acct(id: &str, group: &str) -> AccountSnapshotInput {
+        AccountSnapshotInput {
+            account_id: id.to_string(),
+            alias: format!("{id}-alias"),
+            group: group.to_string(),
+            provider: "claude".to_string(),
+            credential_ref: "env:CLAUDE_TOKEN".to_string(),
+            enabled: true,
+            weight: 1,
+            max_concurrent_leases: 2,
+        }
+    }
+
+    fn job_row(issue: i64) -> JobRow {
+        JobRow {
+            job_id: format!("job-{issue}"),
+            attempt_id: format!("job-{issue}-att-1"),
+            issue_number: issue,
+            state: "executing".to_string(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            account: "acct-seed".to_string(),
+            lane: "lane-0".to_string(),
+            stage: "execute".to_string(),
+            workpad_comment_id: format!("100{issue}"),
+            created_at: "2026-05-19T00:00:00.000Z".to_string(),
+            updated_at: "2026-05-19T00:00:00.000Z".to_string(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    const NOW: &str = "2026-05-19T00:00:00.000Z";
+
+    #[tokio::test]
+    async fn write_all_cooldown_pending_renders_sanitized_pending_workpad() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .sync_accounts(
+                &[acct("acct-a", "team-a"), acct("acct-b", "team-b")],
+                AuditActorKind::Master,
+                NOW,
+            )
+            .await
+            .unwrap();
+        for (a, until) in [
+            ("acct-a", "2099-01-01T00:00:00.000Z"),
+            ("acct-b", "2099-06-01T00:00:00.000Z"),
+        ] {
+            store
+                .record_cooldown(
+                    &CooldownRecordInput {
+                        account_id: a.to_string(),
+                        provider: "claude".to_string(),
+                        classifier_reason: "rate_limited".to_string(),
+                        confidence: "high".to_string(),
+                        source: "http_status".to_string(),
+                        stage_attempt_id: None,
+                        cooldown_started_at: NOW.to_string(),
+                        cooldown_until: until.to_string(),
+                        clamp_evidence: None,
+                    },
+                    None,
+                    NOW,
+                )
+                .await
+                .unwrap();
+        }
+        let job = job_row(64);
+        store.claim_job(&job).await.unwrap();
+        let wp = FakeWorkpadStore::new();
+        write_all_cooldown_pending(&wp, &store, &job, NOW)
+            .await
+            .unwrap();
+        let comment = wp.find(64).await.unwrap().expect("a workpad");
+        let body = comment.body;
+        assert!(body.starts_with(WORKPAD_HEADING));
+        let json = extract_json_block(&body).expect("json block");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["state"], "pending");
+        assert_eq!(v["reason"], "all_accounts_cooling_down");
+        assert!(
+            v["human_action"]
+                .as_str()
+                .unwrap()
+                .contains("2099-01-01T00:00:00.000Z"),
+            "human_action carries next_retry_at: {body}"
+        );
+        let offending = v["offending"].as_str().unwrap();
+        assert!(
+            offending.len() <= 256,
+            "offending within FROZEN 256 bound: {}",
+            offending.len()
+        );
+        assert!(
+            offending.contains("acct-a-alias"),
+            "alias A shown: {offending}"
+        );
+        assert!(
+            offending.contains("acct-b-alias"),
+            "alias B shown (no silent drop): {offending}"
+        );
+        assert!(
+            offending.contains("team-a") && offending.contains("team-b"),
+            "both groups: {offending}"
+        );
+        assert!(
+            offending.contains("stage=execute"),
+            "AC1 current stage: {offending}"
+        );
+        assert!(
+            offending.contains("next_retry_at=2099-01-01T00:00:00.000Z"),
+            "AC1 next_retry_at in offending head: {offending}"
+        );
+        assert!(
+            !offending.contains("(+") && !offending.contains(" more)"),
+            "no overflow marker for the 2-account case: {offending}"
+        );
+        assert!(
+            !offending.contains("\"account_id\"") && !body.contains("acct-a\","),
+            "raw account_id absent (AC6): {body}"
+        );
+        assert!(
+            offending.contains("disabled=0"),
+            "disabled count shown: {offending}"
+        );
+        let j = store.find_job_by_issue(64).await.unwrap().unwrap();
+        assert_eq!(j.state, "pending");
+        assert_eq!(j.stage, "execute", "stage preserved");
+    }
+
+    #[tokio::test]
+    async fn dispatch_once_with_pending_writes_workpad_only_for_all_cooldown() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .sync_accounts(&[acct("acct-a", "team-a")], AuditActorKind::Master, NOW)
+            .await
+            .unwrap();
+        store
+            .record_cooldown(
+                &CooldownRecordInput {
+                    account_id: "acct-a".to_string(),
+                    provider: "claude".to_string(),
+                    classifier_reason: "rate_limited".to_string(),
+                    confidence: "high".to_string(),
+                    source: "http_status".to_string(),
+                    stage_attempt_id: None,
+                    cooldown_started_at: NOW.to_string(),
+                    cooldown_until: "2099-01-01T00:00:00.000Z".to_string(),
+                    clamp_evidence: None,
+                },
+                None,
+                NOW,
+            )
+            .await
+            .unwrap();
+        let j1 = job_row(91);
+        let j2 = job_row(92);
+        store.claim_job(&j1).await.unwrap();
+        store.claim_job(&j2).await.unwrap();
+
+        let body = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+workers:
+  - id: worker-01
+    host: localhost
+    ssh_user: overmind
+    os: ubuntu
+    max_lanes: 4
+    enabled: true
+"#;
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        let cfg = crate::config::load_from_path(f.path()).unwrap();
+
+        struct Src(Vec<u64>);
+        #[async_trait::async_trait]
+        impl crate::dispatch::ReadyCandidateSource for Src {
+            async fn list_ready(&self) -> anyhow::Result<Vec<u64>> {
+                Ok(self.0.clone())
+            }
+        }
+        let src = Src(vec![91, 92]);
+        let wp = FakeWorkpadStore::new();
+        let (plan, _summary) = dispatch_once_with_pending(&cfg, &store, &src, &wp, NOW)
+            .await
+            .unwrap();
+        let all_cd = plan
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    crate::dispatch::DispatchAction::NoEligibleAccount {
+                        outcome: crate::dispatch::NoEligibleKind::AllCooldown,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(all_cd, 2, "both issues all-cooldown: {plan:?}");
+        for issue in [91u64, 92u64] {
+            let c = wp.find(issue).await.unwrap().expect("workpad");
+            let j = extract_json_block(&c.body).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+            assert_eq!(v["state"], "pending");
+            assert_eq!(v["reason"], "all_accounts_cooling_down");
+        }
     }
 }

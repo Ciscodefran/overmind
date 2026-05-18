@@ -1603,3 +1603,118 @@ exit 0
         "stdout must not expose raw account_id acct-b; got: {stdout:?}"
     );
 }
+
+// ===== Issue 64 Task 3: manual account CLI verbs =====
+
+fn seed_one_account_cfg(dir: &std::path::Path, account_id: &str) -> std::path::PathBuf {
+    let db = dir.join("state.db");
+    let cfg_path = dir.join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers: []\naccounts:\n  - account_id: {account_id}\n    alias: Seed\n    group: team-seed\n    provider: claude\n    credential_ref: env:SEED\n    enabled: true\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let aid = account_id.to_string();
+    rt.block_on(async move {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[overmind::accounts::AccountSnapshotInput {
+                    account_id: aid,
+                    alias: "Seed".to_string(),
+                    group: "team-seed".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:SEED".to_string(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 1,
+                }],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-19T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+    cfg_path
+}
+
+#[test]
+fn account_disable_then_enable_exit_0_with_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = seed_one_account_cfg(dir.path(), "seed-acct");
+
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("account-disable")
+        .arg("--account")
+        .arg("seed-acct")
+        .output()
+        .expect("spawn overmind account-disable");
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("disabled"), "stdout: {s:?}");
+
+    let out2 = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("account-enable")
+        .arg("--account")
+        .arg("seed-acct")
+        .output()
+        .expect("spawn overmind account-enable");
+    assert!(out2.status.success());
+    let s2 = String::from_utf8(out2.stdout).unwrap();
+    assert!(s2.contains("enabled"), "stdout: {s2:?}");
+}
+
+#[test]
+fn account_disable_idempotent_unchanged_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = seed_one_account_cfg(dir.path(), "seed-acct");
+    // enable on an already-enabled account -> Unchanged, exit 0.
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("account-enable")
+        .arg("--account")
+        .arg("seed-acct")
+        .output()
+        .expect("spawn overmind account-enable");
+    assert!(out.status.success());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("unchanged"), "stdout: {s:?}");
+}
+
+#[test]
+fn account_reset_health_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = seed_one_account_cfg(dir.path(), "seed-acct");
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("account-reset-health")
+        .arg("--account")
+        .arg("seed-acct")
+        .output()
+        .expect("spawn overmind account-reset-health");
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert!(s.contains("reset-health"), "stdout: {s:?}");
+}

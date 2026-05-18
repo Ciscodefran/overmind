@@ -9,6 +9,7 @@ pub mod config;
 pub mod daemon;
 pub mod dispatch;
 pub mod dispatch_guard;
+pub mod execute_handoff;
 pub mod heartbeat;
 pub mod job_transport;
 pub mod lane;

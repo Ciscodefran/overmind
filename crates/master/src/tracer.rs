@@ -77,6 +77,7 @@ mod tests {
             workers: vec![],
             accounts: vec![],
             token_cooldown: Default::default(),
+            retry_policy: Default::default(),
         }
     }
 

@@ -470,9 +470,9 @@ async fn dispatch_once_bounded_github() {
     );
 }
 
-/// `dispatch_once` performs NO schema migration: the store stays at v6.
+/// `dispatch_once` performs NO schema migration: the store stays at v7.
 #[tokio::test]
-async fn dispatch_once_no_migration_schema_stays_v6() {
+async fn dispatch_once_no_migration_schema_stays_v7() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
@@ -486,7 +486,7 @@ async fn dispatch_once_no_migration_schema_stays_v6() {
     let db = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db),
-        6,
+        7,
         "dispatch_once must not migrate the schema"
     );
 }

@@ -1456,6 +1456,681 @@ pub async fn run_verify_via_container(
     .await
 }
 
+/// #63 (D8): master-driven Workpad write for a NEW free-text pending
+/// reason (`partial_execute_needs_handoff` /
+/// `retry_limit_needs_operator_review`). NOT a `GateOutcome`/ReasonCode
+/// path — `BlockedInfo.reason` is free text. Rebuilds the `WorkpadClaim`
+/// from the durable `JobRow` exactly like `write_workpad`, sets
+/// `WorkpadState::Pending` + the `BlockedInfo`, re-renders via the
+/// FROZEN `render_workpad_body`, and find/create/update upserts via the
+/// existing `WorkpadStore` (mirrors `upsert_workpad`). `human_action`
+/// is master-composed and pre-bounded — NEVER raw provider text.
+pub(crate) async fn write_master_pending_workpad(
+    store: &dyn WorkpadStore,
+    job: &crate::state::JobRow,
+    reason: &str,
+    offending: &str,
+    human_action: &str,
+) -> Result<()> {
+    let claim = WorkpadClaim {
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        issue_number: job.issue_number as u64,
+        state: WorkpadState::Pending,
+        workflow_ref: job.workflow_ref.clone(),
+        workflow_hash: job.workflow_hash.clone(),
+        account: job.account.clone(),
+        lane: job.lane.clone(),
+        stage: "execute".to_string(),
+        updated_at: now(),
+        last_heartbeat_at: job.last_heartbeat_at.clone(),
+        blocked: Some(BlockedInfo {
+            reason: crate::token_classifier::bounded_master_detail(reason),
+            offending: crate::token_classifier::bounded_master_detail(offending),
+            human_action: crate::token_classifier::bounded_master_detail(human_action),
+        }),
+    };
+    let body = render_workpad_body(&claim);
+    debug_assert!(body.starts_with(WORKPAD_HEADING));
+    upsert_workpad(store, job.issue_number as u64, &body).await?;
+    Ok(())
+}
+
+/// #63: the master-driven post-`run_execute_stage` handoff orchestrator.
+/// Invoked ONLY when the execute path returned `GateOutcome::Failed`.
+/// Composes the FROZEN #60 classifier + `record_cooldown` / #61 selector
+/// / #62 acquire primitives + the #63 pure leaf + the v7 state ops.
+/// Returns the FINAL `GateOutcome` (the original `Failed` on
+/// non-exhaustion/integrity-failure / a rerouted `Proceed` / a
+/// `Pending` for AC4/AC6).
+///
+/// CONTROL FLOW (the order matters — MAJOR-1/MAJOR-3/MINOR-1/D13):
+///  (0) MINOR-1 idempotency guard: if a `handoff_events` row already
+///      exists for this FAILED `from_sa`, short-circuit (no double
+///      manifest/cooldown/acquire) and return the prior-equivalent
+///      outcome.
+///  (1) classify (FROZEN #60). MAJOR-3: if NOT an exhaustion, return
+///      the ORIGINAL `failed_outcome` IMMEDIATELY — NO manifest, NO
+///      handoff_events row, NO cooldown (don't pollute the audit / mask
+///      a real failure).
+///  (2) D13/CRIT-1: record a cooldown on the EXHAUSTED account via the
+///      FROZEN #60 `record_cooldown` so it hard-filters out of the
+///      reroute candidate set as `ExclusionReason::ActiveCooldown`.
+///  (3) safety + retry decision (pure).
+///  (4) release the FAILED lease.
+///  (5) per-decision: acquire (Retry) → record_handoff_event (returns
+///      handoff_id) → compose_manifest with
+///      restricted_evidence_ref="handoff-<handoff_id>.txt" (MAJOR-1) →
+///      write the manifest file → Workpad.
+///
+/// NEVER touches `gate_*`/`GateOutcome` typing. NEVER leaks raw
+/// provider/account text (HARD invariant 1): raw classifier evidence
+/// goes ONLY to the restricted 0600 files (`cooldown-<uuid>.txt` via
+/// `record_cooldown`, `handoff-<handoff_id>.txt` via
+/// `record_handoff_event`); the manifest/Workpad/audit carry only
+/// sanitized refs.
+#[allow(clippy::too_many_arguments)]
+pub async fn reroute_or_pend(
+    issue_number: u64,
+    worktree_path: &Path,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+    caps: crate::execute_handoff::RetryCaps,
+    cooldown_policy: crate::token_classifier::CooldownPolicy,
+    failed_outcome: GateOutcome,
+) -> Result<GateOutcome> {
+    use crate::execute_handoff as eh;
+
+    let job = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("reroute: looking up job")?
+        .with_context(|| format!("reroute: issue {issue_number} has no job"))?;
+
+    let exec_json = worktree_path
+        .join(".overmind")
+        .join("stages")
+        .join("execute.json");
+    let parsed = std::fs::read_to_string(&exec_json)
+        .ok()
+        .and_then(|t| crate::stage::parse_stage_output(&t).ok());
+    let log = std::fs::read_to_string(
+        worktree_path
+            .join(".overmind")
+            .join("logs")
+            .join("execute.log"),
+    )
+    .unwrap_or_default();
+    let stderr_tail: String = log
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let latest_sel = state.latest_selection_for_job(&job.job_id).await?;
+    let exhausted_alias = latest_sel
+        .as_ref()
+        .and_then(|s| s.selected_alias.clone())
+        .unwrap_or_else(|| "[unknown]".to_string());
+    let exhausted_group = latest_sel
+        .as_ref()
+        .and_then(|s| s.selected_group.clone())
+        .unwrap_or_else(|| "[unknown]".to_string());
+    let exhausted_account_id = latest_sel
+        .as_ref()
+        .and_then(|s| s.selected_account_id.clone());
+
+    let from_sa = match state.get_account_lease_for_job_latest(&job.job_id).await? {
+        Some(l) => l.stage_attempt_id,
+        None => format!("execute-{}-{}", job.job_id, job.attempt_id),
+    };
+
+    if state.handoff_event_exists_for_from(&from_sa).await? {
+        return Ok(failed_outcome);
+    }
+
+    let provider = "execute";
+    let err_msg = parsed
+        .as_ref()
+        .and_then(|o| o.error.as_ref().map(|e| e.message.clone()));
+    let ci = eh::project_classifier_input(provider, err_msg.as_deref(), "", &stderr_tail);
+    let classification = crate::token_classifier::classify_token_exhaustion(&ci);
+    let is_exhaustion = classification.may_auto_cooldown();
+    let now = crate::protocol::now_rfc3339();
+
+    if !is_exhaustion || parsed.is_none() {
+        return Ok(failed_outcome);
+    }
+
+    let raw_evidence = format!(
+        "provider={provider}\nclassification={classification:?}\n--- stderr tail ---\n{stderr_tail}"
+    );
+    let (cl_reason, cl_conf, cl_source) = match &classification {
+        crate::token_classifier::Classification::ExhaustedParsed {
+            reason,
+            confidence,
+            source,
+            ..
+        } => (reason.as_str(), confidence.as_str(), source.as_str()),
+        crate::token_classifier::Classification::ExhaustedFallback {
+            reason,
+            confidence,
+            source,
+        } => (reason.as_str(), confidence.as_str(), source.as_str()),
+        _ => ("unknown", "low", "none"),
+    };
+    let resolved =
+        crate::token_classifier::resolve_cooldown_until(&classification, &cooldown_policy, &now)
+            .map_err(|e| anyhow::anyhow!("resolve_cooldown_until: {e}"))?;
+    if let Some(exhausted_id) = exhausted_account_id.as_deref() {
+        let rec = crate::token_classifier::CooldownRecordInput {
+            account_id: exhausted_id.to_string(),
+            provider: provider.to_string(),
+            classifier_reason: cl_reason.to_string(),
+            confidence: cl_conf.to_string(),
+            source: cl_source.to_string(),
+            stage_attempt_id: Some(from_sa.clone()),
+            cooldown_started_at: now.clone(),
+            cooldown_until: resolved.cooldown_until_rfc3339.clone(),
+            clamp_evidence: resolved.clamp_evidence.clone(),
+        };
+        state
+            .record_cooldown(&rec, Some(&raw_evidence), &now)
+            .await
+            .context("record_cooldown on exhausted account (D13)")?;
+    }
+
+    let git_facts = git_worktree_facts(worktree_path);
+    let (last_step, next_step) = stage_progress(parsed.as_ref());
+    let ctx = eh::ManifestContext {
+        last_completed_step: last_step,
+        next_step,
+        plan_spec_files: plan_spec_files(worktree_path),
+        commits: branch_local_commits(worktree_path),
+    };
+    let safety = eh::classify_handoff_safety(&git_facts, &ctx);
+    let safe_handoff = matches!(
+        safety,
+        eh::HandoffSafety::Clean | eh::HandoffSafety::DirtyRecoverable
+    );
+    let stage_attempts = state
+        .count_stage_attempts(&job.job_id, "execute")
+        .await?
+        .max(0) as u32;
+    let job_attempts = state.count_job_attempts(&job.job_id).await?.max(0) as u32;
+    let decision = eh::decide_retry(stage_attempts, job_attempts, &caps, safe_handoff, false);
+    let classifier_summary = format!("{classification:?}");
+    let manifest_rel = format!(".overmind/handoff/execute-{from_sa}.json");
+
+    if let Some(l) = state.get_account_lease_for_job_latest(&job.job_id).await? {
+        if l.released_at.is_none() {
+            let _ = state
+                .release_lease(
+                    &l.lease_id,
+                    crate::accounts::ReleaseReason::TokenExhausted,
+                    &now,
+                    Some("execute token exhaustion handoff"),
+                )
+                .await;
+        }
+    }
+
+    let write_manifest = |restricted_ref: &str| -> Result<()> {
+        let manifest = eh::compose_manifest(
+            &from_sa,
+            &job.job_id,
+            issue_number,
+            &exhausted_alias,
+            &exhausted_group,
+            &git_facts,
+            &ctx,
+            safety,
+            Some(restricted_ref),
+            &classifier_summary,
+        );
+        let handoff_dir = worktree_path.join(".overmind").join("handoff");
+        std::fs::create_dir_all(&handoff_dir)
+            .with_context(|| format!("creating {}", handoff_dir.display()))?;
+        let manifest_path = handoff_dir.join(format!("execute-{from_sa}.json"));
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).context("serialize handoff manifest")?,
+        )
+        .with_context(|| format!("writing {}", manifest_path.display()))?;
+        Ok(())
+    };
+
+    match decision.kind {
+        eh::RetryDecisionKind::Failed => {
+            let hid = state
+                .record_handoff_event(
+                    &job.job_id,
+                    issue_number as i64,
+                    "execute",
+                    &from_sa,
+                    None,
+                    safety.as_str(),
+                    "failed",
+                    Some(&manifest_rel),
+                    Some(&raw_evidence),
+                    Some(&decision.detail),
+                    &now,
+                )
+                .await?;
+            write_manifest(&format!("handoff-{hid}.txt"))?;
+            Ok(failed_outcome)
+        }
+        eh::RetryDecisionKind::PendingNeedsHandoff => {
+            let human = format!(
+                "Execute could not safely hand off (handoff_safety={}); \
+                 operator review required. Handoff manifest: {manifest_rel}",
+                safety.as_str()
+            );
+            let hid = state
+                .record_handoff_event(
+                    &job.job_id,
+                    issue_number as i64,
+                    "execute",
+                    &from_sa,
+                    None,
+                    safety.as_str(),
+                    "partial_execute_needs_handoff",
+                    Some(&manifest_rel),
+                    Some(&raw_evidence),
+                    Some(&decision.detail),
+                    &now,
+                )
+                .await?;
+            write_manifest(&format!("handoff-{hid}.txt"))?;
+            state
+                .set_job_state(&job.job_id, "pending", "execute", &now)
+                .await?;
+            write_master_pending_workpad(
+                store,
+                &job,
+                "partial_execute_needs_handoff",
+                &format!("handoff:{hid}"),
+                &human,
+            )
+            .await?;
+            Ok(GateOutcome::Pending(
+                crate::stage::ReasonCode::TestFailureNeedsProductDecision,
+            ))
+        }
+        eh::RetryDecisionKind::PendingRetryLimit => {
+            let human = format!(
+                "Execute retry cap reached for issue {issue_number}; \
+                 operator review required. Handoff manifest: {manifest_rel}"
+            );
+            let hid = state
+                .record_handoff_event(
+                    &job.job_id,
+                    issue_number as i64,
+                    "execute",
+                    &from_sa,
+                    None,
+                    safety.as_str(),
+                    "retry_limit_needs_operator_review",
+                    Some(&manifest_rel),
+                    Some(&raw_evidence),
+                    Some(&decision.detail),
+                    &now,
+                )
+                .await?;
+            write_manifest(&format!("handoff-{hid}.txt"))?;
+            state
+                .set_job_state(&job.job_id, "pending", "execute", &now)
+                .await?;
+            write_master_pending_workpad(
+                store,
+                &job,
+                "retry_limit_needs_operator_review",
+                &format!("handoff:{hid}"),
+                &human,
+            )
+            .await?;
+            Ok(GateOutcome::Pending(
+                crate::stage::ReasonCode::TestFailureNeedsProductDecision,
+            ))
+        }
+        eh::RetryDecisionKind::Retry => {
+            let snaps = state.list_account_snapshots().await?;
+            let mut candidates = Vec::new();
+            for s in &snaps {
+                let active_cooldown = state
+                    .active_cooldown_for(&s.account_id, &now)
+                    .await
+                    .map(|o| o.is_some())
+                    .unwrap_or(false);
+                let active_lease_count = state
+                    .count_active_leases(&s.account_id)
+                    .await
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                candidates.push(crate::account_selector::SelectorCandidate {
+                    account_id: s.account_id.clone(),
+                    alias: s.alias.clone(),
+                    group: s.group.clone(),
+                    provider: s.provider.clone(),
+                    enabled: s.enabled,
+                    tombstoned: s.tombstoned,
+                    auth_health_ok: true,
+                    weight: s.weight,
+                    max_concurrent_leases: s.max_concurrent_leases,
+                    active_lease_count,
+                    active_cooldown,
+                    supported_models: Vec::new(),
+                    last_selected_at: s.last_selected_at.clone(),
+                });
+            }
+            let prior_group = snaps
+                .iter()
+                .find(|s| Some(&s.account_id) == exhausted_account_id.as_ref())
+                .map(|s| s.group.clone());
+            let prior_provider = snaps
+                .iter()
+                .find(|s| Some(&s.account_id) == exhausted_account_id.as_ref())
+                .map(|s| s.provider.clone());
+            let sel_ctx = crate::account_selector::SelectionContext {
+                stage: "execute".to_string(),
+                requested_model: None,
+                prior_stage_account_id: exhausted_account_id.clone(),
+                prior_stage_group: prior_group,
+                prior_stage_provider: prior_provider,
+                policy_name: "default".to_string(),
+                tiebreak_seed: format!("handoff:{issue_number}:{from_sa}"),
+            };
+            let policy = crate::account_selector::AccountPolicy::default();
+            match crate::account_selector::select_account(&candidates, &policy, &sel_ctx) {
+                crate::account_selector::SelectionOutcome::Selected { account_id, .. } => {
+                    let expires_at = {
+                        let base = chrono::DateTime::parse_from_rfc3339(&now)
+                            .context("parse now for expires_at")?;
+                        (base + chrono::Duration::seconds(3600))
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    };
+                    let req = crate::accounts::LeaseRequest {
+                        job_id: job.job_id.clone(),
+                        attempt_id: job.attempt_id.clone(),
+                        issue_number: issue_number as i64,
+                        stage: "execute".to_string(),
+                        account_id: account_id.clone(),
+                    };
+                    match state
+                        .acquire_stage_attempt_lease(&req, &now, &expires_at)
+                        .await?
+                    {
+                        crate::accounts::LeaseAcquireOutcome::Acquired(acq) => {
+                            state
+                                .link_retry_attempt(
+                                    &acq.stage_attempt_id,
+                                    &from_sa,
+                                    eh::AttemptKind::RerouteRetry.as_str(),
+                                )
+                                .await?;
+                            let _ = state.touch_last_selected(&account_id, &now).await;
+                            let hid = state
+                                .record_handoff_event(
+                                    &job.job_id,
+                                    issue_number as i64,
+                                    "execute",
+                                    &from_sa,
+                                    Some(&acq.stage_attempt_id),
+                                    safety.as_str(),
+                                    "retry",
+                                    Some(&manifest_rel),
+                                    Some(&raw_evidence),
+                                    Some(&decision.detail),
+                                    &now,
+                                )
+                                .await?;
+                            write_manifest(&format!("handoff-{hid}.txt"))?;
+                            state
+                                .set_job_state(&job.job_id, "executing", "execute", &now)
+                                .await?;
+                            Ok(GateOutcome::Proceed)
+                        }
+                        _ => {
+                            fallback_pending(
+                                store,
+                                state,
+                                &job,
+                                issue_number,
+                                &from_sa,
+                                safety,
+                                &manifest_rel,
+                                &raw_evidence,
+                                &decision.detail,
+                                &now,
+                                &write_manifest,
+                            )
+                            .await
+                        }
+                    }
+                }
+                _ => {
+                    fallback_pending(
+                        store,
+                        state,
+                        &job,
+                        issue_number,
+                        &from_sa,
+                        safety,
+                        &manifest_rel,
+                        &raw_evidence,
+                        &decision.detail,
+                        &now,
+                        &write_manifest,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+}
+
+/// #63 helper: no eligible reroute account → pending-handoff Workpad.
+/// `write_manifest` writes the AC1 manifest with the deterministic
+/// `handoff-<handoff_id>.txt` restricted ref AFTER the row is recorded
+/// (MAJOR-1 — ref is never permanently null).
+#[allow(clippy::too_many_arguments)]
+async fn fallback_pending(
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+    job: &crate::state::JobRow,
+    issue_number: u64,
+    from_sa: &str,
+    safety: crate::execute_handoff::HandoffSafety,
+    manifest_rel: &str,
+    raw_evidence: &str,
+    detail: &str,
+    now: &str,
+    write_manifest: &dyn Fn(&str) -> Result<()>,
+) -> Result<GateOutcome> {
+    let hid = state
+        .record_handoff_event(
+            &job.job_id,
+            issue_number as i64,
+            "execute",
+            from_sa,
+            None,
+            safety.as_str(),
+            "partial_execute_needs_handoff",
+            Some(manifest_rel),
+            Some(raw_evidence),
+            Some(detail),
+            now,
+        )
+        .await?;
+    write_manifest(&format!("handoff-{hid}.txt"))?;
+    state
+        .set_job_state(&job.job_id, "pending", "execute", now)
+        .await?;
+    write_master_pending_workpad(
+        store,
+        job,
+        "partial_execute_needs_handoff",
+        &format!("handoff:{hid}"),
+        &format!(
+            "No eligible reroute account; operator review required. \
+             Handoff manifest: {manifest_rel}"
+        ),
+    )
+    .await?;
+    Ok(GateOutcome::Pending(
+        crate::stage::ReasonCode::TestFailureNeedsProductDecision,
+    ))
+}
+
+/// #63 read-only git-porcelain projection (the pure leaf never runs
+/// git). `git -C <wt> status --porcelain`. Empty stdout ⇒ not dirty.
+fn git_worktree_facts(wt: &Path) -> crate::execute_handoff::GitWorktreeFacts {
+    let out = std::process::Command::new("git")
+        .args(["-C"])
+        .arg(wt)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok();
+    let (dirty, changed_files) = match out {
+        Some(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let files: Vec<String> = s
+                .lines()
+                .map(|l| l.get(3..).unwrap_or(l).trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            (!files.is_empty(), files)
+        }
+        _ => (false, Vec::new()),
+    };
+    let diff_captured = std::process::Command::new("git")
+        .args(["-C"])
+        .arg(wt)
+        .args(["diff", "--stat"])
+        .output()
+        .ok()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false);
+    crate::execute_handoff::GitWorktreeFacts {
+        dirty,
+        changed_files,
+        diff_captured,
+    }
+}
+
+/// #63: extract the agent's semantic progress from the parsed execute
+/// `StageOutput.workpad_update` (`last_completed_step`/`next_step`
+/// keys) — falling back to `next_action` for `next_step`. Pure read of
+/// already-parsed JSON; the values are UNTRUSTED (sanitized by
+/// `compose_manifest`).
+fn stage_progress(parsed: Option<&crate::stage::StageOutput>) -> (Option<String>, Option<String>) {
+    let Some(o) = parsed else { return (None, None) };
+    let last = o
+        .workpad_update
+        .get("last_completed_step")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let next = o
+        .workpad_update
+        .get("next_step")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if o.next_action.trim().is_empty() {
+                None
+            } else {
+                Some(o.next_action.clone())
+            }
+        });
+    (last, next)
+}
+
+/// #63: relative committed plan/spec file paths the manifest indexes.
+fn plan_spec_files(wt: &Path) -> Vec<String> {
+    std::process::Command::new("git")
+        .args(["-C"])
+        .arg(wt)
+        .args([
+            "ls-files",
+            "--",
+            "docs/superpowers/plans",
+            "docs/superpowers/specs",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .take(50)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #63: short shas of branch-local checkpoint commits.
+fn branch_local_commits(wt: &Path) -> Vec<String> {
+    std::process::Command::new("git")
+        .args(["-C"])
+        .arg(wt)
+        .args(["log", "--format=%h", "-n", "20"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// #63 (D10): the `execute-issue` handler's entry point WITH handoff.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_execute_issue_with_handoff(
+    issue_number: u64,
+    worktree_path: &Path,
+    repo: &str,
+    default_branch: &str,
+    store: &dyn WorkpadStore,
+    state: &StateStore,
+    caps: crate::execute_handoff::RetryCaps,
+    cooldown_policy: crate::token_classifier::CooldownPolicy,
+) -> Result<GateOutcome> {
+    let outcome = run_execute_via_container(
+        issue_number,
+        worktree_path,
+        repo,
+        default_branch,
+        store,
+        state,
+    )
+    .await?;
+    match outcome {
+        GateOutcome::Failed(_) => {
+            reroute_or_pend(
+                issue_number,
+                worktree_path,
+                store,
+                state,
+                caps,
+                cooldown_policy,
+                outcome,
+            )
+            .await
+        }
+        other => Ok(other),
+    }
+}
+
 #[cfg(test)]
 mod gate_tests {
     use super::*;

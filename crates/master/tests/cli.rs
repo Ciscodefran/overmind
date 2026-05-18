@@ -1306,3 +1306,172 @@ fn cooldown_clear_no_active_cooldown_exits_0() {
         "stdout should contain 'no active cooldown'; got: {stdout:?}"
     );
 }
+
+// ===== Issue 61 Task 7: select-account diagnostic CLI verb =====
+
+/// select-account over a two-account inventory prints the sanitized
+/// selection summary (alias/group only — never the raw account_id) and
+/// exits 0.
+#[test]
+fn select_account_cli_prints_summary_and_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg_path = dir.path().join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers: []\naccounts:\n  - account_id: acct-a\n    alias: Alpha\n    group: team-a\n    provider: claude\n    credential_ref: env:ACCT_A\n    enabled: true\n    weight: 1\n  - account_id: acct-b\n    alias: Bravo\n    group: team-b\n    provider: claude\n    credential_ref: env:ACCT_B\n    enabled: true\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[
+                    overmind::accounts::AccountSnapshotInput {
+                        account_id: "acct-a".to_string(),
+                        alias: "Alpha".to_string(),
+                        group: "team-a".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:ACCT_A".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 1,
+                    },
+                    overmind::accounts::AccountSnapshotInput {
+                        account_id: "acct-b".to_string(),
+                        alias: "Bravo".to_string(),
+                        group: "team-b".to_string(),
+                        provider: "claude".to_string(),
+                        credential_ref: "env:ACCT_B".to_string(),
+                        enabled: true,
+                        weight: 1,
+                        max_concurrent_leases: 1,
+                    },
+                ],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-18T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("select-account")
+        .arg("--issue")
+        .arg("61")
+        .arg("--stage")
+        .arg("execute")
+        .output()
+        .expect("spawn overmind select-account");
+
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // sanitize_selection_summary emits: selected= eligible= excluded= policy= diversity=
+    assert!(
+        stdout.contains("policy="),
+        "stdout should contain 'policy='; got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("eligible="),
+        "stdout should contain 'eligible='; got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("diversity="),
+        "stdout should contain 'diversity='; got: {stdout:?}"
+    );
+    // The raw account_id must NEVER reach stdout — alias/group only.
+    assert!(
+        !stdout.contains("acct-a"),
+        "stdout must not expose raw account_id acct-a; got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("acct-b"),
+        "stdout must not expose raw account_id acct-b; got: {stdout:?}"
+    );
+}
+
+/// select-account with the only account disabled yields a sanitized
+/// no-selection summary (selected=none) and still exits 0.
+#[test]
+fn select_account_cli_no_eligible_exits_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.db");
+    let cfg_path = dir.path().join("c.yaml");
+    let db_url = format!("sqlite://{}", db.display());
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{db}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers: []\naccounts:\n  - account_id: off-acct\n    alias: Offline\n    group: team-off\n    provider: claude\n    credential_ref: env:OFF\n    enabled: false\n    weight: 1\n",
+            db = db.display(),
+        ),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = overmind::state::StateStore::open(&db_url).await.unwrap();
+        store
+            .sync_accounts(
+                &[overmind::accounts::AccountSnapshotInput {
+                    account_id: "off-acct".to_string(),
+                    alias: "Offline".to_string(),
+                    group: "team-off".to_string(),
+                    provider: "claude".to_string(),
+                    credential_ref: "env:OFF".to_string(),
+                    enabled: false,
+                    weight: 1,
+                    max_concurrent_leases: 1,
+                }],
+                overmind::accounts::AuditActorKind::Master,
+                "2026-05-18T00:00:00Z",
+            )
+            .await
+            .unwrap();
+    });
+
+    let out = Command::new(bin())
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("select-account")
+        .arg("--issue")
+        .arg("61")
+        .arg("--stage")
+        .arg("execute")
+        .output()
+        .expect("spawn overmind select-account");
+
+    assert!(
+        out.status.success(),
+        "expected exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("selected=none"),
+        "stdout should contain 'selected=none'; got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("off-acct"),
+        "stdout must not expose raw account_id off-acct; got: {stdout:?}"
+    );
+}

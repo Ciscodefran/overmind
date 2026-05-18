@@ -517,7 +517,7 @@ async fn phase2b_compat_no_cooldown_config_still_migrates_v5() {
         .unwrap();
     assert!(result.is_none());
 
-    // Explicit schema_version == 5 assertion (Task 8 AC8).
+    // Explicit schema_version == 6 assertion (Issue 61 migration v6).
     let db_path = dir.path().join("state.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open db for schema check");
     let version: i64 = conn
@@ -527,5 +527,5 @@ async fn phase2b_compat_no_cooldown_config_still_migrates_v5() {
             |r| r.get(0),
         )
         .expect("query schema_version");
-    assert_eq!(version, 5, "schema_version must be 5 after migration");
+    assert_eq!(version, 6, "schema_version must be 6 after migration");
 }

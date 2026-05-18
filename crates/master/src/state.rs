@@ -157,6 +157,7 @@ pub struct AccountSnapshot {
     pub tombstoned: bool,
     pub created_at: String,
     pub updated_at: String,
+    pub last_selected_at: Option<String>,
 }
 
 /// A persisted `account_cooldowns` row (read view, Task-7 assertions).
@@ -178,6 +179,29 @@ pub struct CooldownRow {
     pub cleared_by: Option<String>,
     pub clear_reason: Option<String>,
     pub raw_evidence_ref: Option<String>,
+    pub created_at: String,
+}
+
+/// A persisted `account_selections` row (read view, Issue 61 Task-6
+/// assertions). The per-account rank/exclusion detail is NEVER stored in
+/// a column — `detail_ref` is the restricted 0600 filename only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionRow {
+    pub selection_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub stage: String,
+    pub policy_name: String,
+    pub eligible_count: i64,
+    pub excluded_count: i64,
+    pub selected_account_id: Option<String>,
+    pub selected_alias: Option<String>,
+    pub selected_group: Option<String>,
+    pub selected_rank: Option<i64>,
+    pub diversity_outcome: String,
+    pub outcome_kind: String,
+    pub no_selection_reason: Option<String>,
+    pub detail_ref: Option<String>,
     pub created_at: String,
 }
 
@@ -802,7 +826,7 @@ impl StateStore {
                     "SELECT account_id, alias, account_group, provider,
                             credential_ref, enabled, weight,
                             max_concurrent_leases, tombstoned,
-                            created_at, updated_at
+                            created_at, updated_at, last_selected_at
                      FROM accounts WHERE account_id=?1",
                     [&id],
                     |r| {
@@ -818,6 +842,7 @@ impl StateStore {
                             tombstoned: r.get::<_, i64>(8)? != 0,
                             created_at: r.get(9)?,
                             updated_at: r.get(10)?,
+                            last_selected_at: r.get::<_, Option<String>>(11)?,
                         })
                     },
                 )
@@ -1352,6 +1377,248 @@ impl StateStore {
         Ok(cooldown_id)
     }
 
+    // -----------------------------------------------------------------------
+    // Phase 2b / Slice 3 (#61): selection-audit ops
+    // -----------------------------------------------------------------------
+
+    /// List every persisted `accounts` snapshot (ordered by `account_id`).
+    /// Read-only — no transaction. Uses the SAME column projection as
+    /// `get_account_snapshot` (including the additive `last_selected_at`).
+    pub async fn list_account_snapshots(&self) -> Result<Vec<AccountSnapshot>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<AccountSnapshot>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT account_id, alias, account_group, provider,
+                            credential_ref, enabled, weight,
+                            max_concurrent_leases, tombstoned,
+                            created_at, updated_at, last_selected_at
+                     FROM accounts ORDER BY account_id",
+                )
+                .context("prepare list_account_snapshots")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(AccountSnapshot {
+                        account_id: r.get(0)?,
+                        alias: r.get(1)?,
+                        group: r.get(2)?,
+                        provider: r.get(3)?,
+                        credential_ref: r.get(4)?,
+                        enabled: r.get::<_, i64>(5)? != 0,
+                        weight: r.get::<_, i64>(6)? as u32,
+                        max_concurrent_leases: r.get::<_, i64>(7)? as u32,
+                        tombstoned: r.get::<_, i64>(8)? != 0,
+                        created_at: r.get(9)?,
+                        updated_at: r.get(10)?,
+                        last_selected_at: r.get::<_, Option<String>>(11)?,
+                    })
+                })
+                .context("query_map list_account_snapshots")?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.context("decode account snapshot row")?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("spawn_blocking list_account_snapshots")?
+    }
+
+    /// Count active (not-yet-released) leases for `account_id`. Uses the
+    /// exact predicate the acquire capacity check uses.
+    pub async fn count_active_leases(&self, account_id: &str) -> Result<i64> {
+        let pool = self.pool.clone();
+        let id = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM account_leases
+                     WHERE account_id=?1 AND released_at IS NULL",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .context("count_active_leases")?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking count_active_leases")?
+    }
+
+    /// Stamp `accounts.last_selected_at` for `account_id` (the LRU input
+    /// the pure selector reads). Strictly additive: ONLY `last_selected_at`
+    /// is written — `updated_at` is intentionally left untouched so the
+    /// #59 `updated_at` mutation contract is not perturbed.
+    pub async fn touch_last_selected(&self, account_id: &str, now: &str) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let id = account_id.to_string();
+        let now = now.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin touch_last_selected tx")?;
+            tx.execute(
+                "UPDATE accounts SET last_selected_at=?2 WHERE account_id=?1",
+                params![id, now],
+            )
+            .context("update accounts.last_selected_at")?;
+            tx.commit().context("commit touch_last_selected")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking touch_last_selected")?
+    }
+
+    /// Record a durable selection-audit row. Resolves the restricted dir,
+    /// writes `selection-<uuid>.txt` (0600) with the MASTER-authored
+    /// per-account detail FIRST (orphan-safe: a tx rollback leaves an
+    /// unreferenced file, never a dangling `detail_ref`), INSERTs the
+    /// `account_selections` row storing ONLY the filename in `detail_ref`,
+    /// and returns `selection_id`.
+    ///
+    /// The per-account detail body is NEVER written into any DB column —
+    /// only the restricted file (the #60 orphan-safe template).
+    pub async fn record_selection(
+        &self,
+        rec: &crate::account_selector::SelectionRecordInput,
+        per_account_detail: &str,
+        now: &str,
+    ) -> Result<String> {
+        use rusqlite::params;
+        // Pure path math (non-blocking): compute the restricted dir path
+        // from self.path without touching the filesystem. The actual
+        // create_dir_all / set_permissions / fs::write happen inside
+        // spawn_blocking below.
+        let restricted_dir: std::path::PathBuf = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("state DB path has no parent"))?
+            .join("restricted");
+
+        let selection_id = uuid::Uuid::new_v4().to_string();
+        let detail_owned = per_account_detail.to_string();
+
+        let pool = self.pool.clone();
+        let rec = rec.clone();
+        let now = now.to_string();
+        let selection_id_clone = selection_id.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            // Orphan-safe: inside spawn_blocking the detail file is written
+            // BEFORE the DB tx; a tx rollback leaves the file unreferenced —
+            // never a dangling detail_ref. The stored column value is the
+            // FILENAME only, never the detail body.
+            let filename = format!("selection-{selection_id_clone}.txt");
+            std::fs::create_dir_all(&restricted_dir)
+                .with_context(|| format!("creating restricted dir {}", restricted_dir.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o700);
+                if let Err(e) = std::fs::set_permissions(&restricted_dir, perms) {
+                    tracing::warn!("setting 0700 on {}: {e}", restricted_dir.display());
+                }
+            }
+            let file_path = restricted_dir.join(&filename);
+            std::fs::write(&file_path, &detail_owned)
+                .with_context(|| format!("writing restricted detail {}", file_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o600);
+                if let Err(e) = std::fs::set_permissions(&file_path, perms) {
+                    tracing::warn!("setting 0600 on {}: {e}", file_path.display());
+                }
+            }
+            let detail_ref: Option<String> = Some(filename);
+
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin record_selection tx")?;
+
+            tx.execute(
+                "INSERT INTO account_selections
+                   (selection_id, job_id, attempt_id, stage, policy_name,
+                    eligible_count, excluded_count, selected_account_id,
+                    selected_alias, selected_group, selected_rank,
+                    diversity_outcome, outcome_kind, no_selection_reason,
+                    detail_ref, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                params![
+                    selection_id_clone,
+                    rec.job_id,
+                    rec.attempt_id,
+                    rec.stage,
+                    rec.policy_name,
+                    rec.eligible_count as i64,
+                    rec.excluded_count as i64,
+                    rec.selected_account_id,
+                    rec.selected_alias,
+                    rec.selected_group,
+                    rec.selected_rank.map(|r| r as i64),
+                    rec.diversity_outcome,
+                    rec.outcome_kind,
+                    rec.no_selection_reason,
+                    detail_ref,
+                    now,
+                ],
+            )
+            .context("insert account_selections row")?;
+
+            tx.commit().context("commit record_selection")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking record_selection")??;
+
+        Ok(selection_id)
+    }
+
+    /// Read a single `account_selections` row (`None` if absent).
+    pub async fn get_selection(&self, selection_id: &str) -> Result<Option<SelectionRow>> {
+        let pool = self.pool.clone();
+        let id = selection_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<SelectionRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT selection_id, job_id, attempt_id, stage,
+                            policy_name, eligible_count, excluded_count,
+                            selected_account_id, selected_alias,
+                            selected_group, selected_rank, diversity_outcome,
+                            outcome_kind, no_selection_reason, detail_ref,
+                            created_at
+                     FROM account_selections WHERE selection_id=?1",
+                    [&id],
+                    |r| {
+                        Ok(SelectionRow {
+                            selection_id: r.get(0)?,
+                            job_id: r.get(1)?,
+                            attempt_id: r.get(2)?,
+                            stage: r.get(3)?,
+                            policy_name: r.get(4)?,
+                            eligible_count: r.get(5)?,
+                            excluded_count: r.get(6)?,
+                            selected_account_id: r.get::<_, Option<String>>(7)?,
+                            selected_alias: r.get::<_, Option<String>>(8)?,
+                            selected_group: r.get::<_, Option<String>>(9)?,
+                            selected_rank: r.get::<_, Option<i64>>(10)?,
+                            diversity_outcome: r.get(11)?,
+                            outcome_kind: r.get(12)?,
+                            no_selection_reason: r.get::<_, Option<String>>(13)?,
+                            detail_ref: r.get::<_, Option<String>>(14)?,
+                            created_at: r.get(15)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_selection")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_selection")?
+    }
+
     /// Lazy eligibility query (D7): the most-recent non-cleared cooldown row
     /// for `account_id` where `cooldown_until > now`. Returns `None` when
     /// the account has no active cooldown (expired or cleared or absent).
@@ -1721,6 +1988,35 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX account_cooldowns_account_active_idx ON account_cooldowns(account_id, cleared_at, cooldown_until);",
     ),
+    (
+        6,
+        // Issue #61 (Phase 2b/Slice 3): account selection policy + sanitized
+        // selection audit. ADDITIVE ONLY — one nullable column on `accounts`
+        // (the #47-v3 additive-column precedent; existing rows unaffected,
+        // sync_accounts INSERT/UPDATE column lists byte-unchanged) + one new
+        // table. No FK: append-preserving audit must survive job/account
+        // cleanup (the #59 D4 / #60 D6 precedent).
+        "ALTER TABLE accounts ADD COLUMN last_selected_at TEXT;
+         CREATE TABLE account_selections (
+             selection_id        TEXT NOT NULL PRIMARY KEY,
+             job_id              TEXT NOT NULL,
+             attempt_id          TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             policy_name         TEXT NOT NULL,
+             eligible_count      INTEGER NOT NULL,
+             excluded_count      INTEGER NOT NULL,
+             selected_account_id TEXT,
+             selected_alias      TEXT,
+             selected_group      TEXT,
+             selected_rank       INTEGER,
+             diversity_outcome   TEXT NOT NULL,
+             outcome_kind        TEXT NOT NULL,
+             no_selection_reason TEXT,
+             detail_ref          TEXT,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX account_selections_job_idx ON account_selections(job_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -1796,7 +2092,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "fresh DB ends at v5");
+        assert_eq!(version, 6, "fresh DB ends at v6");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -1834,7 +2130,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "re-running migrations stays at v5");
+        assert_eq!(version, 6, "re-running migrations stays at v6");
     }
 
     #[test]
@@ -1864,7 +2160,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -1987,7 +2283,10 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        assert_eq!(
+            version, 6,
+            "fresh DB ends at v6 (Phase 2b account selection)"
+        );
         for t in [
             "accounts",
             "stage_attempts",
@@ -2023,7 +2322,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 5, "fresh DB ends at v5 (Phase 2b cooldown)");
+        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -2041,6 +2340,53 @@ mod v3_tests {
                 )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present");
+        }
+    }
+
+    #[test]
+    fn migration_v6_creates_selection_schema() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 6, "fresh DB ends at v6 (Phase 2b account selection)");
+        let sel: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sel, 1, "account_selections table exists after v6");
+        let col: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('accounts') WHERE name='last_selected_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(col, 1, "accounts.last_selected_at column exists after v6");
+        // v1–v5 tables still present (strictly additive).
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+            "account_cooldowns",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present after v6");
         }
     }
 }

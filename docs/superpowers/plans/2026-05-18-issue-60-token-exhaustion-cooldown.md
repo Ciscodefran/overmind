@@ -1178,6 +1178,20 @@ git commit -m "Issue 60: slice60_e2e — offline cooldown/classifier smoke + Pha
 
 **Synced by:** implementer Task-4 commit `b01ea08` (code) + the plan-sync commit recorded alongside the Task-4 review.
 
+### D2 (Task 7) — code-quality review found 4 defects in the implemented cooldown DB ops (commit `5b24e88`)
+
+Task-7 Step-3 was descriptive (not a verbatim code block), so these are code fixes recorded here (no literal plan-block to re-sync; the design clarifications below are now the contract):
+
+- **I-1 (must-fix, robustness):** `clear_cooldown`'s active-row SELECT decoded the nullable `stage_attempt_id` as `r.get::<_, String>(3).unwrap_or_default()` and discarded it (`_stage_attempt_id`) — `rusqlite get::<String>` on SQL NULL returns `Err`, so `unwrap_or_default()` masked decode errors as `""`. **Locked design clarification:** `clear_cooldown`'s active-row lookup SELECTs only `cooldown_id, account_alias, account_group` (the unused `stage_attempt_id` is dropped from the query); any nullable TEXT column elsewhere is decoded `Option<String>` (the #59 `latest_lease_audit_event`/`get_cooldown` precedent), never `get::<String>().unwrap_or_default()`.
+- **M-1 (D9 security coverage):** the no-leak test only checked the `account_cooldowns` row + summary, not `account_audit_events.detail`. **Locked:** a small additive PUBLIC `StateStore::latest_audit_detail_for_account(account_id) -> Result<Option<String>>` (mirrors #59 `latest_lease_audit_event`) exists, and the Task-7 no-leak test asserts the seeded credential marker is absent from the latest audit detail too (D9 = "absent from ALL DB columns").
+- **M-2 (clarity):** `clear_cooldown` double-`sanitize_detail`'d (sanitized `clear_reason` then sanitized again for the audit detail). **Locked:** the DB `clear_reason` column = `sanitize_detail(reason)` once; the audit `detail` = `sanitize_detail(original reason or "manual clear")` once — each sink sanitized exactly once from the original input.
+- **M-4 (doc):** the restricted-evidence file is written BEFORE the DB tx; a one-line "orphan-safe (file unreferenced if tx rolls back — never the dangerous inverse)" comment is required at the `std::fs::write` site.
+- **M-5 (declined):** `account_wide` bare literal — single use, plan locks the scope; a named const is deferred (not worth the churn; revisit if a 2nd scope INSERT appears).
+
+**Verified post-fix:** clippy `-D warnings` zero; fmt clean; `cooldown_lifecycle` 7 pass (incl. strengthened no-leak); full workspace **522 passed, 1 ignored**; tree clean.
+
+**Synced by:** implementer commits `c2678c5` (Task 7) + `5b24e88` (the I-1/M-1/M-2/M-4 fixes) + the plan-sync commit recorded alongside this review.
+
 (Executors append any defect found while implementing — symptom, root cause, the plan correction, the plan==code-sync commit. The #45–#59 convention: when execution finds the plan wrong, FIX the committed plan and record it here; do not silently diverge. Note especially: the chrono API surface in Task 3 — anchor on `crates/master/src/protocol.rs`'s actual chrono usage; the companion `MasterConfig{}` struct-literal set in Task 5 — verify with `rg`, the #59 set may have shifted; the SIX schema-version assertions in Task 6 — `grep -rn 'version, 4'` must end empty.)
 
 ---

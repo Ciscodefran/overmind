@@ -17,6 +17,7 @@ fn cfg(registry: &str) -> MasterConfig {
             heartbeat: None,
         },
         workers: vec![],
+        accounts: vec![],
     }
 }
 

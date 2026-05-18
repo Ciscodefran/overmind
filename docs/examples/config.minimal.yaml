@@ -1,7 +1,8 @@
 # Overmind master config — Phase 1 minimum (PRD §15.1 subset)
 #
-# Only the `master` and `workers` sections are recognized in Phase 1.
-# `accounts`, `projects`, `policies`, `notifications`, and worker
+# The `master` and `workers` sections are required. As of Phase 2b (#59)
+# an optional `accounts:` section is also recognized (operator-owned
+# account inventory). `projects`, `policies`, `notifications`, and worker
 # `lane_resources` arrive in later phases and are rejected if present.
 
 master:

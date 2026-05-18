@@ -75,6 +75,7 @@ mod tests {
                 heartbeat: None,
             },
             workers: vec![],
+            accounts: vec![],
         }
     }
 

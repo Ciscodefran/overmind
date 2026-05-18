@@ -338,6 +338,65 @@ pub fn find_duplicate_alias(aliases: &[String]) -> Option<String> {
     first_case_insensitive_dup(aliases)
 }
 
+/// Validated, DB-ready account desired-state (the pure projection of an
+/// `config::AccountEntry`). `state::sync_accounts` consumes a slice of
+/// these; the mapping `snapshot_input_from_entry` re-validates so a sync
+/// path that bypassed `config::validate` still cannot persist a bad row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSnapshotInput {
+    pub account_id: String,
+    pub alias: String,
+    pub group: String,
+    pub provider: String,
+    pub credential_ref: String,
+    pub enabled: bool,
+    pub weight: u32,
+    pub max_concurrent_leases: u32,
+}
+
+/// Validate every field and project. Returns the validated input or the
+/// first validation error string.
+pub fn snapshot_input_from_entry(
+    account_id: &str,
+    alias: &str,
+    group: &str,
+    provider: &str,
+    credential_ref: &str,
+    enabled: bool,
+    weight: u32,
+    max_concurrent_leases: u32,
+) -> Result<AccountSnapshotInput, String> {
+    validate_account_id(account_id)?;
+    validate_alias(alias)?;
+    validate_group(group)?;
+    validate_credential_ref(credential_ref)?;
+    validate_weight(weight)?;
+    validate_max_concurrent_leases(max_concurrent_leases)?;
+    if provider.trim().is_empty() {
+        return Err("provider is empty".to_string());
+    }
+    Ok(AccountSnapshotInput {
+        account_id: account_id.to_string(),
+        alias: alias.to_string(),
+        group: group.to_string(),
+        provider: provider.to_string(),
+        credential_ref: credential_ref.to_string(),
+        enabled,
+        weight,
+        max_concurrent_leases,
+    })
+}
+
+/// Counts returned by `state::sync_accounts` (#59 AC3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub created: usize,
+    pub updated: usize,
+    pub untombstoned: usize,
+    pub tombstoned: usize,
+    pub unchanged: usize,
+}
+
 #[cfg(test)]
 mod accounts_tests {
     use super::*;
@@ -464,5 +523,21 @@ mod accounts_tests {
         assert_eq!(sanitize_detail(Some(&long)).unwrap().len(), 256);
         // control chars stripped
         assert_eq!(sanitize_detail(Some("a\tb\nc")), Some("a b c".to_string()));
+    }
+
+    #[test]
+    fn snapshot_input_revalidates() {
+        assert!(snapshot_input_from_entry(
+            "acct-a", "Alpha", "g", "claude", "env:X", true, 1, 1
+        )
+        .is_ok());
+        assert!(snapshot_input_from_entry(
+            "BAD", "Alpha", "g", "claude", "env:X", true, 1, 1
+        )
+        .is_err());
+        assert!(snapshot_input_from_entry(
+            "acct-a", "Alpha", "g", "", "env:X", true, 1, 1
+        )
+        .is_err());
     }
 }

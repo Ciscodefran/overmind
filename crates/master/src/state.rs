@@ -11,7 +11,7 @@
 //! (defence-in-depth alongside systemd `UMask=0027` — see spec D38).
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -136,6 +136,22 @@ pub struct RuntimeFields {
     pub pr_number: Option<String>,
     pub pr_url: Option<String>,
     pub last_heartbeat_at: Option<String>,
+}
+
+/// A persisted `accounts` snapshot row (#59 Phase 2b). Read-only view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSnapshot {
+    pub account_id: String,
+    pub alias: String,
+    pub group: String,
+    pub provider: String,
+    pub credential_ref: String,
+    pub enabled: bool,
+    pub weight: u32,
+    pub max_concurrent_leases: u32,
+    pub tombstoned: bool,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 impl StateStore {
@@ -525,6 +541,250 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking set_job_runtime")?
+    }
+
+    /// Sync the operator-owned account inventory (desired state) into
+    /// the durable `accounts` snapshot (#59 AC3). One atomic
+    /// transaction: create/update present accounts, tombstone (NEVER
+    /// delete) config-absent accounts, append an audit event per change.
+    /// Re-validates every input (defense in depth) — a partial/invalid
+    /// sync is rolled back whole.
+    pub async fn sync_accounts(
+        &self,
+        inputs: &[crate::accounts::AccountSnapshotInput],
+        actor: crate::accounts::AuditActorKind,
+        now: &str,
+    ) -> Result<crate::accounts::SyncOutcome> {
+        use crate::accounts::{self, AuditEventKind};
+        // Defence in depth: re-validate before opening the tx.
+        for i in inputs {
+            accounts::validate_account_id(&i.account_id).map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_alias(&i.alias).map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_group(&i.group).map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_credential_ref(&i.credential_ref)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_weight(i.weight).map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_max_concurrent_leases(i.max_concurrent_leases)
+                .map_err(|e| anyhow::anyhow!(e))?;
+        }
+        let pool = self.pool.clone();
+        let inputs = inputs.to_vec();
+        let now = now.to_string();
+        let actor_s = actor.as_str().to_string();
+        tokio::task::spawn_blocking(move || -> Result<accounts::SyncOutcome> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin sync_accounts tx")?;
+            let mut out = accounts::SyncOutcome::default();
+            let append_event = |tx: &rusqlite::Transaction,
+                                kind: AuditEventKind,
+                                acct: &accounts::AccountSnapshotInput|
+             -> Result<()> {
+                tx.execute(
+                    "INSERT INTO account_audit_events
+                       (event_id, event_kind, actor_kind, actor_id,
+                        account_id, account_alias, account_group,
+                        lease_id, stage_attempt_id, job_id, detail, created_at)
+                     VALUES (?1,?2,?3,NULL,?4,?5,?6,NULL,NULL,NULL,NULL,?7)",
+                    rusqlite::params![
+                        uuid::Uuid::new_v4().to_string(),
+                        kind.as_str(),
+                        actor_s,
+                        acct.account_id,
+                        acct.alias,
+                        acct.group,
+                        now,
+                    ],
+                )
+                .context("append account audit event")?;
+                Ok(())
+            };
+            let config_ids: std::collections::HashSet<String> =
+                inputs.iter().map(|i| i.account_id.clone()).collect();
+            for i in &inputs {
+                let existing: Option<(String, String, String, String, i64, i64, i64, i64)> = tx
+                    .query_row(
+                        "SELECT alias, account_group, provider, credential_ref,
+                                enabled, weight, max_concurrent_leases, tombstoned
+                         FROM accounts WHERE account_id=?1",
+                        [&i.account_id],
+                        |r| {
+                            Ok((
+                                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
+                                r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .context("select existing account")?;
+                match existing {
+                    None => {
+                        tx.execute(
+                            "INSERT INTO accounts
+                               (account_id, alias, account_group, provider,
+                                credential_ref, enabled, weight,
+                                max_concurrent_leases, tombstoned,
+                                created_at, updated_at)
+                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?9)",
+                            rusqlite::params![
+                                i.account_id, i.alias, i.group, i.provider,
+                                i.credential_ref, i.enabled as i64,
+                                i.weight as i64, i.max_concurrent_leases as i64,
+                                now,
+                            ],
+                        )
+                        .context("insert account")?;
+                        append_event(&tx, AuditEventKind::AccountCreated, i)?;
+                        out.created += 1;
+                    }
+                    Some((alias, group, provider, cref, en, w, mcl, tomb)) => {
+                        let was_tombstoned = tomb != 0;
+                        let differs = alias != i.alias
+                            || group != i.group
+                            || provider != i.provider
+                            || cref != i.credential_ref
+                            || (en != 0) != i.enabled
+                            || w != i.weight as i64
+                            || mcl != i.max_concurrent_leases as i64;
+                        if was_tombstoned || differs {
+                            tx.execute(
+                                "UPDATE accounts SET alias=?2, account_group=?3,
+                                   provider=?4, credential_ref=?5, enabled=?6,
+                                   weight=?7, max_concurrent_leases=?8,
+                                   tombstoned=0, updated_at=?9
+                                 WHERE account_id=?1",
+                                rusqlite::params![
+                                    i.account_id, i.alias, i.group, i.provider,
+                                    i.credential_ref, i.enabled as i64,
+                                    i.weight as i64,
+                                    i.max_concurrent_leases as i64, now,
+                                ],
+                            )
+                            .context("update account")?;
+                            if was_tombstoned {
+                                append_event(
+                                    &tx,
+                                    AuditEventKind::AccountUntombstoned,
+                                    i,
+                                )?;
+                                out.untombstoned += 1;
+                            } else {
+                                append_event(
+                                    &tx,
+                                    AuditEventKind::AccountUpdated,
+                                    i,
+                                )?;
+                                out.updated += 1;
+                            }
+                        } else {
+                            out.unchanged += 1;
+                        }
+                    }
+                }
+            }
+            // Tombstone config-absent, not-already-tombstoned accounts.
+            let mut stmt = tx
+                .prepare(
+                    "SELECT account_id, alias, account_group FROM accounts
+                     WHERE tombstoned=0",
+                )
+                .context("select live accounts")?;
+            let live: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .context("scan live accounts")?
+                .collect::<std::result::Result<_, _>>()
+                .context("collect live accounts")?;
+            drop(stmt);
+            for (id, alias, group) in live {
+                if !config_ids.contains(&id) {
+                    tx.execute(
+                        "UPDATE accounts SET tombstoned=1, updated_at=?2
+                         WHERE account_id=?1",
+                        rusqlite::params![id, now],
+                    )
+                    .context("tombstone account")?;
+                    let synthetic = accounts::AccountSnapshotInput {
+                        account_id: id,
+                        alias,
+                        group,
+                        provider: String::new(),
+                        credential_ref: String::new(),
+                        enabled: false,
+                        weight: 1,
+                        max_concurrent_leases: 1,
+                    };
+                    append_event(
+                        &tx,
+                        AuditEventKind::AccountTombstoned,
+                        &synthetic,
+                    )?;
+                    out.tombstoned += 1;
+                }
+            }
+            tx.commit().context("commit sync_accounts")?;
+            Ok(out)
+        })
+        .await
+        .context("spawn_blocking sync_accounts")?
+    }
+
+    /// Read a single account snapshot (`None` if absent).
+    pub async fn get_account_snapshot(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<AccountSnapshot>> {
+        let pool = self.pool.clone();
+        let id = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<AccountSnapshot>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT account_id, alias, account_group, provider,
+                            credential_ref, enabled, weight,
+                            max_concurrent_leases, tombstoned,
+                            created_at, updated_at
+                     FROM accounts WHERE account_id=?1",
+                    [&id],
+                    |r| {
+                        Ok(AccountSnapshot {
+                            account_id: r.get(0)?,
+                            alias: r.get(1)?,
+                            group: r.get(2)?,
+                            provider: r.get(3)?,
+                            credential_ref: r.get(4)?,
+                            enabled: r.get::<_, i64>(5)? != 0,
+                            weight: r.get::<_, i64>(6)? as u32,
+                            max_concurrent_leases: r.get::<_, i64>(7)? as u32,
+                            tombstoned: r.get::<_, i64>(8)? != 0,
+                            created_at: r.get(9)?,
+                            updated_at: r.get(10)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("get_account_snapshot")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking get_account_snapshot")?
+    }
+
+    /// Count audit events for an account (audit-history-preserved check).
+    pub async fn count_account_audit_events(&self, account_id: &str) -> Result<i64> {
+        let pool = self.pool.clone();
+        let id = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<i64> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM account_audit_events WHERE account_id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .context("count_account_audit_events")?;
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking count_account_audit_events")?
     }
 }
 

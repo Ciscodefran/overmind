@@ -1263,6 +1263,10 @@ pub struct AccountSnapshotInput {
 
 /// Validate every field and project. Returns the validated input or the
 /// first validation error string.
+// 8 scalar params mirror the validated AccountEntry fields; accounts.rs
+// is a pure leaf and must not depend on crate::config (D1), so it cannot
+// take &config::AccountEntry. The arity is intrinsic, not a smell.
+#[allow(clippy::too_many_arguments)]
 pub fn snapshot_input_from_entry(
     account_id: &str,
     alias: &str,
@@ -1419,6 +1423,12 @@ Expected: FAIL — `no method named `sync_accounts`/`get_account_snapshot`/`coun
 In `crates/master/src/state.rs`, add a public read struct near `JobRow` (anchor: after the `RuntimeFields` struct):
 
 ```rust
+/// The mutable `accounts` columns read back during `sync_accounts`
+/// upsert comparison (alias, group, provider, credential_ref, enabled,
+/// weight, max_concurrent_leases, tombstoned). Module-scope alias to
+/// keep clippy `type_complexity` quiet (C2).
+type ExistingAccountCols = (String, String, String, String, i64, i64, i64, i64);
+
 /// A persisted `accounts` snapshot row (#59 Phase 2b). Read-only view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
@@ -1497,7 +1507,7 @@ Add the methods inside `impl StateStore` (anchor: after `set_job_runtime`, befor
             let config_ids: std::collections::HashSet<String> =
                 inputs.iter().map(|i| i.account_id.clone()).collect();
             for i in &inputs {
-                let existing: Option<(String, String, String, String, i64, i64, i64, i64)> = tx
+                let existing: Option<ExistingAccountCols> = tx
                     .query_row(
                         "SELECT alias, account_group, provider, credential_ref,
                                 enabled, weight, max_concurrent_leases, tombstoned
@@ -2000,6 +2010,48 @@ async fn acquire_rejects_unknown_disabled_tombstoned_accounts() {
         }
     ));
 }
+
+#[tokio::test]
+async fn heartbeat_beats_active_lease_and_reports_unknown() {
+    let (_d, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(
+            &[input("acct-a", "Alpha", 1)],
+            AuditActorKind::Master,
+            "2026-05-18T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    let acq = store
+        .acquire_stage_attempt_lease(
+            &req("job-1", "acct-a"),
+            "2026-05-18T00:00:01Z",
+            "2026-05-18T02:00:01Z",
+        )
+        .await
+        .unwrap();
+    let lease = match acq {
+        LeaseAcquireOutcome::Acquired(a) => a,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+    let before = store.get_account_lease(&lease.lease_id).await.unwrap().unwrap();
+    let hb = store
+        .heartbeat_lease(&lease.lease_id, "2026-05-18T00:30:00Z")
+        .await
+        .unwrap();
+    assert_eq!(hb, HeartbeatOutcome::Beat);
+    let after = store.get_account_lease(&lease.lease_id).await.unwrap().unwrap();
+    assert_eq!(after.heartbeat_at.as_deref(), Some("2026-05-18T00:30:00Z"));
+    assert_ne!(before.heartbeat_at, after.heartbeat_at);
+    assert_eq!(
+        store
+            .heartbeat_lease("no-such-lease", "2026-05-18T00:31:00Z")
+            .await
+            .unwrap(),
+        HeartbeatOutcome::UnknownLease
+    );
+}
 ```
 
 - [ ] **Step 3: Run to verify it fails**
@@ -2215,19 +2267,26 @@ Add the methods inside `impl StateStore` (anchor: after `count_account_audit_eve
         tokio::task::spawn_blocking(move || -> Result<Out> {
             let mut conn = pool.lock().expect("state store mutex poisoned");
             let tx = conn.transaction().context("begin release tx")?;
-            let cur: Option<(Option<String>, String, String, String)> = tx
+            let cur: Option<(Option<String>, String, String, String, String, String)> = tx
                 .query_row(
-                    "SELECT released_at, account_id, account_alias, job_id
+                    "SELECT released_at, account_id, account_alias,
+                            account_group, stage_attempt_id, job_id
                      FROM account_leases WHERE lease_id=?1",
                     [&lease_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
+                            r.get(4)?, r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .context("select lease for release")?;
-            let (released_at, account_id, alias, job_id) = match cur {
-                None => return Ok(Out::UnknownLease),
-                Some(c) => c,
-            };
+            let (released_at, account_id, alias, group, stage_attempt_id, job_id) =
+                match cur {
+                    None => return Ok(Out::UnknownLease),
+                    Some(c) => c,
+                };
             if released_at.is_some() {
                 return Ok(Out::AlreadyReleased);
             }
@@ -2242,12 +2301,13 @@ Add the methods inside `impl StateStore` (anchor: after `count_account_audit_eve
                    (event_id, event_kind, actor_kind, actor_id,
                     account_id, account_alias, account_group,
                     lease_id, stage_attempt_id, job_id, detail, created_at)
-                 VALUES (?1,?2,?3,NULL,?4,?5,NULL,?6,NULL,?7,?8,?9)",
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
                 rusqlite::params![
                     uuid::Uuid::new_v4().to_string(),
                     AuditEventKind::LeaseReleased.as_str(),
                     crate::accounts::AuditActorKind::Master.as_str(),
-                    account_id, alias, lease_id, job_id,
+                    account_id, alias, group, lease_id, stage_attempt_id,
+                    job_id,
                     detail.map(|d| format!("{}: {}", reason.as_str(), d))
                         .or_else(|| Some(reason.as_str().to_string())),
                     now,
@@ -2863,6 +2923,20 @@ EOF
 **Correction (plan==code synced):** File-map "Regression net" now states the 5 struct literals each need an additive `accounts: vec![],` and the Task-4 Step-8 `git add` list extended to include them. The fixes are purely additive (one line each, no test-logic change). Verified: `config::tests` 40 passed, `--test config` 16 passed, full workspace **494 passed, 1 ignored** (plan's ~495 estimate; Step 7 already licensed an observed recount), tree clean.
 
 **Synced by:** the implementer's Task-4 commit `d5eca36` (code + the 5 companion one-liners, all staged) + the plan-sync commit recorded alongside the Task-4 review.
+
+### D3 (Tasks 6/7) — code-quality review found 4 defects in the verbatim plan code (commit `61a3076`) + a Task-4 rustfmt gap
+
+The joint Tasks-6/7 code-quality review found, and these were fixed (plan==code synced below):
+
+- **C1 (clippy `too_many_arguments`):** `snapshot_input_from_entry` has 8 scalar args (> clippy's 7) → would break Task 9's `cargo clippy -- -D warnings`. It MUST keep 8 args (taking `&config::AccountEntry` would invert the D1 leaf dependency — accounts.rs must not depend on config). Fix = `#[allow(clippy::too_many_arguments)]` + rationale comment above the fn (plan code block updated).
+- **C2 (clippy `type_complexity`):** the `sync_accounts` `existing` 8-tuple `Option<(String,String,String,String,i64,i64,i64,i64)>` trips clippy. Fix = a module-scope `type ExistingAccountCols = (…);` alias (plan code block updated).
+- **I1 (audit inconsistency):** `release_lease`'s `LeaseReleased` audit row wrote `NULL` for `account_group` + `stage_attempt_id` (the SELECT didn't fetch them) — inconsistent with `LeaseAcquired`. Fix = the `release_lease` SELECT also reads `account_group, stage_attempt_id` and the INSERT populates them (plan Task-7 Step-4 `release_lease` code block updated).
+- **I2 (test gap):** only `HeartbeatOutcome::AlreadyReleased` was exercised; the plan's File-map says `lease_lifecycle.rs` covers `heartbeat_lease`. Fix = added `heartbeat_beats_active_lease_and_reports_unknown` (Beat + heartbeat_at advance + UnknownLease) to Task-7's test set (plan Task-7 Step-2 test list updated).
+- **Task-4 rustfmt gap (separate commit):** Task 4's verbatim `config.rs` blocks were not rustfmt-clean (Task 4 has no fmt step — fmt is only gated in Task 9); `cargo fmt --all` normalized 8 lines (no logic change). Committed separately. Lesson for remaining tasks/issues: each code task's verbatim blocks may need `cargo fmt`; the Task-9 fmt gate is the safety net but normalizing per-task avoids a late surprise.
+
+**Verified post-fix:** `cargo clippy --workspace --all-targets -- -D warnings` zero warnings; `cargo fmt --all -- --check` clean; `cargo test -p overmind --test lease_lifecycle` 4 passed; full workspace **500 passed, 1 ignored**; tree clean.
+
+**Synced by:** implementer commit `61a3076` (C1/C2/I1/I2) + the rustfmt-normalize commit + the plan-sync commit recorded alongside this review.
 
 ---
 

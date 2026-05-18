@@ -576,6 +576,71 @@ const MIGRATIONS: &[(i64, &str)] = &[
          ALTER TABLE jobs ADD COLUMN pr_url TEXT;
          ALTER TABLE jobs ADD COLUMN last_heartbeat_at TEXT;",
     ),
+    (
+        4,
+        // Issue #59 (Phase 2b/Slice 1): account inventory + stage-attempt
+        // leases + append-only audit. ADDITIVE ONLY — no ALTER of `jobs`.
+        // No FK constraints: the audit must survive job cleanup
+        // (tombstone-not-delete); the one-active-lease-per-job and
+        // per-account capacity invariants are enforced in the acquire
+        // transaction, not by a DB constraint (the predicate is "active"
+        // = released_at IS NULL).
+        "CREATE TABLE accounts (
+             account_id            TEXT NOT NULL PRIMARY KEY,
+             alias                 TEXT NOT NULL,
+             account_group         TEXT NOT NULL,
+             provider              TEXT NOT NULL,
+             credential_ref        TEXT NOT NULL,
+             enabled               INTEGER NOT NULL,
+             weight                INTEGER NOT NULL,
+             max_concurrent_leases INTEGER NOT NULL,
+             tombstoned            INTEGER NOT NULL DEFAULT 0,
+             created_at            TEXT NOT NULL,
+             updated_at            TEXT NOT NULL
+         );
+         CREATE TABLE stage_attempts (
+             stage_attempt_id TEXT NOT NULL PRIMARY KEY,
+             job_id           TEXT NOT NULL,
+             attempt_id       TEXT NOT NULL,
+             issue_number     INTEGER NOT NULL,
+             stage            TEXT NOT NULL,
+             account_id       TEXT NOT NULL,
+             created_at       TEXT NOT NULL
+         );
+         CREATE INDEX stage_attempts_job_idx ON stage_attempts(job_id);
+         CREATE TABLE account_leases (
+             lease_id         TEXT NOT NULL PRIMARY KEY,
+             account_id       TEXT NOT NULL,
+             job_id           TEXT NOT NULL,
+             attempt_id       TEXT NOT NULL,
+             stage            TEXT NOT NULL,
+             stage_attempt_id TEXT NOT NULL,
+             account_alias    TEXT NOT NULL,
+             account_group    TEXT NOT NULL,
+             acquired_at      TEXT NOT NULL,
+             expires_at       TEXT NOT NULL,
+             heartbeat_at     TEXT,
+             released_at      TEXT,
+             release_reason   TEXT
+         );
+         CREATE INDEX account_leases_account_active_idx ON account_leases(account_id, released_at);
+         CREATE INDEX account_leases_job_active_idx ON account_leases(job_id, released_at);
+         CREATE TABLE account_audit_events (
+             event_id         TEXT NOT NULL PRIMARY KEY,
+             event_kind       TEXT NOT NULL,
+             actor_kind       TEXT NOT NULL,
+             actor_id         TEXT,
+             account_id       TEXT,
+             account_alias    TEXT,
+             account_group    TEXT,
+             lease_id         TEXT,
+             stage_attempt_id TEXT,
+             job_id           TEXT,
+             detail           TEXT,
+             created_at       TEXT NOT NULL
+         );
+         CREATE INDEX account_audit_events_account_idx ON account_audit_events(account_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -651,7 +716,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 3, "fresh DB ends at v3");
+        assert_eq!(version, 4, "fresh DB ends at v4");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -689,7 +754,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 3, "re-running migrations stays at v3");
+        assert_eq!(version, 4, "re-running migrations stays at v4");
     }
 
     #[test]
@@ -719,7 +784,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -829,5 +894,43 @@ mod v3_tests {
         };
         let err = store.set_job_runtime("nope", &rt).await;
         assert!(err.is_err(), "updating a non-existent job must fail loudly");
+    }
+
+    #[test]
+    fn migration_v4_creates_phase2b_tables() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 4, "fresh DB ends at v4 (Phase 2b)");
+        for t in [
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {t} exists after v4");
+        }
+        // jobs table is byte-unchanged (no ALTER in v4).
+        let jobs_cols: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('jobs')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns");
     }
 }

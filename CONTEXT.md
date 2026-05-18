@@ -220,6 +220,34 @@ _Avoid_: backoff config, retry policy
 The raw provider stderr/stdout/headers that triggered a **Classification**, written ONLY to a restricted master-side artifact (`<db-dir>/restricted/cooldown-<id>.txt`, 0700/0600) and referenced by `raw_evidence_ref`. It is NEVER inlined into a **Cooldown Record** display column, the **Overmind Workpad**, a PR, or **Stage Output**. Operator-visible summaries are sanitized (no raw errors, credential refs, billing, emails, or raw internal account ids).
 _Avoid_: error blob, raw log column, evidence text
 
+**Account Selector**:
+The deterministic PURE function that, over PRE-READ candidate facts, applies hard filters, then best-effort stage **Diversity Outcome**, then deterministic weighted-LRU ranking, and returns a **Selection Outcome**. It never calls a provider, never reads the DB itself, and never decides a Workpad **Reason Code** / **Workpad State**.
+_Avoid_: scheduler, load balancer, picker
+
+**Selection Outcome**:
+The closed selector result: `Selected{rank, diversity}` / `NoEligibleAllCooldown` (every otherwise-eligible account is cooling down — maps later to pending/all-cooldown) / `NoEligibleBlocked{NoSelectionReason}` (policy/config/auth — maps later to blocked/operator-review). A separate vocabulary from operator-visible **Reason Code**s; #61 returns it typed, the Workpad write is a later slice.
+_Avoid_: verdict, decision, pick result
+
+**Account Policy**:
+The OPTIONAL workflow-manifest block expressing provider/model/runner-class constraints and sanitized account-**group** allow/prefer rules. It MUST NOT carry raw account ids or credential references (rejected at parse time). Absent ⇒ permissive (Phase-2a single-account behavior unchanged).
+_Avoid_: account config, policy file, ACL
+
+**Selection Audit**:
+The append-preserving `account_selections` row: job/attempt/stage, policy name, eligible/excluded counts, selected alias/group/rank, **Diversity Outcome**, outcome kind, optional **No-Selection Reason**, and a `detail_ref` to a restricted per-account rank/exclusion artifact. GitHub-facing summaries show only sanitized alias/group + aggregate counts + the restricted id — never raw account ids, credential refs, or per-account internal detail.
+_Avoid_: pick log, selection record blob, audit text
+
+**Exclusion Reason**:
+The closed per-account hard-filter cause: `disabled`, `removed`, `active_cooldown`, `invalid_auth_health`, `unsupported_provider`, `unsupported_model`, `unsupported_stage`, `workflow_policy_denied`, `lease_capacity_saturated`. Never free text.
+_Avoid_: skip reason, filter note
+
+**No-Selection Reason**:
+The closed final cause when nothing is eligible AND it is not all-cooldown: `policy_excluded_all`, `config_no_accounts`, `auth_all_invalid`, `capacity_all_saturated`. All-cooldown is a distinct **Selection Outcome**, not a No-Selection Reason.
+_Avoid_: failure reason, blocked code
+
+**Diversity Outcome**:
+The closed best-effort stage-diversity result: `different_from_prior_stage`, `same_prior_stage_fallback`, `not_applicable`. Eligibility always beats diversity.
+_Avoid_: spread result, anti-affinity
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -263,6 +291,10 @@ _Avoid_: error blob, raw log column, evidence text
 - A **Cooldown Record** is append-preserving: history is never deleted; **Cooldown Eligibility** is computed lazily (no sweeper); a manual clear sets the clear columns and appends a `cooldown_cleared` **Account Audit Event** (start appends `cooldown_started`). A provider reset hint takes precedence over the **Cooldown Policy** default but is sanity-clamped to [min,max] with recorded clamp evidence.
 - **Restricted Raw Evidence** never reaches GitHub-facing surfaces; the **Cooldown Record** stores only a `raw_evidence_ref`, and operator-visible cooldown summaries reuse the #59 sanitization chokepoints (`sanitize_detail`/`is_credential_like`) — no raw errors, credential refs, billing, emails, or raw internal account ids.
 - #60 is strictly additive over Phase 2a and #59: the Workpad / **Stage Output** / **Plan Gate** / **PR Lifecycle** contracts and the #59 account/lease/sync API are byte-unchanged (the only #59 touch is the additive `cooldown_started`/`cooldown_cleared` **Audit Event Kind** variants). Wiring the classifier into the live Execute path and cooldown into dispatch are later slices.
+- The **Account Selector** applies hard filters (disabled/removed/active-cooldown/invalid-auth-health/unsupported-provider-model-stage/workflow-policy-denied/lease-capacity-saturated) BEFORE best-effort **Diversity Outcome** and deterministic weighted-LRU ranking; eligibility always beats diversity; zero eligible maps to `NoEligibleAllCooldown` (when only cooldowns blocked otherwise-eligible accounts) or `NoEligibleBlocked{NoSelectionReason}`. It is pure and deterministic; #61 returns the typed **Selection Outcome** and records a **Selection Audit** — wiring it into dispatch, touching `last_selected_at` at lease-start, and writing the Workpad are later slices.
+- An **Account Policy** is an OPTIONAL workflow-manifest block; raw account ids / credential references are rejected at parse time (a repo workflow file may express provider/model/runner-class + sanitized group allow/prefer only). Absent ⇒ permissive, so Phase-2a single-account behavior is unchanged.
+- A **Selection Audit** is append-preserving and never deleted; GitHub-facing Workpad/PR summaries show only sanitized alias/group + aggregate counts + a restricted `detail_ref`; raw account ids, credential refs, billing, emails, and per-account internal rank/exclusion detail live only in the restricted artifact (master-authored audit text uses the #60 bounded-detail helper, never the untrusted-input sanitizer).
+- #61 is strictly additive over Phase 2a / #59 / #60: the Workpad / Stage Output / Plan Gate / PR Lifecycle / account-lease-sync / cooldown contracts are byte-unchanged (no new Reason Code / Workpad State / Audit Event Kind); the only durable change is migration v6 (an additive `accounts.last_selected_at` column + the `account_selections` table).
 
 ## Example Dialogue
 

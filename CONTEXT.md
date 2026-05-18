@@ -248,6 +248,34 @@ _Avoid_: failure reason, blocked code
 The closed best-effort stage-diversity result: `different_from_prior_stage`, `same_prior_stage_fallback`, `not_applicable`. Eligibility always beats diversity.
 _Avoid_: spread result, anti-affinity
 
+**Dispatch Once**:
+The deterministic Phase-2b scheduler entrypoint: enumerate GitHub `ready-for-agent` candidates with bounded API usage (exactly one issue-list call), reconcile each against the master DB, order them (resumable / all-cooldown-wakeup jobs then new issues FIFO by issue number), run the pure **Account Selector**, and for each eligible candidate atomically acquire a stage-attempt lease + record the **Selection Audit**. It never runs a stage container and never writes a Workpad.
+_Avoid_: dispatcher loop, daemon, runner
+
+**Ready Candidate**:
+One open GitHub issue carrying the `ready-for-agent` label, enumerated by the bounded candidate source. It is only a *candidate* — the **Candidate Disposition** decides whether it is started, skipped, queued, or has no eligible account.
+_Avoid_: ready issue blob, queue item
+
+**Candidate Disposition**:
+The closed reason a candidate is excluded from a dispatch round: `active_pr`, `active_job_leased`, `workpad_occupied`, `ambiguous_reconcile`, `dependency_unresolved`, `not_ready_for_agent`. A separate vocabulary from **Reason Code** / **Workpad State**; #62 adds no Workpad state.
+_Avoid_: skip code, exclusion blob
+
+**Dispatch Plan**:
+The deterministic, ordered result of the pure planner: a list of **Dispatch Action**s (start / skip / no-eligible / queued) plus a **Dispatch Summary**. Pure and total; no GitHub or DB I/O happens inside it.
+_Avoid_: schedule blob, plan text
+
+**Dispatch Action**:
+One element of a **Dispatch Plan**: `Start` (lease + selection-audit will be written), `Skip{Candidate Disposition}`, `NoEligibleAccount{all_cooldown|blocked}` (selection audit recorded, issue left queued — the pending/blocked Workpad write is a later slice), or `Queued{lane_capacity_exhausted|account_capacity_exhausted}` (no Workpad write).
+_Avoid_: action blob, dispatch verdict
+
+**Lane Capacity**:
+The pure capacity bound for a dispatch round: the sum of `max_lanes` over enabled workers. Account lease limits are a separate, independent check enforced atomically at lease-acquire time.
+_Avoid_: worker pool, slot count
+
+**Dispatch Summary**:
+The aggregate of one dispatch round: started / skipped / no-eligible / queued counts + the lane-capacity and in-flight figures. GitHub-facing rendering shows only sanitized alias/group and aggregate counts — never raw account ids or credentials.
+_Avoid_: dispatch log, run blob
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
@@ -295,6 +323,10 @@ _Avoid_: spread result, anti-affinity
 - An **Account Policy** is an OPTIONAL workflow-manifest block; raw account ids / credential references are rejected at parse time (a repo workflow file may express provider/model/runner-class + sanitized group allow/prefer only). Absent ⇒ permissive, so Phase-2a single-account behavior is unchanged.
 - A **Selection Audit** is append-preserving and never deleted; GitHub-facing Workpad/PR summaries show only sanitized alias/group + aggregate counts + a restricted `detail_ref`; raw account ids, credential refs, billing, emails, and per-account internal rank/exclusion detail live only in the restricted artifact (master-authored audit text uses the #60 bounded-detail helper, never the untrusted-input sanitizer).
 - #61 is strictly additive over Phase 2a / #59 / #60: the Workpad / Stage Output / Plan Gate / PR Lifecycle / account-lease-sync / cooldown contracts are byte-unchanged (no new Reason Code / Workpad State / Audit Event Kind); the only durable change is migration v6 (an additive `accounts.last_selected_at` column + the `account_selections` table).
+- **Dispatch Once** enumerates **Ready Candidate**s with one bounded GitHub call, reconciles each against the master DB via the frozen pure duplicate-dispatch classifier plus a per-job active-lease read, layers resume / all-cooldown-wakeup / dependency dimensions into a **Candidate Disposition**, then runs the pure **Account Selector** and produces a deterministic **Dispatch Plan**. Resumable and all-cooldown-wakeup jobs are ordered before brand-new ready issues; new issues are FIFO by issue number.
+- A **Dispatch Action** of `Start` causes exactly one atomic lease acquire (stage attempt + active lease + audit in one transaction) followed by a **Selection Audit** record and a last-used stamp; a single job can never hold two overlapping active stage attempts (the atomic acquire rejects a job that is already leased).
+- **Lane Capacity** and per-account lease limits are checked separately: the planner stops emitting `Start` once lane capacity for the round is spent (further candidates become `Queued`, with no Workpad write), and the atomic acquire independently enforces each account's `max_concurrent_leases`.
+- #62 is strictly additive over Phase 2a / #59 / #60 / #61: the Workpad / Stage Output / Plan Gate / PR Lifecycle / dispatch-guard / account-lease / cooldown / account-selector contracts are byte-unchanged (no new Reason Code / Workpad State / Audit Event Kind / Dispatch Verdict / selector enum); there is no new migration (schema_version stays 6) — only two additive read-only state queries. Running the stage container is #63; the pending/blocked/all-cooldown Workpad lifecycle is #64.
 
 ## Example Dialogue
 

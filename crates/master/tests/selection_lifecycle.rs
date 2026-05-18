@@ -325,3 +325,43 @@ async fn no_accounts_config_still_migrates_to_v6() {
         "schema_version must be 6 even with no accounts"
     );
 }
+
+/// AC7 — #61 did not regress #45/#59/#60: a fresh store with no accounts
+/// and no policy config is still v6 and the pre-existing APIs behave
+/// exactly as before. A #45-era job lookup on an unknown issue is None,
+/// an empty sync is a no-op, and an unknown account's cooldown is None.
+#[tokio::test]
+async fn no_accounts_or_policy_config_still_v6_and_apis_behave() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+
+    // #45-era job lookup on an unknown issue returns None.
+    assert!(
+        store.find_job_by_issue(99999_i64).await.unwrap().is_none(),
+        "unknown issue must have no job row"
+    );
+
+    // #59 empty sync is a no-op (created == 0).
+    let o = store
+        .sync_accounts(&[], AuditActorKind::Master, "2026-05-18T00:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(o.created, 0, "empty sync must create nothing");
+
+    // #60 unknown-account cooldown lookup returns None.
+    assert!(
+        store
+            .active_cooldown_for("nope", "2026-05-18T00:00:00Z")
+            .await
+            .unwrap()
+            .is_none(),
+        "unknown account must have no active cooldown"
+    );
+
+    let db_path = dir.path().join("state.db");
+    assert_eq!(
+        schema_version(&db_path),
+        6,
+        "schema_version must be 6 with no accounts/policy config"
+    );
+}

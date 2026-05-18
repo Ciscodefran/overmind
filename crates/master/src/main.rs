@@ -215,6 +215,20 @@ enum Commands {
         #[arg(long, value_name = "ACCOUNT_ID")]
         account: String,
     },
+    /// Diagnostic: run the pure account selector over the current
+    /// account inventory for a given issue + stage and print a sanitized
+    /// selection summary (Phase 2b #61). Records a selection-audit row.
+    /// Does NOT acquire a lease or write a Workpad (that is #62).
+    SelectAccount {
+        /// Issue number (i64 — matches the DB job/issue storage
+        /// boundary; sibling verbs use u64 for the GitHub-facing arg,
+        /// this diagnostic verb deliberately mirrors the DB column type).
+        #[arg(long)]
+        issue: i64,
+        /// The stage to select for (e.g. execute).
+        #[arg(long)]
+        stage: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -290,6 +304,9 @@ fn main() -> ExitCode {
         }) => run_open_pr_issue(&cli.config, issue_number, &repo_path),
         Some(Commands::SyncAccounts) => run_sync_accounts(&cli.config),
         Some(Commands::CooldownClear { account }) => run_cooldown_clear(&cli.config, &account),
+        Some(Commands::SelectAccount { issue, stage }) => {
+            run_select_account(&cli.config, issue, &stage)
+        }
     }
 }
 
@@ -760,6 +777,158 @@ fn run_cooldown_clear(config_path: &std::path::Path, account_id: &str) -> ExitCo
                 ExitCode::from(1)
             }
         }
+    })
+}
+
+fn run_select_account(config_path: &std::path::Path, issue: i64, stage: &str) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let now = overmind::protocol::now_rfc3339();
+        let snaps = match state.list_account_snapshots().await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "select-account failed: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut candidates = Vec::new();
+        for s in &snaps {
+            // Diagnostic verb: a per-account capacity/cooldown probe failure
+            // degrades that single candidate (treated as no-cooldown / zero
+            // leases) rather than aborting the whole diagnostic — the hard
+            // error is reserved for the inventory load above.
+            let active_cooldown = state
+                .active_cooldown_for(&s.account_id, &now)
+                .await
+                .map(|o| o.is_some())
+                .unwrap_or(false);
+            let active_lease_count = state
+                .count_active_leases(&s.account_id)
+                .await
+                .unwrap_or(0)
+                .max(0) as u32;
+            candidates.push(overmind::account_selector::SelectorCandidate {
+                account_id: s.account_id.clone(),
+                alias: s.alias.clone(),
+                group: s.group.clone(),
+                provider: s.provider.clone(),
+                enabled: s.enabled,
+                tombstoned: s.tombstoned,
+                auth_health_ok: true, // Phase 2b: no live auth/health probe (Phase 2c) — Framing 2
+                weight: s.weight,
+                max_concurrent_leases: s.max_concurrent_leases,
+                active_lease_count,
+                active_cooldown,
+                supported_models: Vec::new(), // no advertised model constraint in the diagnostic verb
+                last_selected_at: s.last_selected_at.clone(),
+            });
+        }
+        let ctx = overmind::account_selector::SelectionContext {
+            stage: stage.to_string(),
+            requested_model: None,
+            prior_stage_account_id: None,
+            prior_stage_group: None,
+            prior_stage_provider: None,
+            policy_name: "default".to_string(),
+            tiebreak_seed: format!("{issue}:{stage}"),
+        };
+        // No live workflow in the diagnostic verb: the fully-permissive
+        // default policy (no allow/prefer lists ⇒ no hard filter).
+        let policy = overmind::account_selector::AccountPolicy::default();
+        let outcome = overmind::account_selector::select_account(&candidates, &policy, &ctx);
+
+        use overmind::account_selector::SelectionOutcome;
+        let audit = match &outcome {
+            SelectionOutcome::Selected { audit, .. }
+            | SelectionOutcome::NoEligibleAllCooldown { audit }
+            | SelectionOutcome::NoEligibleBlocked { audit, .. } => audit,
+        };
+        let outcome_kind: &str = match &outcome {
+            SelectionOutcome::Selected { .. } => "selected",
+            SelectionOutcome::NoEligibleAllCooldown { .. } => "all_cooldown",
+            SelectionOutcome::NoEligibleBlocked { .. } => "blocked",
+        };
+        let mut selected_account_id: Option<String> = None;
+        let mut selected_alias: Option<String> = None;
+        let mut selected_group: Option<String> = None;
+        let mut selected_rank: Option<u32> = None;
+        let mut no_selection_reason: Option<String> = None;
+        // `selected` is the alias/group pair the sanitized summary prints;
+        // it borrows from the `Selected` arm so is derived here, in-place.
+        let mut selected: Option<(&str, &str)> = None;
+        match &outcome {
+            SelectionOutcome::Selected {
+                account_id,
+                alias,
+                group,
+                rank,
+                ..
+            } => {
+                selected_account_id = Some(account_id.clone());
+                selected_alias = Some(alias.clone());
+                selected_group = Some(group.clone());
+                selected_rank = Some(*rank);
+                selected = Some((alias.as_str(), group.as_str()));
+            }
+            SelectionOutcome::NoEligibleAllCooldown { .. } => {}
+            SelectionOutcome::NoEligibleBlocked { reason, .. } => {
+                no_selection_reason = Some(reason.as_str().to_string());
+            }
+        }
+        let eligible_count = audit.eligible_count;
+        let excluded_count = audit.excluded_count;
+        let diversity_outcome = audit.diversity_outcome.as_str().to_string();
+        let detail = overmind::account_selector::per_account_detail(audit);
+        let rec = overmind::account_selector::SelectionRecordInput {
+            job_id: format!("issue-{issue}"),
+            attempt_id: format!("issue-{issue}-{stage}"),
+            stage: stage.to_string(),
+            policy_name: ctx.policy_name.clone(),
+            eligible_count,
+            excluded_count,
+            selected_account_id,
+            selected_alias,
+            selected_group,
+            selected_rank,
+            diversity_outcome,
+            outcome_kind: outcome_kind.to_string(),
+            no_selection_reason,
+        };
+        if let Err(e) = state.record_selection(&rec, &detail, &now).await {
+            let _ = writeln!(
+                io::stderr(),
+                "select-account: recording audit failed: {e:#}"
+            );
+            return ExitCode::from(1);
+        }
+        println!(
+            "{}",
+            overmind::account_selector::sanitize_selection_summary(audit, selected)
+        );
+        ExitCode::SUCCESS
     })
 }
 

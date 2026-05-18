@@ -98,6 +98,8 @@ pub enum AuditEventKind {
     AccountTombstoned,
     LeaseAcquired,
     LeaseReleased,
+    CooldownStarted,
+    CooldownCleared,
 }
 
 impl AuditEventKind {
@@ -108,6 +110,8 @@ impl AuditEventKind {
         AuditEventKind::AccountTombstoned,
         AuditEventKind::LeaseAcquired,
         AuditEventKind::LeaseReleased,
+        AuditEventKind::CooldownStarted,
+        AuditEventKind::CooldownCleared,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -118,6 +122,8 @@ impl AuditEventKind {
             AuditEventKind::AccountTombstoned => "account_tombstoned",
             AuditEventKind::LeaseAcquired => "lease_acquired",
             AuditEventKind::LeaseReleased => "lease_released",
+            AuditEventKind::CooldownStarted => "cooldown_started",
+            AuditEventKind::CooldownCleared => "cooldown_cleared",
         }
     }
 
@@ -477,7 +483,7 @@ mod accounts_tests {
 
     #[test]
     fn audit_event_kind_closed_set_pinned() {
-        assert_eq!(AuditEventKind::ALL.len(), 6);
+        assert_eq!(AuditEventKind::ALL.len(), 8);
         for e in AuditEventKind::ALL {
             assert_eq!(AuditEventKind::parse(e.as_str()), Some(*e));
         }

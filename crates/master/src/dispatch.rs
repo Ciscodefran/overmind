@@ -426,6 +426,115 @@ pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
     }
 }
 
+/// GitHub-facing ONE-LINER for a dispatch round. Shows ONLY aggregate
+/// counts + the sanitized alias/group of each started account. NEVER a
+/// raw account_id / credential (the #61 D8 chokepoint discipline —
+/// every displayed alias/group goes through accounts::sanitize_detail).
+pub fn sanitize_dispatch_summary(summary: &DispatchSummary, actions: &[DispatchAction]) -> String {
+    let mut started: Vec<String> = Vec::new();
+    for a in actions {
+        if let DispatchAction::Start { alias, group, .. } = a {
+            let al = crate::accounts::sanitize_detail(Some(alias)).unwrap_or_default();
+            let gr = crate::accounts::sanitize_detail(Some(group)).unwrap_or_default();
+            started.push(format!("{al}/{gr}"));
+        }
+    }
+    format!(
+        "started={} skipped={} no_eligible={} queued={} lane_capacity={} in_flight_before={} started:[{}]",
+        summary.started,
+        summary.skipped,
+        summary.no_eligible,
+        summary.queued,
+        summary.lane_capacity,
+        summary.in_flight_before,
+        started.join(",")
+    )
+}
+
+#[async_trait::async_trait]
+pub trait ReadyCandidateSource: Send + Sync {
+    /// Bounded enumeration of open `ready-for-agent` issue numbers
+    /// (AC7: exactly one GitHub call per dispatch-once).
+    async fn list_ready(&self) -> anyhow::Result<Vec<u64>>;
+}
+
+/// Production source: shells `gh` exactly like workpad.rs::GhWorkpadStore.
+/// ONE bounded call, scoped with `-R <repo>` (do NOT rely on cwd).
+pub struct GhReadyCandidateSource {
+    pub repo: String,
+}
+
+impl GhReadyCandidateSource {
+    fn gh_json(args: &[String]) -> anyhow::Result<Vec<u8>> {
+        use anyhow::Context as _;
+        let out = std::process::Command::new("gh")
+            .args(args)
+            .output()
+            .with_context(|| format!("running `gh {}`", args.join(" ")))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "`gh {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+}
+
+#[async_trait::async_trait]
+impl ReadyCandidateSource for GhReadyCandidateSource {
+    async fn list_ready(&self) -> anyhow::Result<Vec<u64>> {
+        use anyhow::Context as _;
+        let repo = self.repo.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u64>> {
+            let args = vec![
+                "issue".to_string(),
+                "list".to_string(),
+                "-R".to_string(),
+                repo,
+                "--label".to_string(),
+                "ready-for-agent".to_string(),
+                "--state".to_string(),
+                "open".to_string(),
+                "--json".to_string(),
+                "number".to_string(),
+                "--jq".to_string(),
+                ".[].number".to_string(),
+            ];
+            let stdout = GhReadyCandidateSource::gh_json(&args)?;
+            let text = String::from_utf8_lossy(&stdout);
+            let mut nums = Vec::new();
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let n: u64 = t.parse().with_context(|| {
+                    format!("parsing `gh issue list` number line {t:?} (fail closed)")
+                })?;
+                nums.push(n);
+            }
+            Ok(nums)
+        })
+        .await
+        .context("spawn_blocking gh issue list")?
+    }
+}
+
+#[cfg(test)]
+pub struct FakeReadyCandidateSource {
+    pub numbers: Vec<u64>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl ReadyCandidateSource for FakeReadyCandidateSource {
+    async fn list_ready(&self) -> anyhow::Result<Vec<u64>> {
+        Ok(self.numbers.clone())
+    }
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
@@ -943,5 +1052,79 @@ mod dispatch_tests {
                 reason: CandidateDisposition::DependencyUnresolved
             }
         ));
+    }
+
+    // ---- 9. Task 5: sanitize_dispatch_summary + ReadyCandidateSource ------
+
+    #[test]
+    fn sanitize_dispatch_summary_aggregates_and_redacts() {
+        let summary = DispatchSummary {
+            started: 2,
+            skipped: 1,
+            no_eligible: 1,
+            queued: 3,
+            lane_capacity: 4,
+            in_flight_before: 1,
+        };
+        let mk_audit = || crate::account_selector::SelectionAudit {
+            eligible_count: 1,
+            excluded_count: 0,
+            policy_name: "default".to_string(),
+            diversity_outcome: crate::account_selector::DiversityOutcome::NotApplicable,
+            selected_rank: Some(1),
+            per_account: vec![],
+        };
+        let actions = vec![
+            DispatchAction::Start {
+                issue_number: 7,
+                job_id: "issue-7".into(),
+                attempt_id: "issue-7-plan".into(),
+                stage: "plan".into(),
+                account_id: "acct-secret-7".into(),
+                alias: "Pool A".into(),
+                group: "team-a".into(),
+                rank: 1,
+                audit: mk_audit(),
+            },
+            DispatchAction::Queued {
+                issue_number: 8,
+                reason: QueuedReason::LaneCapacityExhausted,
+            },
+        ];
+        let line = sanitize_dispatch_summary(&summary, &actions);
+        assert!(!line.contains('\n'), "single line");
+        assert!(line.contains("started=2"), "{line}");
+        assert!(
+            line.contains("skipped=1")
+                && line.contains("no_eligible=1")
+                && line.contains("queued=3"),
+            "{line}"
+        );
+        assert!(
+            line.contains("lane_capacity=4") && line.contains("in_flight_before=1"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("acct-secret-7"),
+            "raw account_id must NOT leak: {line}"
+        );
+        // alias/group MAY appear (sanitized): the started account is shown as alias/group
+        assert!(
+            line.contains("Pool A") || line.contains("team-a"),
+            "sanitized alias/group shown: {line}"
+        );
+        assert_eq!(
+            line,
+            sanitize_dispatch_summary(&summary, &actions),
+            "deterministic"
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ready_candidate_source_returns_numbers() {
+        let src = FakeReadyCandidateSource {
+            numbers: vec![10, 20, 30],
+        };
+        assert_eq!(src.list_ready().await.unwrap(), vec![10, 20, 30]);
     }
 }

@@ -138,6 +138,11 @@ pub struct RuntimeFields {
     pub last_heartbeat_at: Option<String>,
 }
 
+/// The mutable `accounts` columns read back during `sync_accounts`
+/// upsert comparison (alias, group, provider, credential_ref, enabled,
+/// weight, max_concurrent_leases, tombstoned).
+type ExistingAccountCols = (String, String, String, String, i64, i64, i64, i64);
+
 /// A persisted `accounts` snapshot row (#59 Phase 2b). Read-only view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSnapshot {
@@ -595,8 +600,7 @@ impl StateStore {
             accounts::validate_account_id(&i.account_id).map_err(|e| anyhow::anyhow!(e))?;
             accounts::validate_alias(&i.alias).map_err(|e| anyhow::anyhow!(e))?;
             accounts::validate_group(&i.group).map_err(|e| anyhow::anyhow!(e))?;
-            accounts::validate_credential_ref(&i.credential_ref)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            accounts::validate_credential_ref(&i.credential_ref).map_err(|e| anyhow::anyhow!(e))?;
             accounts::validate_weight(i.weight).map_err(|e| anyhow::anyhow!(e))?;
             accounts::validate_max_concurrent_leases(i.max_concurrent_leases)
                 .map_err(|e| anyhow::anyhow!(e))?;
@@ -635,7 +639,7 @@ impl StateStore {
             let config_ids: std::collections::HashSet<String> =
                 inputs.iter().map(|i| i.account_id.clone()).collect();
             for i in &inputs {
-                let existing: Option<(String, String, String, String, i64, i64, i64, i64)> = tx
+                let existing: Option<ExistingAccountCols> = tx
                     .query_row(
                         "SELECT alias, account_group, provider, credential_ref,
                                 enabled, weight, max_concurrent_leases, tombstoned
@@ -643,8 +647,14 @@ impl StateStore {
                         [&i.account_id],
                         |r| {
                             Ok((
-                                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,
-                                r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
                             ))
                         },
                     )
@@ -660,9 +670,14 @@ impl StateStore {
                                 created_at, updated_at)
                              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?9)",
                             rusqlite::params![
-                                i.account_id, i.alias, i.group, i.provider,
-                                i.credential_ref, i.enabled as i64,
-                                i.weight as i64, i.max_concurrent_leases as i64,
+                                i.account_id,
+                                i.alias,
+                                i.group,
+                                i.provider,
+                                i.credential_ref,
+                                i.enabled as i64,
+                                i.weight as i64,
+                                i.max_concurrent_leases as i64,
                                 now,
                             ],
                         )
@@ -687,26 +702,23 @@ impl StateStore {
                                    tombstoned=0, updated_at=?9
                                  WHERE account_id=?1",
                                 rusqlite::params![
-                                    i.account_id, i.alias, i.group, i.provider,
-                                    i.credential_ref, i.enabled as i64,
+                                    i.account_id,
+                                    i.alias,
+                                    i.group,
+                                    i.provider,
+                                    i.credential_ref,
+                                    i.enabled as i64,
                                     i.weight as i64,
-                                    i.max_concurrent_leases as i64, now,
+                                    i.max_concurrent_leases as i64,
+                                    now,
                                 ],
                             )
                             .context("update account")?;
                             if was_tombstoned {
-                                append_event(
-                                    &tx,
-                                    AuditEventKind::AccountUntombstoned,
-                                    i,
-                                )?;
+                                append_event(&tx, AuditEventKind::AccountUntombstoned, i)?;
                                 out.untombstoned += 1;
                             } else {
-                                append_event(
-                                    &tx,
-                                    AuditEventKind::AccountUpdated,
-                                    i,
-                                )?;
+                                append_event(&tx, AuditEventKind::AccountUpdated, i)?;
                                 out.updated += 1;
                             }
                         } else {
@@ -746,11 +758,7 @@ impl StateStore {
                         weight: 1,
                         max_concurrent_leases: 1,
                     };
-                    append_event(
-                        &tx,
-                        AuditEventKind::AccountTombstoned,
-                        &synthetic,
-                    )?;
+                    append_event(&tx, AuditEventKind::AccountTombstoned, &synthetic)?;
                     out.tombstoned += 1;
                 }
             }
@@ -762,10 +770,7 @@ impl StateStore {
     }
 
     /// Read a single account snapshot (`None` if absent).
-    pub async fn get_account_snapshot(
-        &self,
-        account_id: &str,
-    ) -> Result<Option<AccountSnapshot>> {
+    pub async fn get_account_snapshot(&self, account_id: &str) -> Result<Option<AccountSnapshot>> {
         let pool = self.pool.clone();
         let id = account_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<Option<AccountSnapshot>> {
@@ -912,8 +917,13 @@ impl StateStore {
                     stage, account_id, created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7)",
                 rusqlite::params![
-                    stage_attempt_id, req.job_id, req.attempt_id,
-                    req.issue_number, req.stage, req.account_id, now,
+                    stage_attempt_id,
+                    req.job_id,
+                    req.attempt_id,
+                    req.issue_number,
+                    req.stage,
+                    req.account_id,
+                    now,
                 ],
             )
             .context("insert stage_attempt")?;
@@ -925,8 +935,15 @@ impl StateStore {
                     released_at, release_reason)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?9,NULL,NULL)",
                 rusqlite::params![
-                    lease_id, req.account_id, req.job_id, req.attempt_id,
-                    req.stage, stage_attempt_id, alias, group, now,
+                    lease_id,
+                    req.account_id,
+                    req.job_id,
+                    req.attempt_id,
+                    req.stage,
+                    stage_attempt_id,
+                    alias,
+                    group,
+                    now,
                     expires_at,
                 ],
             )
@@ -949,8 +966,14 @@ impl StateStore {
                     uuid::Uuid::new_v4().to_string(),
                     AuditEventKind::LeaseAcquired.as_str(),
                     crate::accounts::AuditActorKind::Master.as_str(),
-                    req.account_id, alias, group, lease_id,
-                    stage_attempt_id, req.job_id, detail, now,
+                    req.account_id,
+                    alias,
+                    group,
+                    lease_id,
+                    stage_attempt_id,
+                    req.job_id,
+                    detail,
+                    now,
                 ],
             )
             .context("append lease_acquired audit")?;
@@ -986,16 +1009,16 @@ impl StateStore {
         tokio::task::spawn_blocking(move || -> Result<Out> {
             let mut conn = pool.lock().expect("state store mutex poisoned");
             let tx = conn.transaction().context("begin release tx")?;
-            let cur: Option<(Option<String>, String, String, String)> = tx
+            let cur: Option<(Option<String>, String, String, String, String, String)> = tx
                 .query_row(
-                    "SELECT released_at, account_id, account_alias, job_id
+                    "SELECT released_at, account_id, account_alias, account_group, stage_attempt_id, job_id
                      FROM account_leases WHERE lease_id=?1",
                     [&lease_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()
                 .context("select lease for release")?;
-            let (released_at, account_id, alias, job_id) = match cur {
+            let (released_at, account_id, alias, group, stage_attempt_id, job_id) = match cur {
                 None => return Ok(Out::UnknownLease),
                 Some(c) => c,
             };
@@ -1013,12 +1036,12 @@ impl StateStore {
                    (event_id, event_kind, actor_kind, actor_id,
                     account_id, account_alias, account_group,
                     lease_id, stage_attempt_id, job_id, detail, created_at)
-                 VALUES (?1,?2,?3,NULL,?4,?5,NULL,?6,NULL,?7,?8,?9)",
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,?7,?8,?9,?10,?11)",
                 rusqlite::params![
                     uuid::Uuid::new_v4().to_string(),
                     AuditEventKind::LeaseReleased.as_str(),
                     crate::accounts::AuditActorKind::Master.as_str(),
-                    account_id, alias, lease_id, job_id,
+                    account_id, alias, group, lease_id, stage_attempt_id, job_id,
                     detail.map(|d| format!("{}: {}", reason.as_str(), d))
                         .or_else(|| Some(reason.as_str().to_string())),
                     now,
@@ -1113,10 +1136,7 @@ impl StateStore {
     }
 
     /// Read a single `account_leases` row (AC6-union assertions / e2e).
-    pub async fn get_account_lease(
-        &self,
-        lease_id: &str,
-    ) -> Result<Option<AccountLeaseRow>> {
+    pub async fn get_account_lease(&self, lease_id: &str) -> Result<Option<AccountLeaseRow>> {
         let pool = self.pool.clone();
         let lease_id = lease_id.to_string();
         tokio::task::spawn_blocking(move || -> Result<Option<AccountLeaseRow>> {
@@ -1553,11 +1573,9 @@ mod v3_tests {
         }
         // jobs table is byte-unchanged (no ALTER in v4).
         let jobs_cols: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('jobs')",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT count(*) FROM pragma_table_info('jobs')", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns");
     }

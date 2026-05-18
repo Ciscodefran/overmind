@@ -52,10 +52,7 @@ impl ReleaseReason {
 
     /// Total parse — `None` on any unknown string (never panics).
     pub fn parse(s: &str) -> Option<ReleaseReason> {
-        ReleaseReason::ALL
-            .iter()
-            .copied()
-            .find(|r| r.as_str() == s)
+        ReleaseReason::ALL.iter().copied().find(|r| r.as_str() == s)
     }
 }
 
@@ -162,9 +159,7 @@ pub fn is_credential_like(s: &str) -> bool {
     if s.len() >= 32 {
         let blobish = s
             .chars()
-            .filter(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')
-            })
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-'))
             .count();
         let has_alpha = s.chars().any(|c| c.is_ascii_alphabetic());
         let has_digit = s.chars().any(|c| c.is_ascii_digit());
@@ -213,17 +208,13 @@ pub fn validate_account_id(id: &str) -> Result<(), String> {
     let mut chars = id.chars();
     let first = chars.next().unwrap();
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return Err(format!(
-            "account_id {id:?} must start with [a-z0-9]"
-        ));
+        return Err(format!("account_id {id:?} must start with [a-z0-9]"));
     }
     if !id
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
     {
-        return Err(format!(
-            "account_id {id:?} must match [a-z0-9][a-z0-9_-]*"
-        ));
+        return Err(format!("account_id {id:?} must match [a-z0-9][a-z0-9_-]*"));
     }
     Ok(())
 }
@@ -236,9 +227,7 @@ fn validate_display(field: &str, v: &str) -> Result<(), String> {
         return Err(format!("{field} {v:?} exceeds {MAX_DISPLAY_LEN} chars"));
     }
     if !v.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-        return Err(format!(
-            "{field} {v:?} has control/non-ascii-graphic chars"
-        ));
+        return Err(format!("{field} {v:?} has control/non-ascii-graphic chars"));
     }
     if v.contains('@') {
         return Err(format!("{field} {v:?} is email-shaped"));
@@ -356,6 +345,10 @@ pub struct AccountSnapshotInput {
 
 /// Validate every field and project. Returns the validated input or the
 /// first validation error string.
+// 8 scalar params mirror the validated AccountEntry fields; accounts.rs
+// is a pure leaf and must not depend on crate::config (D1), so it cannot
+// take &config::AccountEntry. The arity is intrinsic, not a smell.
+#[allow(clippy::too_many_arguments)]
 pub fn snapshot_input_from_entry(
     account_id: &str,
     alias: &str,
@@ -528,7 +521,9 @@ mod accounts_tests {
         assert!(validate_account_id("Acct-A").is_err()); // uppercase
         assert!(validate_account_id("-lead").is_err()); // leading '-'
         assert!(validate_account_id("acct a").is_err()); // space
-        assert!(validate_account_id("sk-ant-credential-like-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
+        assert!(
+            validate_account_id("sk-ant-credential-like-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err()
+        );
         assert!(validate_account_id(&"a".repeat(65)).is_err()); // too long
     }
 
@@ -540,7 +535,8 @@ mod accounts_tests {
         assert!(validate_alias("has\nnewline").is_err());
         assert!(validate_alias("ops@example.com").is_err()); // email-shaped
         assert!(validate_alias(&"x".repeat(65)).is_err());
-        assert!(validate_group("ghp_0123456789abcdef0123456789abcdef").is_err()); // credential-like
+        assert!(validate_group("ghp_0123456789abcdef0123456789abcdef").is_err());
+        // credential-like
     }
 
     #[test]
@@ -577,7 +573,10 @@ mod accounts_tests {
     #[test]
     fn sanitize_detail_redacts_credential_like_and_bounds_length() {
         assert_eq!(sanitize_detail(None), None);
-        assert_eq!(sanitize_detail(Some("  lease ok  ")), Some("lease ok".to_string()));
+        assert_eq!(
+            sanitize_detail(Some("  lease ok  ")),
+            Some("lease ok".to_string())
+        );
         assert_eq!(
             sanitize_detail(Some("token=ghp_0123456789abcdef")),
             Some("[redacted]".to_string())
@@ -590,17 +589,15 @@ mod accounts_tests {
 
     #[test]
     fn snapshot_input_revalidates() {
-        assert!(snapshot_input_from_entry(
-            "acct-a", "Alpha", "g", "claude", "env:X", true, 1, 1
-        )
-        .is_ok());
-        assert!(snapshot_input_from_entry(
-            "BAD", "Alpha", "g", "claude", "env:X", true, 1, 1
-        )
-        .is_err());
-        assert!(snapshot_input_from_entry(
-            "acct-a", "Alpha", "g", "", "env:X", true, 1, 1
-        )
-        .is_err());
+        assert!(
+            snapshot_input_from_entry("acct-a", "Alpha", "g", "claude", "env:X", true, 1, 1)
+                .is_ok()
+        );
+        assert!(
+            snapshot_input_from_entry("BAD", "Alpha", "g", "claude", "env:X", true, 1, 1).is_err()
+        );
+        assert!(
+            snapshot_input_from_entry("acct-a", "Alpha", "g", "", "env:X", true, 1, 1).is_err()
+        );
     }
 }

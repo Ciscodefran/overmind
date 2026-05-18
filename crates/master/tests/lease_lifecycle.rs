@@ -1,14 +1,11 @@
 //! Issue 59 (Phase 2b/Slice 1) integration: account sync + stage-attempt
 //! lease lifecycle over a real temp StateStore.
 
+use overmind::accounts::{AccountSnapshotInput, AuditActorKind, ReleaseReason};
 use overmind::accounts::{
-    AccountSnapshotInput, AuditActorKind, ReleaseReason,
+    AccountUnavailableReason, HeartbeatOutcome, LeaseAcquireOutcome, LeaseRequest, ReleaseOutcome,
 };
 use overmind::state::StateStore;
-use overmind::accounts::{
-    AccountUnavailableReason, HeartbeatOutcome, LeaseAcquireOutcome,
-    LeaseRequest, ReleaseOutcome,
-};
 
 fn tmp_url() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -69,7 +66,10 @@ async fn sync_creates_updates_and_tombstones_preserving_audit() {
     // Re-add acct-b -> untombstoned.
     let o3 = store
         .sync_accounts(
-            &[input("acct-a", "Alpha Renamed", 1), input("acct-b", "Beta", 1)],
+            &[
+                input("acct-a", "Alpha Renamed", 1),
+                input("acct-b", "Beta", 1),
+            ],
             AuditActorKind::Master,
             "2026-05-18T02:00:00Z",
         )
@@ -127,10 +127,7 @@ async fn lease_capacity_one_active_per_job_and_audit_completeness() {
         )
         .await
         .unwrap();
-    assert!(matches!(
-        o2,
-        LeaseAcquireOutcome::JobAlreadyLeased { .. }
-    ));
+    assert!(matches!(o2, LeaseAcquireOutcome::JobAlreadyLeased { .. }));
 
     // Different job on acct-a (capacity 1, already 1 active) -> AtCapacity.
     let o3 = store
@@ -182,7 +179,10 @@ async fn lease_capacity_one_active_per_job_and_audit_completeness() {
     assert_eq!(ev.account_id.as_deref(), Some("acct-a"));
     assert_eq!(ev.account_alias.as_deref(), Some("Alpha"));
     assert_eq!(ev.job_id.as_deref(), Some("job-1"));
-    assert_eq!(ev.stage_attempt_id.as_deref(), Some(lease1.stage_attempt_id.as_str()));
+    assert_eq!(
+        ev.stage_attempt_id.as_deref(),
+        Some(lease1.stage_attempt_id.as_str())
+    );
     assert!(ev.detail.is_some());
     // No credential ref ever leaks into a display/detail column.
     assert!(!ev.detail.as_deref().unwrap().contains("env:ACCT"));
@@ -211,17 +211,30 @@ async fn lease_capacity_one_active_per_job_and_audit_completeness() {
 
     // Release is idempotent.
     let rel = store
-        .release_lease(&lease1.lease_id, ReleaseReason::Completed, "2026-05-18T03:00:00Z", Some("done"))
+        .release_lease(
+            &lease1.lease_id,
+            ReleaseReason::Completed,
+            "2026-05-18T03:00:00Z",
+            Some("done"),
+        )
         .await
         .unwrap();
     assert_eq!(rel, ReleaseOutcome::Released);
     let rel2 = store
-        .release_lease(&lease1.lease_id, ReleaseReason::Completed, "2026-05-18T03:00:01Z", None)
+        .release_lease(
+            &lease1.lease_id,
+            ReleaseReason::Completed,
+            "2026-05-18T03:00:01Z",
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(rel2, ReleaseOutcome::AlreadyReleased);
     assert_eq!(
-        store.release_lease("no-such", ReleaseReason::Cancelled, "x", None).await.unwrap(),
+        store
+            .release_lease("no-such", ReleaseReason::Cancelled, "x", None)
+            .await
+            .unwrap(),
         ReleaseOutcome::UnknownLease
     );
 
@@ -237,7 +250,10 @@ async fn lease_capacity_one_active_per_job_and_audit_completeness() {
     assert!(matches!(o6, LeaseAcquireOutcome::Acquired(_)));
 
     // heartbeat updates the active lease; released lease -> AlreadyReleased.
-    let hb = store.heartbeat_lease(&lease1.lease_id, "2026-05-18T03:20:00Z").await.unwrap();
+    let hb = store
+        .heartbeat_lease(&lease1.lease_id, "2026-05-18T03:20:00Z")
+        .await
+        .unwrap();
     assert_eq!(hb, HeartbeatOutcome::AlreadyReleased);
 }
 
@@ -286,4 +302,56 @@ async fn acquire_rejects_unknown_disabled_tombstoned_accounts() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn heartbeat_beats_active_lease_and_reports_unknown() {
+    let (_d, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(
+            &[input("acct-a", "Alpha", 1)],
+            AuditActorKind::Master,
+            "2026-05-18T00:00:00Z",
+        )
+        .await
+        .unwrap();
+    let acq = store
+        .acquire_stage_attempt_lease(
+            &req("job-1", "acct-a"),
+            "2026-05-18T00:00:01Z",
+            "2026-05-18T02:00:01Z",
+        )
+        .await
+        .unwrap();
+    let lease = match acq {
+        overmind::accounts::LeaseAcquireOutcome::Acquired(a) => a,
+        other => panic!("expected Acquired, got {other:?}"),
+    };
+    // active lease -> Beat, heartbeat_at advances
+    let before = store
+        .get_account_lease(&lease.lease_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let hb = store
+        .heartbeat_lease(&lease.lease_id, "2026-05-18T00:30:00Z")
+        .await
+        .unwrap();
+    assert_eq!(hb, HeartbeatOutcome::Beat);
+    let after = store
+        .get_account_lease(&lease.lease_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.heartbeat_at.as_deref(), Some("2026-05-18T00:30:00Z"));
+    assert_ne!(before.heartbeat_at, after.heartbeat_at);
+    // unknown lease -> UnknownLease
+    assert_eq!(
+        store
+            .heartbeat_lease("no-such-lease", "2026-05-18T00:31:00Z")
+            .await
+            .unwrap(),
+        HeartbeatOutcome::UnknownLease
+    );
 }

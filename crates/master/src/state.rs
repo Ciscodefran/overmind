@@ -2987,7 +2987,10 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(
+            version, 8,
+            "fresh DB ends at v8 (Phase 2c reconciliation state)"
+        );
         for t in [
             "accounts",
             "stage_attempts",
@@ -3146,7 +3149,7 @@ mod v3_tests {
     #[test]
     fn migration_v8_creates_reconciliation_schema_additively() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        super::run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
         let v: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_version",
@@ -3190,7 +3193,10 @@ mod v3_tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns (no v8 ALTER)");
+        assert_eq!(
+            jobs_cols, 19,
+            "jobs still has its 19 v1+v3 columns (no v8 ALTER)"
+        );
         // v1-v7 tables still present (strictly additive).
         for t in [
             "workers",
@@ -3217,9 +3223,9 @@ mod v3_tests {
     #[test]
     fn migration_v8_is_idempotent_across_three_reruns() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-        super::run_migrations(&mut conn).unwrap();
-        super::run_migrations(&mut conn).unwrap();
-        super::run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
         let v: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_version",
@@ -3238,7 +3244,7 @@ mod v3_tests {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL PRIMARY KEY);")
             .unwrap();
-        for (v, sql) in &super::MIGRATIONS[..7] {
+        for (v, sql) in &MIGRATIONS[..7] {
             conn.execute_batch(sql).unwrap();
             conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
                 .unwrap();
@@ -3281,7 +3287,7 @@ mod v3_tests {
         )
         .unwrap();
         // Upgrade to v8.
-        super::run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
         let v: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(version),0) FROM schema_version",

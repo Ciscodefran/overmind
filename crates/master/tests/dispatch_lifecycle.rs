@@ -470,7 +470,8 @@ async fn dispatch_once_bounded_github() {
     );
 }
 
-/// `dispatch_once` performs NO schema migration: the store stays at v7.
+/// `dispatch_once` performs NO schema migration: the store is not migrated by `dispatch_once`
+/// (it is already at the current schema version, v8 as of Issue 71).
 #[tokio::test]
 async fn dispatch_once_no_migration_schema_stays_v7() {
     let (dir, url) = tmp_url();

@@ -4,7 +4,7 @@
 //! safe handoff reroutes to a DIFFERENT account on a NEW linked
 //! stage_attempt+lease (AC3/AC5); ambiguous/unsafe → pending
 //! partial_execute_needs_handoff (AC4); retry cap → pending
-//! retry_limit_needs_operator_review (AC6); schema is v7.
+//! retry_limit_needs_operator_review (AC6); schema is v8.
 
 use overmind::accounts::{AccountSnapshotInput, AuditActorKind, LeaseRequest};
 use overmind::execute_handoff::{

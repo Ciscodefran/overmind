@@ -2543,10 +2543,13 @@ impl StateStore {
 
 impl StateStore {
     /// #71 (Phase 2c / Slice 1): upsert the single reconciliation-state
-    /// row for a job (INSERT OR REPLACE on the `job_id` PK). Enums are
-    /// stored via `.as_str()`. `reconciled_at` IS the AC1 last-reconciled
-    /// timestamp (no `jobs` column needed). Strictly additive — touches
-    /// only the v8 `reconciliation_state` table.
+    /// row for a job. Enums are stored via `.as_str()`. `reconciled_at` IS
+    /// the AC1 last-reconciled timestamp (no `jobs` column needed). Strictly
+    /// additive — touches only the v8 `reconciliation_state` table.
+    ///
+    /// Uses `INSERT … ON CONFLICT(job_id) DO UPDATE` to preserve the
+    /// original `created_at` on every subsequent upsert (consistent with
+    /// the repo idiom in `upsert_worker` / `sync_accounts`).
     pub async fn upsert_reconciliation_state(&self, r: &ReconciliationStateRow) -> Result<()> {
         use rusqlite::params;
         let pool = self.pool.clone();
@@ -2557,7 +2560,7 @@ impl StateStore {
                 .transaction()
                 .context("begin upsert_reconciliation_state tx")?;
             tx.execute(
-                "INSERT OR REPLACE INTO reconciliation_state
+                "INSERT INTO reconciliation_state
                    (job_id, attempt_id, issue_number, claim_state,
                     lane_state, decision, recovery_action, stage,
                     stage_attempt_id, lease_id, cooldown_id,
@@ -2565,7 +2568,27 @@ impl StateStore {
                     worktree_path, container_id, session_id,
                     reconciled_at, created_at, updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
-                         ?15,?16,?17,?18,?19,?20,?21)",
+                         ?15,?16,?17,?18,?19,?20,?21)
+                 ON CONFLICT(job_id) DO UPDATE SET
+                   attempt_id=excluded.attempt_id,
+                   issue_number=excluded.issue_number,
+                   claim_state=excluded.claim_state,
+                   lane_state=excluded.lane_state,
+                   decision=excluded.decision,
+                   recovery_action=excluded.recovery_action,
+                   stage=excluded.stage,
+                   stage_attempt_id=excluded.stage_attempt_id,
+                   lease_id=excluded.lease_id,
+                   cooldown_id=excluded.cooldown_id,
+                   workpad_comment_id=excluded.workpad_comment_id,
+                   branch_name=excluded.branch_name,
+                   pr_number=excluded.pr_number,
+                   pr_url=excluded.pr_url,
+                   worktree_path=excluded.worktree_path,
+                   container_id=excluded.container_id,
+                   session_id=excluded.session_id,
+                   reconciled_at=excluded.reconciled_at,
+                   updated_at=excluded.updated_at",
                 params![
                     r.job_id,
                     r.attempt_id,
@@ -4271,32 +4294,47 @@ mod recon_tests {
     }
 
     #[tokio::test]
-    async fn upsert_is_insert_or_replace_on_job_id_pk() {
+    async fn upsert_reconciliation_state_is_idempotent_preserving_created_at() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("state.db").display());
         let store = StateStore::open(&url).await.unwrap();
-        let r1 = full_row("job-c");
+        // First upsert — establishes the original created_at (t0).
+        let mut r1 = full_row("job-c");
+        r1.created_at = "2026-05-19T00:00:00.000Z".to_string();
+        r1.updated_at = "2026-05-19T00:00:00.000Z".to_string();
         store.upsert_reconciliation_state(&r1).await.unwrap();
+        // Second upsert — same job_id, mutated fields, DIFFERENT created_at input
+        // (a later timestamp). The store must keep the ORIGINAL created_at, not
+        // overwrite it with this newer value.
         let mut r2 = full_row("job-c");
         r2.claim_state = JobClaimState::Stale;
         r2.lane_state = LaneState::Crashed;
         r2.decision = ReconciliationDecision::Requeue;
         r2.reconciled_at = "2026-05-19T01:00:00.000Z".to_string();
+        r2.created_at = "2026-05-19T99:00:00.000Z".to_string(); // intentionally "later"
+        r2.updated_at = "2026-05-19T01:00:00.000Z".to_string();
         store.upsert_reconciliation_state(&r2).await.unwrap();
         let got = store
             .get_reconciliation_state("job-c")
             .await
             .unwrap()
             .unwrap();
+        // Mutable fields come from the 2nd call.
         assert_eq!(
             got.claim_state,
             JobClaimState::Stale,
-            "replace, not duplicate"
+            "upsert, not duplicate"
         );
         assert_eq!(got.lane_state, LaneState::Crashed);
         assert_eq!(got.decision, ReconciliationDecision::Requeue);
         assert_eq!(got.reconciled_at, "2026-05-19T01:00:00.000Z");
-        // Exactly one row for the PK.
+        assert_eq!(got.updated_at, "2026-05-19T01:00:00.000Z");
+        // created_at is PRESERVED from the first upsert, not overwritten.
+        assert_eq!(
+            got.created_at, "2026-05-19T00:00:00.000Z",
+            "created_at must be preserved from the first upsert, not reset to the 2nd call's value"
+        );
+        // The state upsert never appends to the decisions table.
         let n = store
             .list_reconciliation_decisions("job-c")
             .await

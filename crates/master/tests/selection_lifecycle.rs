@@ -45,10 +45,10 @@ fn schema_version(db_path: &std::path::Path) -> i64 {
     .expect("query schema_version")
 }
 
-/// migration reaches v6; list_account_snapshots returns the synced rows;
+/// migration reaches the current version; list_account_snapshots returns the synced rows;
 /// every fresh snapshot has last_selected_at == None.
 #[tokio::test]
-async fn migration_reaches_v6_and_snapshots_list() {
+async fn migration_reaches_current_version_and_snapshots_list() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     store
@@ -304,7 +304,7 @@ async fn record_selection_writes_row_and_restricted_detail() {
 /// AC7 — a no-accounts config still reaches the current schema version (v8 as of Issue 71):
 /// empty sync is a no-op, list is empty, unknown snapshot is None.
 #[tokio::test]
-async fn no_accounts_config_still_migrates_to_v6() {
+async fn no_accounts_config_still_migrates_to_current_version() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
     let o = store
@@ -332,7 +332,7 @@ async fn no_accounts_config_still_migrates_to_v6() {
 /// on an unknown issue is None, an empty sync is a no-op, and an unknown
 /// account's cooldown is None.
 #[tokio::test]
-async fn no_accounts_or_policy_config_still_v7_and_apis_behave() {
+async fn no_accounts_or_policy_config_still_at_current_version_and_apis_behave() {
     let (dir, url) = tmp_url();
     let store = StateStore::open(&url).await.unwrap();
 

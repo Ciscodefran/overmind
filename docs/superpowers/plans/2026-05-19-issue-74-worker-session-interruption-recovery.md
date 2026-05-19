@@ -1637,7 +1637,7 @@ pub async fn recover_workers(
     now: &str,
 ) -> anyhow::Result<WorkerRecoveryReport> {
     use anyhow::Context as _;
-    use crate::reconciliation::{JobClaimState, ReconciliationDecision};
+    use crate::reconciliation::ReconciliationDecision;
     use crate::state::{ReconciliationDecisionInput, ReconciliationStateRow};
 
     let jobs = state
@@ -1891,9 +1891,6 @@ pub async fn recover_workers(
         if impossible {
             report.needs_attention += 1;
         }
-        // claim_state is recorded; suppress unused warning when the
-        // JobClaimState import is otherwise only used transitively.
-        let _ = JobClaimState::Active;
 
         report.lanes.push(RecoveredLane {
             issue_number: job.issue_number,
@@ -1924,7 +1921,7 @@ Expected: PASS — all worker_recovery unit tests green (16 classify + 7 orchest
 - [ ] **Step 5: clippy + fmt + freeze re-check**
 
 Run: `cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3`
-Expected: exit 0 (if clippy flags the `let _ = JobClaimState::Active;` line as a no-op, REMOVE that line and instead drop the unused `JobClaimState` import — pick whichever clippy accepts; the import is only there for type clarity).
+Expected: exit 0. (`JobClaimState` is used only transitively in `recover_workers` — via `classify_job`'s inferred return type plus the `ReconciliationDecisionInput`/`ReconciliationStateRow` field types — so it is intentionally NOT named in the `use crate::reconciliation::{...}` import and there is NO `let _ = JobClaimState::Active;` suppressant. gemini-code-assist PR-#82 medium cleanup, applied; clippy `-D warnings` is clean with the import scoped to `ReconciliationDecision` only.)
 
 Run: `cargo fmt --all -- --check`
 Expected: no diff.

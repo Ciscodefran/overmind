@@ -403,7 +403,7 @@ pub async fn recover_workers(
     stale_threshold_seconds: u64,
     now: &str,
 ) -> anyhow::Result<WorkerRecoveryReport> {
-    use crate::reconciliation::{JobClaimState, ReconciliationDecision};
+    use crate::reconciliation::ReconciliationDecision;
     use crate::state::{ReconciliationDecisionInput, ReconciliationStateRow};
     use anyhow::Context as _;
 
@@ -641,9 +641,6 @@ pub async fn recover_workers(
         if impossible {
             report.needs_attention += 1;
         }
-        // claim_state is recorded; suppress unused warning when the
-        // JobClaimState import is otherwise only used transitively.
-        let _ = JobClaimState::Active;
 
         report.lanes.push(RecoveredLane {
             issue_number: job.issue_number,

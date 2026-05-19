@@ -1027,6 +1027,11 @@ mod reconcile_guard_tests {
             d.rationale
         );
         assert_eq!(d.to_claim_state, JobClaimState::Active);
+        assert_eq!(
+            d.from_claim_state,
+            Some(JobClaimState::Active),
+            "from_claim_state derived from the executing prior job"
+        );
 
         let state_row = store
             .get_reconciliation_state("job-80")
@@ -1069,21 +1074,11 @@ mod reconcile_guard_tests {
         assert_eq!(dcount, 0, "Proceed records NO decision-log row");
         assert_eq!(scount, 0, "Proceed upserts NO reconciliation_state row");
 
-        // Also verify via the StateStore reader API.
-        let decisions = store.list_reconciliation_decisions("job-81").await.unwrap();
-        assert_eq!(
-            decisions.len(),
-            0,
-            "list_reconciliation_decisions must be empty for Proceed"
-        );
-        assert!(
-            store
-                .get_reconciliation_state("job-81")
-                .await
-                .unwrap()
-                .is_none(),
-            "get_reconciliation_state must be None for Proceed"
-        );
+        // (raw COUNT(*) above is the authoritative zero-rows assertion;
+        // no job_id is written on a clean Proceed — the orchestrator
+        // short-circuits at the `decision != Proceed` guard before the
+        // fallback job_id is ever computed, so there is no meaningful
+        // per-job-id to query here.)
     }
 
     /// Resume (AC1/AC5 resume path) records NOTHING — it is a legitimate

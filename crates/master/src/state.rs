@@ -254,6 +254,22 @@ pub struct AccountLeaseRow {
     pub release_reason: Option<String>,
 }
 
+/// The single unreleased `account_leases` row for a job (#74 / D2 —
+/// AC3 expiry awareness). A PURE additive read view; mirrors the EXACT
+/// existing lease-row SELECT/column idiom (`get_account_lease_for_job_latest`).
+/// `released_at IS NULL` is the unreleased predicate (verbatim from
+/// `job_has_active_lease` / the acquire tx). The orchestrator compares
+/// `expires_at` against `now` to derive `LeaseEvidence`; #74 NEVER
+/// reuses/mutates the lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveLeaseRow {
+    pub lease_id: String,
+    pub account_id: String,
+    pub acquired_at: String,
+    pub expires_at: String,
+    pub heartbeat_at: Option<String>,
+}
+
 /// A persisted `handoff_events` row (read view, #63 AC5/AC6 assertions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffEventRow {
@@ -2320,6 +2336,46 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking get_account_lease_for_job_latest")?
+    }
+
+    /// #74 (Phase 2c / Slice 4, D2): the single UNRELEASED
+    /// (`released_at IS NULL`) `account_leases` row for a job, or `None`.
+    /// PURE additive read — NO schema/migration/JobRow/claim/ALTER
+    /// change, NO change to lease acquisition. Mirrors the EXACT existing
+    /// lease-row SELECT/column idiom (`get_account_lease_for_job_latest`)
+    /// but projects only the five AC3-relevant columns and filters to
+    /// the one unreleased lease (the same predicate
+    /// `job_has_active_lease` / the acquire tx use). #74 reads this for
+    /// expiry-aware `LeaseEvidence`; it NEVER reuses/mutates the lease.
+    pub async fn active_lease_for_job(&self, job_id: &str) -> Result<Option<ActiveLeaseRow>> {
+        let pool = self.pool.clone();
+        let job_id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<ActiveLeaseRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT lease_id, account_id, acquired_at, expires_at,
+                            heartbeat_at
+                     FROM account_leases
+                     WHERE job_id=?1 AND released_at IS NULL
+                     ORDER BY acquired_at DESC, rowid DESC LIMIT 1",
+                    [&job_id],
+                    |r| {
+                        Ok(ActiveLeaseRow {
+                            lease_id: r.get(0)?,
+                            account_id: r.get(1)?,
+                            acquired_at: r.get(2)?,
+                            expires_at: r.get(3)?,
+                            heartbeat_at: r.get::<_, Option<String>>(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("active_lease_for_job")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking active_lease_for_job")?
     }
 
     /// #63 AC5: link a just-acquired stage_attempt as a retry of a
@@ -4636,6 +4692,149 @@ mod recon_tests {
         assert!(
             store.list_non_terminal_jobs().await.unwrap().is_empty(),
             "all-terminal => empty"
+        );
+    }
+
+    fn alr_job(issue: i64, job: &str, state: &str, stage: &str) -> JobRow {
+        JobRow {
+            job_id: job.to_string(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state: state.to_string(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            account: "acct-seed".to_string(),
+            lane: "lane-0".to_string(),
+            stage: stage.to_string(),
+            workpad_comment_id: format!("100{issue}"),
+            created_at: "2026-05-19T00:00:00.000Z".to_string(),
+            updated_at: "2026-05-19T00:00:00.000Z".to_string(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: Some(format!("overmind/issue-{issue}")),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    async fn seed_acct(store: &StateStore, now: &str) {
+        use crate::accounts::{AccountSnapshotInput, AuditActorKind};
+        store
+            .sync_accounts(
+                &[AccountSnapshotInput {
+                    account_id: "acct-seed".into(),
+                    alias: "acct-seed-alias".into(),
+                    group: "team-alpha".into(),
+                    provider: "claude".into(),
+                    credential_ref: "env:CLAUDE_TOKEN".into(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 4,
+                }],
+                AuditActorKind::Master,
+                now,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_lease_for_job_returns_the_single_unreleased_lease() {
+        use crate::accounts::{LeaseAcquireOutcome, LeaseRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let now = "2026-05-19T00:00:00.000Z";
+        seed_acct(&store, now).await;
+        store
+            .claim_job(&alr_job(80, "job-80", "executing", "execute"))
+            .await
+            .unwrap();
+        let acq = store
+            .acquire_stage_attempt_lease(
+                &LeaseRequest {
+                    job_id: "job-80".into(),
+                    attempt_id: "job-80-1".into(),
+                    issue_number: 80,
+                    stage: "execute".into(),
+                    account_id: "acct-seed".into(),
+                },
+                now,
+                "2026-05-19T01:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(acq, LeaseAcquireOutcome::Acquired(_)));
+
+        let row = store
+            .active_lease_for_job("job-80")
+            .await
+            .unwrap()
+            .expect("an unreleased lease must be found");
+        assert_eq!(row.account_id, "acct-seed");
+        assert_eq!(row.acquired_at, now);
+        assert_eq!(row.expires_at, "2026-05-19T01:00:00.000Z");
+        assert!(!row.lease_id.is_empty());
+        // heartbeat_at == acquired_at == now right after acquire (the
+        // lease INSERT writes heartbeat_at = now, not NULL).
+        assert_eq!(row.heartbeat_at.as_deref(), Some(now));
+    }
+
+    #[tokio::test]
+    async fn active_lease_for_job_none_when_no_lease_or_all_released() {
+        use crate::accounts::{LeaseAcquireOutcome, LeaseRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let now = "2026-05-19T00:00:00.000Z";
+        // No lease at all.
+        assert!(store
+            .active_lease_for_job("job-nope")
+            .await
+            .unwrap()
+            .is_none());
+        // Acquire then release => no unreleased lease remains.
+        seed_acct(&store, now).await;
+        store
+            .claim_job(&alr_job(81, "job-81", "executing", "execute"))
+            .await
+            .unwrap();
+        let acq = store
+            .acquire_stage_attempt_lease(
+                &LeaseRequest {
+                    job_id: "job-81".into(),
+                    attempt_id: "job-81-1".into(),
+                    issue_number: 81,
+                    stage: "execute".into(),
+                    account_id: "acct-seed".into(),
+                },
+                now,
+                "2026-05-19T01:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        let lease_id = match acq {
+            LeaseAcquireOutcome::Acquired(a) => a.lease_id,
+            other => panic!("expected Acquired, got {other:?}"),
+        };
+        store
+            .release_lease(
+                &lease_id,
+                crate::accounts::ReleaseReason::Completed,
+                "2026-05-19T00:30:00.000Z",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .active_lease_for_job("job-81")
+                .await
+                .unwrap()
+                .is_none(),
+            "a released lease must NOT be returned (released_at IS NULL predicate)"
         );
     }
 }

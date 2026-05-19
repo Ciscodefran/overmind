@@ -49,8 +49,8 @@ pub struct ReconcileEvidence {
     pub workpad_state: Option<crate::workpad::WorkpadState>,
     pub stage_output_status: Option<String>,
     pub active_lease: bool,
-    /// Consumed by the orchestrator only (cooldown bypass gate); not a
-    /// classifier discriminant — see `reconcile_before_dispatch`.
+    /// Reserved for the recovery slices (#73+); #72's classifier/orchestrator
+    /// do not branch on it.
     pub active_cooldown: bool,
     pub gh_open_pr: Option<String>,
     pub blocking_dependency: bool,
@@ -391,14 +391,10 @@ pub async fn reconcile_before_dispatch(
             .context("reconcile guard: job_has_active_lease")?,
         None => false,
     };
-    let active_cooldown = match &existing {
-        Some(j) => state
-            .active_cooldown_for(&j.account, now)
-            .await
-            .context("reconcile guard: active_cooldown_for")?
-            .is_some(),
-        None => false,
-    };
+    // #72 does not gate on cooldown (the dispatch TierA path already
+    // handles cooldown). Reserved for the recovery slices; no live DB
+    // read here. TODO(#73+): wire the cooldown-bypass gate.
+    let active_cooldown = false;
     let prior_reconcile = match &existing {
         Some(j) => state
             .get_reconciliation_state(&j.job_id)
@@ -507,6 +503,8 @@ pub async fn reconcile_before_dispatch(
             issue_number: issue_number as i64,
             from_claim_state,
             to_claim_state: outcome.claim_state,
+            // PriorReconcileSnapshot carries only claim_state+decision (not
+            // lane_state), so the prior lane state is unavailable here — None.
             from_lane_state: None,
             to_lane_state: outcome.lane_state,
             decision: outcome.decision,

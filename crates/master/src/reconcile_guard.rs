@@ -49,6 +49,8 @@ pub struct ReconcileEvidence {
     pub workpad_state: Option<crate::workpad::WorkpadState>,
     pub stage_output_status: Option<String>,
     pub active_lease: bool,
+    /// Consumed by the orchestrator only (cooldown bypass gate); not a
+    /// classifier discriminant — see `reconcile_before_dispatch`.
     pub active_cooldown: bool,
     pub gh_open_pr: Option<String>,
     pub blocking_dependency: bool,
@@ -174,9 +176,9 @@ pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome {
             lane_state: LaneState::AttachNeeded,
             rationale: format!(
                 "blocked: unresolved dependency (blocking_dependency={} \
-                 jobs_state={:?}); claim_state={}; job={job_id}",
+                 jobs_state={}); claim_state={}; job={job_id}",
                 ev.blocking_dependency,
-                job_state,
+                job_state.unwrap_or("none"),
                 cs.as_str()
             ),
         };
@@ -235,11 +237,11 @@ pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome {
             lane_state: LaneState::AttachNeeded,
             rationale: format!(
                 "pending_attach: source-of-truth conflict \
-                 (jobs_state={:?} workpad={:?} stage_output={:?} \
+                 (jobs_state={} workpad={} stage_output={} \
                  prior_reconcile={}); job={job_id}; needs operator attach",
-                job_state,
-                ev.workpad_state.map(|w| w.as_str()),
-                ev.stage_output_status.as_deref(),
+                job_state.unwrap_or("none"),
+                ev.workpad_state.map(|w| w.as_str()).unwrap_or("none"),
+                ev.stage_output_status.as_deref().unwrap_or("none"),
                 ev.prior_reconcile.is_some()
             ),
         };
@@ -378,6 +380,7 @@ mod reconcile_guard_tests {
             assert_eq!(o.decision, ReconciliationDecision::Blocked, "state {st}");
             assert_eq!(o.recovery, RecoveryAction::WaitRetry, "state {st}");
             assert_eq!(o.lane_state, LaneState::Running, "state {st}");
+            assert_eq!(o.claim_state, JobClaimState::Active, "state {st}");
         }
         // active_lease with NO existing row still Blocked/WaitRetry.
         let mut ev = ev_empty();
@@ -467,6 +470,10 @@ mod reconcile_guard_tests {
             Box::new(|e| e.existing = Some(job("anything", Some("9")))),
             Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::PrOpened)),
             Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::Blocked)),
+            Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::Claimed)),
+            Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::Planning)),
+            Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::Executing)),
+            Box::new(|e| e.workpad_state = Some(crate::workpad::WorkpadState::Verifying)),
             Box::new(|e| e.stage_output_status = Some("failed".into())),
             Box::new(|e| e.active_lease = true),
             Box::new(|e| e.gh_open_pr = Some("1".into())),

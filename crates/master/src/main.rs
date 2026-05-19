@@ -288,6 +288,23 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2c (#75): stage output trust & stale detection — run a
+    /// stage-output-trust pass over every non-terminal job BEFORE
+    /// normal dispatch. Reads the structured stage-output artifact
+    /// READ-ONLY and classifies it into a closed trust outcome
+    /// (trusted/stale/ignored/contradictory/invalid/missing/
+    /// attach_needed); stale/contradictory/invalid/missing/attach
+    /// fail closed, trusted is RECORDED so completed work is not
+    /// re-run. It NEVER mutates the job stage, creates a PR/lease/
+    /// worker, touches git/docker, or writes the Workpad. Exit 0 clean,
+    /// 2 on needs-attention OR bad config (codebase config-class exit-2
+    /// convention), 1 on runtime/DB/slug infra error.
+    VerifyStageOutputs {
+        /// Prepared local repo (used to resolve the GitHub repo slug,
+        /// kept for parity with recover-workers; #75 does NO gh call).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2b (#64): operator op — disable an account (it becomes a
     /// HARD selection exclusion). Idempotent; appends an audit event.
     AccountDisable {
@@ -399,6 +416,9 @@ fn main() -> ExitCode {
         }
         Some(Commands::RecoverWorkers { repo_path }) => {
             run_recover_workers(&cli.config, &repo_path)
+        }
+        Some(Commands::VerifyStageOutputs { repo_path }) => {
+            run_verify_stage_outputs(&cli.config, &repo_path)
         }
         Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
         Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
@@ -1274,6 +1294,35 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             );
             return ExitCode::from(1);
         }
+        // Phase 2c (#75): stage-output trust & stale detection runs
+        // immediately AFTER #74's worker/lane recovery and BEFORE
+        // normal dispatch. It reads each non-terminal job's structured
+        // stage-output artifact READ-ONLY and RECORDS a closed trust
+        // outcome via #71 persistence so the merged #72/#73/#74 passes
+        // do not re-run completed work (AC6); stale/contradictory/
+        // invalid/missing fail closed. It acquires NO lease, starts NO
+        // worker, touches NO FS-beyond-the-artifact/git/docker, writes
+        // NO Workpad, and NEVER moves the job stage. Like #73/#74 it
+        // runs before EVERY `dispatch-once` BY DESIGN (continuous
+        // IDEMPOTENT self-heal — a clean set is a fast no-op).
+        // Fail-closed: a `verify_stage_outputs` INFRA error fails this
+        // whole round BEFORE any dispatch (no partial dispatch on a
+        // half-verified DB).
+        let stage_trust_now = overmind::protocol::now_rfc3339();
+        let stage_trust_stale = cfg.heartbeat_settings().stale_threshold_seconds;
+        if let Err(e) = overmind::stage_output_trust::verify_stage_outputs(
+            &state,
+            stage_trust_stale,
+            &stage_trust_now,
+        )
+        .await
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "dispatch-once: stage-output trust pass failed: {e:#}"
+            );
+            return ExitCode::from(1);
+        }
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
         match overmind::dispatch::dispatch_once_reconciled(
@@ -1547,6 +1596,97 @@ fn run_recover_workers(config_path: &std::path::Path, repo_path: &std::path::Pat
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "recover-workers failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_verify_stage_outputs(
+    config_path: &std::path::Path,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Resolve the repo slug only for parity with recover-workers's
+        // CLI shape (a slug failure is infra, exit 1). #75 does NO gh
+        // call — all evidence is the durable DB + the read-only
+        // structured stage-output artifact.
+        let _repo = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w.slug().to_string(),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "verify-stage-outputs: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let stale = cfg.heartbeat_settings().stale_threshold_seconds;
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::stage_output_trust::verify_stage_outputs(&state, stale, &now).await {
+            Ok(report) => {
+                let summary = format!(
+                    "verify-stage-outputs: total={} trusted={} stale={} \
+                     ignored={} contradictory={} invalid={} missing={} \
+                     attach_needed={} needs_attention={}",
+                    report.total,
+                    report.trusted,
+                    report.stale,
+                    report.ignored,
+                    report.contradictory,
+                    report.invalid,
+                    report.missing,
+                    report.attach_needed,
+                    report.needs_attention,
+                );
+                for v in &report.jobs {
+                    println!(
+                        "issue {} job {}: trust={} decision={} recovery={} \
+                         {:?}->{} — {}",
+                        v.issue_number,
+                        v.job_id,
+                        v.trust.as_str(),
+                        v.decision.as_str(),
+                        v.recovery.as_str(),
+                        v.from_lane_state.map(|s| s.as_str()),
+                        v.to_lane_state.as_str(),
+                        v.rationale,
+                    );
+                }
+                if report.needs_attention > 0 {
+                    let _ = writeln!(io::stderr(), "{summary}");
+                    ExitCode::from(2)
+                } else {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "verify-stage-outputs failed: {e:#}");
                 ExitCode::from(1)
             }
         }

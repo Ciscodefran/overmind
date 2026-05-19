@@ -218,7 +218,12 @@ pub fn apply_one(
 /// instruction). It is idempotent: a second pass over an
 /// already-recovered job set is a benign no-op (`AlreadyRecovered` is
 /// swallowed). An #71-illegal transition from a non-terminal source is
-/// loud and fail-closed: it aborts the whole pass with an `Err`.
+/// fail-closed but degraded PER-JOB: it writes NOTHING, is surfaced as
+/// an operator-attention report item (`needs_attention++`, durable
+/// `jobs.state` left UNCHANGED) and the pass CONTINUES — one
+/// crash-shaped job never starves recovery of the rest. ONLY a genuine
+/// infra error (DB enumerate / reconcile / `set_job_state`) aborts the
+/// whole pass loudly with an `Err`.
 pub async fn recover_on_restart(
     state: &crate::state::StateStore,
     workpad: &dyn crate::workpad::WorkpadStore,

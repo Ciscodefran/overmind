@@ -336,7 +336,7 @@ D4 mapping (decision → RecoveryAction73), with D5 overlaid:
 
 `apply_one(from_state, from_stage, target: RecoveryAction73) -> ApplyDecision`:
 - `LeaveAsIs` → `ApplyDecision::LeaveAsIs`.
-- else compute `from_claim = classify_job(from_state, from_state == "pr_opened" || has_durable_pr)`. Wait — `has_durable_pr` is folded into `map_recovery` already; `apply_one` re-derives `from_claim` from `from_state` ONLY plus a `from_has_pr: bool` arg passed through. To keep `apply_one` total and pure, its signature is `apply_one(from_state: &str, from_has_pr: bool, from_stage: &str, target: RecoveryAction73) -> ApplyDecision`.
+- else compute `from_claim = classify_job(from_state, from_has_pr)` (`classify_job` already maps `from_state == "pr_opened"` → `PrOpened` regardless of `has_pr`, so `from_has_pr` alone is exact — no redundant `|| from_state == "pr_opened"` disjunct). `has_durable_pr` is folded into `map_recovery` already; `apply_one` re-derives `from_claim` from `from_state` plus a `from_has_pr: bool` arg passed through. To keep `apply_one` total and pure, its signature is `apply_one(from_state: &str, from_has_pr: bool, from_stage: &str, target: RecoveryAction73) -> ApplyDecision`.
   - `to_claim` = #71 claim-state for the target string: `classify_job(target_state, target == ToPrOpened)`.
   - Validate claim transition: `from_claim.try_transition(to_claim)`. On `Err(InvalidTransition)` whose `from == to` OR whose source is terminal (`Done`/`Failed`) OR a self/no-op → `ApplyDecision::AlreadyRecovered` (benign — idempotent re-run). On any OTHER `Err` → `ApplyDecision::ImpossibleTransition { from, to, kind }` (loud). NB: #71 terminal states reject EVERYTHING incl. self, so we cannot distinguish "terminal no-op" from "terminal→other" via the Err alone — so the rule is: if `from_claim` is terminal (`Done`/`Failed`) treat ANY rejection as `AlreadyRecovered` (the job already reached a terminal claim state — re-running recovery is a safe no-op); if `from_claim` is NON-terminal and the transition is rejected, it is a real `ImpossibleTransition` (loud, fail-closed).
   - Then validate stage: `assert_forward_stage(from_stage, from_stage)` — the pass NEVER moves the stage (it only changes `state`, preserving `stage`), so this is always same-stage; but if `from_stage` is an unknown token (`stage_rank` → None) that is a real `ImpossibleTransition { kind: "unknown_stage" }` (fail-closed: never write a durable transition for a job whose stage we cannot place on Plan→Execute→Verify).
@@ -623,7 +623,10 @@ pub fn apply_one(
         None => return ApplyDecision::LeaveAsIs,
         Some(s) => s,
     };
-    let from_claim = classify_job(from_state, from_has_pr || from_state == "pr_opened");
+    // `classify_job` already maps `from_state == "pr_opened"` to `PrOpened`
+    // regardless of `has_pr`, so passing `from_has_pr` alone is exact (no
+    // redundant `|| from_state == "pr_opened"` disjunct at the call site).
+    let from_claim = classify_job(from_state, from_has_pr);
     let to_claim = classify_job(target_state, target == RecoveryAction73::ToPrOpened);
     let from_is_terminal =
         matches!(from_claim, JobClaimState::Done | JobClaimState::Failed);

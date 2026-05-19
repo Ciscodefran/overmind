@@ -151,7 +151,10 @@ pub fn apply_one(
         Some(s) => s,
     };
 
-    let from_claim = classify_job(from_state, from_has_pr || from_state == "pr_opened");
+    // `classify_job` already maps `from_state == "pr_opened"` to `PrOpened`
+    // regardless of `has_pr`, so passing `from_has_pr` alone is exact (no
+    // redundant `|| from_state == "pr_opened"` disjunct at the call site).
+    let from_claim = classify_job(from_state, from_has_pr);
     let to_claim = classify_job(target_state, target == RecoveryAction73::ToPrOpened);
     let from_is_terminal = matches!(from_claim, JobClaimState::Done | JobClaimState::Failed);
 

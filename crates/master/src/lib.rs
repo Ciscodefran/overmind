@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod reconcile_guard;
 pub mod reconciliation;
 pub mod registry;
+pub mod restart_recovery;
 pub mod stage;
 pub mod state;
 pub mod submit;

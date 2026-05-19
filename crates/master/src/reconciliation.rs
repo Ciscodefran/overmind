@@ -323,16 +323,19 @@ impl LaneState {
 }
 
 /// Rank of the fixed Phase-2a runtime stages: `plan`=0, `execute`=1,
-/// `verify`=2. Case-insensitive over the exact lowercase tokens
-/// `jobs.stage` stores; any other token is `None`. This is the
+/// `verify`=2. Case-insensitive; any other token is `None`. This is the
 /// state-model encoding of the FIXED Plan -> Execute -> Verify runtime.
 pub fn stage_rank(stage: &str) -> Option<u8> {
-    match stage.to_ascii_lowercase().as_str() {
-        "plan" => Some(0),
-        "execute" => Some(1),
-        "verify" => Some(2),
-        _ => None,
+    if stage.eq_ignore_ascii_case("plan") {
+        return Some(0);
     }
+    if stage.eq_ignore_ascii_case("execute") {
+        return Some(1);
+    }
+    if stage.eq_ignore_ascii_case("verify") {
+        return Some(2);
+    }
+    None
 }
 
 /// Enforce the FIXED Plan -> Execute -> Verify runtime at the
@@ -342,22 +345,15 @@ pub fn stage_rank(stage: &str) -> Option<u8> {
 /// (`kind = "unknown_stage"`); a backward move is `kind =
 /// "stage_backward"`.
 pub fn assert_forward_stage(from: &str, to: &str) -> Result<(), InvalidTransition> {
-    let from_rank = stage_rank(from).ok_or_else(|| InvalidTransition {
+    let mk_err = |kind: &'static str| InvalidTransition {
         from: from.to_string(),
         to: to.to_string(),
-        kind: "unknown_stage",
-    })?;
-    let to_rank = stage_rank(to).ok_or_else(|| InvalidTransition {
-        from: from.to_string(),
-        to: to.to_string(),
-        kind: "unknown_stage",
-    })?;
+        kind,
+    };
+    let from_rank = stage_rank(from).ok_or_else(|| mk_err("unknown_stage"))?;
+    let to_rank = stage_rank(to).ok_or_else(|| mk_err("unknown_stage"))?;
     if to_rank < from_rank {
-        return Err(InvalidTransition {
-            from: from.to_string(),
-            to: to.to_string(),
-            kind: "stage_backward",
-        });
+        return Err(mk_err("stage_backward"));
     }
     Ok(())
 }
@@ -542,6 +538,8 @@ mod tests {
         LaneState::AttachNeeded,
     ];
 
+    // Intentional copy of the impl's match arms — the exhaustive matrix
+    // test catches divergence; key semantic pins are in *_key_rejections_*.
     fn jcs_allowed(from: JobClaimState) -> &'static [JobClaimState] {
         use JobClaimState::*;
         match from {
@@ -575,6 +573,8 @@ mod tests {
         }
     }
 
+    // Intentional copy of the impl's match arms — the exhaustive matrix
+    // test catches divergence; key semantic pins are in *_key_rejections_*.
     fn ls_allowed(from: LaneState) -> &'static [LaneState] {
         use LaneState::*;
         match from {

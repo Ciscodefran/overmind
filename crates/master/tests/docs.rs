@@ -25,3 +25,38 @@ fn brainstorming_phase_1_references_verify() {
         "Phase 1 section must reference 'overmind verify-phase-1' (was: it doesn't); section content:\n{section}"
     );
 }
+
+#[test]
+fn context_defines_master_restart_recovery_after_dispatch_guard() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let guard = s
+        .find("**Reconciliation-First Dispatch Guard**:")
+        .expect("the #72 term must exist");
+    let restart = s
+        .find("**Master Restart Recovery**:")
+        .expect("the #73 term must exist");
+    let liveness = s
+        .find("**Workpad Liveness Exposure**:")
+        .expect("the next term must exist");
+    assert!(
+        guard < restart && restart < liveness,
+        "Master Restart Recovery must sit AFTER the #72 guard term and \
+         BEFORE Workpad Liveness Exposure (guard={guard} restart={restart} \
+         liveness={liveness})"
+    );
+    let body = &s[restart..liveness];
+    for needle in [
+        "#73",
+        "reconcile_before_dispatch",
+        "list_non_terminal_jobs",
+        "try_transition",
+        "assert_forward_stage",
+        "NEVER creates a PR",
+    ] {
+        assert!(
+            body.contains(needle),
+            "the #73 term body must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

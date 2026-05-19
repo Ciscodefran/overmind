@@ -72,8 +72,8 @@ async fn migration_reaches_v6_and_snapshots_list() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        7,
-        "schema_version must be 7 after migration"
+        8,
+        "schema_version must be 8 after migration"
     );
 }
 
@@ -321,8 +321,8 @@ async fn no_accounts_config_still_migrates_to_v6() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        7,
-        "schema_version must be 7 even with no accounts"
+        8,
+        "schema_version must be 8 even with no accounts"
     );
 }
 
@@ -361,7 +361,7 @@ async fn no_accounts_or_policy_config_still_v7_and_apis_behave() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        7,
-        "schema_version must be 7 with no accounts/policy config"
+        8,
+        "schema_version must be 8 with no accounts/policy config"
     );
 }

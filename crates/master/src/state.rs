@@ -2667,6 +2667,60 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX handoff_events_job_idx ON handoff_events(job_id);",
     ),
+    (
+        8,
+        // Issue #71 (Phase 2c/Slice 1): durable reconciliation state model.
+        // ADDITIVE ONLY — NO ALTER of `jobs` or any prior table (the
+        // #59 D4 / #60 D6 / #61 v6 / #63 v7 precedent). Two new tables:
+        // `reconciliation_state` (one row per job, INSERT-OR-REPLACE on the
+        // job_id PK — `reconciled_at` IS the AC1 last-reconciled timestamp,
+        // so NO jobs column is needed) and the append-only
+        // `reconciliation_decisions` transition log. No FK: the decision
+        // log must survive job cleanup (tombstone-not-delete). `rationale`
+        // is operator-safe text only (Phase 2c invariant) — the caller
+        // owns sanitization; persistence stores it verbatim.
+        "CREATE TABLE reconciliation_state (
+             job_id              TEXT NOT NULL PRIMARY KEY,
+             attempt_id          TEXT NOT NULL,
+             issue_number        INTEGER NOT NULL,
+             claim_state         TEXT NOT NULL,
+             lane_state          TEXT NOT NULL,
+             decision            TEXT NOT NULL,
+             recovery_action     TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             lease_id            TEXT,
+             cooldown_id         TEXT,
+             workpad_comment_id  TEXT,
+             branch_name         TEXT,
+             pr_number           TEXT,
+             pr_url              TEXT,
+             worktree_path       TEXT,
+             container_id        TEXT,
+             session_id          TEXT,
+             reconciled_at       TEXT NOT NULL,
+             created_at          TEXT NOT NULL,
+             updated_at          TEXT NOT NULL
+         );
+         CREATE INDEX reconciliation_state_issue_idx ON reconciliation_state(issue_number);
+         CREATE TABLE reconciliation_decisions (
+             decision_id         TEXT NOT NULL PRIMARY KEY,
+             job_id              TEXT NOT NULL,
+             attempt_id          TEXT NOT NULL,
+             issue_number        INTEGER NOT NULL,
+             from_claim_state    TEXT,
+             to_claim_state      TEXT NOT NULL,
+             from_lane_state     TEXT,
+             to_lane_state       TEXT NOT NULL,
+             decision            TEXT NOT NULL,
+             recovery_action     TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             rationale           TEXT NOT NULL,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX reconciliation_decisions_job_idx ON reconciliation_decisions(job_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -2742,7 +2796,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "fresh DB ends at v7");
+        assert_eq!(version, 8, "fresh DB ends at v8");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -2780,7 +2834,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "re-running migrations stays at v7");
+        assert_eq!(version, 8, "re-running migrations stays at v8");
     }
 
     #[test]
@@ -2810,7 +2864,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -2933,7 +2987,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(version, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         for t in [
             "accounts",
             "stage_attempts",
@@ -2969,7 +3023,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -3001,7 +3055,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -3048,7 +3102,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         // new table present
         let h: i64 = conn
             .query_row(
@@ -3086,6 +3140,204 @@ mod v3_tests {
                 )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present after v7");
+        }
+    }
+
+    #[test]
+    fn migration_v8_creates_reconciliation_schema_additively() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        // both new tables present and empty
+        for t in ["reconciliation_state", "reconciliation_decisions"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {t} exists after v8");
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "table {t} is empty on a fresh DB");
+        }
+        // both new indexes present
+        for ix in [
+            "reconciliation_state_issue_idx",
+            "reconciliation_decisions_job_idx",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [ix],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "index {ix} exists after v8");
+        }
+        // jobs table is BYTE-UNCHANGED: still its 19 v1+v3 columns (no ALTER in v8).
+        let jobs_cols: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_table_info('jobs')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(jobs_cols, 19, "jobs still has its 19 v1+v3 columns (no v8 ALTER)");
+        // v1-v7 tables still present (strictly additive).
+        for t in [
+            "workers",
+            "jobs",
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+            "account_cooldowns",
+            "account_selections",
+            "handoff_events",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present after v8");
+        }
+    }
+
+    #[test]
+    fn migration_v8_is_idempotent_across_three_reruns() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "re-running migrations stays at v8");
+    }
+
+    #[test]
+    fn v7_db_with_phase2_rows_upgrades_to_v8_preserving_all_rows() {
+        // Hand-build a v7 DB (apply MIGRATIONS[..7]), seed Phase-2/2a/2b
+        // rows, then run_migrations to v8 and assert every old row is
+        // still readable AND the new tables exist (AC7).
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL PRIMARY KEY);")
+            .unwrap();
+        for (v, sql) in &super::MIGRATIONS[..7] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
+                .unwrap();
+        }
+        // Seed a jobs row (v2 shape).
+        conn.execute(
+            "INSERT INTO jobs (job_id, attempt_id, issue_number, state,
+               workflow_ref, workflow_hash, account, lane, stage,
+               workpad_comment_id, created_at, updated_at)
+             VALUES ('j71','j71-att-1',71,'executing','w@h','hash','acct-1',
+               'lane-0','plan','9001','t0','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed an accounts row (v4 shape).
+        conn.execute(
+            "INSERT INTO accounts (account_id, alias, account_group, provider,
+               credential_ref, enabled, weight, max_concurrent_leases,
+               tombstoned, created_at, updated_at)
+             VALUES ('acct-1','alias-a','group-a','prov','env:TOK',1,1,1,0,'t0','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed a stage_attempts row (v4 shape).
+        conn.execute(
+            "INSERT INTO stage_attempts (stage_attempt_id, job_id, attempt_id,
+               issue_number, stage, account_id, created_at)
+             VALUES ('sa-1','j71','j71-att-1',71,'plan','acct-1','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed an account_leases row (v4 shape).
+        conn.execute(
+            "INSERT INTO account_leases (lease_id, account_id, job_id,
+               attempt_id, stage, stage_attempt_id, account_alias,
+               account_group, acquired_at, expires_at)
+             VALUES ('le-1','acct-1','j71','j71-att-1','plan','sa-1',
+               'alias-a','group-a','t0','t9')",
+            [],
+        )
+        .unwrap();
+        // Upgrade to v8.
+        super::run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "v7 DB upgraded to v8");
+        // Every seeded old row still readable.
+        let (jstate, jstage): (String, String) = conn
+            .query_row(
+                "SELECT state, stage FROM jobs WHERE job_id='j71'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(jstate, "executing", "pre-v8 jobs row survived");
+        assert_eq!(jstage, "plan");
+        let alias: String = conn
+            .query_row(
+                "SELECT alias FROM accounts WHERE account_id='acct-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias, "alias-a", "pre-v8 accounts row survived");
+        let sa: String = conn
+            .query_row(
+                "SELECT stage FROM stage_attempts WHERE stage_attempt_id='sa-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sa, "plan", "pre-v8 stage_attempts row survived");
+        let le: String = conn
+            .query_row(
+                "SELECT account_alias FROM account_leases WHERE lease_id='le-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(le, "alias-a", "pre-v8 account_leases row survived");
+        // New tables present and empty.
+        for t in ["reconciliation_state", "reconciliation_decisions"] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "new table {t} present after v7->v8 upgrade");
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "new table {t} empty after upgrade");
         }
     }
 

@@ -527,5 +527,5 @@ async fn phase2b_compat_no_cooldown_config_still_migrates_v5() {
             |r| r.get(0),
         )
         .expect("query schema_version");
-    assert_eq!(version, 7, "schema_version must be 7 after migration");
+    assert_eq!(version, 8, "schema_version must be 8 after migration");
 }

@@ -486,7 +486,7 @@ async fn dispatch_once_no_migration_schema_stays_v7() {
     let db = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db),
-        7,
+        8,
         "dispatch_once must not migrate the schema"
     );
 }

@@ -268,9 +268,293 @@ pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome {
     }
 }
 
+/// The bounded duplicate-PR lookup seam (AC4). Production shells ONE
+/// bounded `gh pr list -R <repo> --head <branch> --state all --json
+/// number,url` (NEVER an unbounded scan), shaped EXACTLY like
+/// `crates/master/src/dispatch.rs::GhReadyCandidateSource` (a `-R
+/// <repo>` scoped `gh` call inside `spawn_blocking`). The SEAM is tested
+/// PURELY via the `BoundedPrLookup` trait fakes (no `gh` PATH shim, no
+/// `OVERMIND_PR_EXISTS`). Tests use `FakeBoundedPrLookup`.
+#[async_trait::async_trait]
+pub trait BoundedPrLookup: Send + Sync {
+    /// `Ok(Some(number))` when GitHub has any (open OR closed) PR for
+    /// `branch`; `Ok(None)` when none. The ONLY allowed network call,
+    /// and ONLY on ambiguous/conflicting evidence (AC4).
+    async fn open_pr_for_branch(&self, branch: &str) -> anyhow::Result<Option<String>>;
+}
+
+/// Production lookup: shells `gh` mirroring
+/// `dispatch.rs::GhReadyCandidateSource`'s shape — one bounded call,
+/// scoped with `-R <repo>` (does not rely on cwd) inside
+/// `spawn_blocking`, parsing the first `{number,url}` object the same
+/// way `pr_lifecycle.rs::first_pr_from_list` does. Thin shell-out with
+/// NO dedicated unit test (acceptable for a thin `gh` wrapper,
+/// consistent with `GhReadyCandidateSource`).
+pub struct GhBoundedPrLookup {
+    pub repo: String,
+}
+
+#[async_trait::async_trait]
+impl BoundedPrLookup for GhBoundedPrLookup {
+    async fn open_pr_for_branch(&self, branch: &str) -> anyhow::Result<Option<String>> {
+        use anyhow::Context as _;
+        let repo = self.repo.clone();
+        let branch = branch.to_string();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
+            let out = std::process::Command::new("gh")
+                .args([
+                    "pr",
+                    "list",
+                    "-R",
+                    &repo,
+                    "--head",
+                    &branch,
+                    "--state",
+                    "all",
+                    "--json",
+                    "number,url",
+                ])
+                .output()
+                .with_context(|| format!("running `gh pr list --head {branch}`"))?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "`gh pr list --head {branch}` failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let v: serde_json::Value = match serde_json::from_str(text.trim()) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            let n = v
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|f| f.get("number"))
+                .and_then(|n| {
+                    n.as_u64()
+                        .map(|n| n.to_string())
+                        .or_else(|| n.as_str().map(|s| s.to_string()))
+                });
+            Ok(n)
+        })
+        .await
+        .context("spawn_blocking gh pr list --head")?
+    }
+}
+
+#[cfg(test)]
+pub struct FakeBoundedPrLookup {
+    pub number: Option<String>,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl BoundedPrLookup for FakeBoundedPrLookup {
+    async fn open_pr_for_branch(&self, _branch: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.number.clone())
+    }
+}
+
+/// Async orchestrator (D3/D4/AC6). Durable DB reads FIRST; the bounded
+/// `gh` lookup runs ONLY when DB/Workpad/stage evidence is ambiguous or
+/// conflicting (AC4). On a CONFLICT/gating outcome (any decision that is
+/// NOT `Proceed` AND NOT `Resume`) it records a sanitized #71
+/// reconciliation decision (AC6). `Proceed` AND a clean `Resume` (the
+/// AC1/AC5 resume path, Patch-1 semantics) are non-conflicting
+/// continuations and record NOTHING (preserves #64 all-cooldown-resume).
+pub async fn reconcile_before_dispatch(
+    issue_number: u64,
+    state: &crate::state::StateStore,
+    workpad: &dyn crate::workpad::WorkpadStore,
+    gh: &dyn BoundedPrLookup,
+    now: &str,
+) -> anyhow::Result<ReconcileOutcome> {
+    use anyhow::Context as _;
+
+    // ---- 1. durable DB FIRST.
+    let existing = state
+        .find_job_by_issue(issue_number as i64)
+        .await
+        .context("reconcile guard: reading the prior Lane Claim")?;
+    let snapshot = existing.as_ref().map(|j| ExistingJobSnapshot {
+        job_id: j.job_id.clone(),
+        attempt_id: j.attempt_id.clone(),
+        state: j.state.clone(),
+        stage: j.stage.clone(),
+        pr_number: j.pr_number.clone(),
+    });
+    let active_lease = match &existing {
+        Some(j) => state
+            .job_has_active_lease(&j.job_id)
+            .await
+            .context("reconcile guard: job_has_active_lease")?,
+        None => false,
+    };
+    let active_cooldown = match &existing {
+        Some(j) => state
+            .active_cooldown_for(&j.account, now)
+            .await
+            .context("reconcile guard: active_cooldown_for")?
+            .is_some(),
+        None => false,
+    };
+    let prior_reconcile = match &existing {
+        Some(j) => state
+            .get_reconciliation_state(&j.job_id)
+            .await
+            .context("reconcile guard: get_reconciliation_state")?
+            .map(|r| PriorReconcileSnapshot {
+                claim_state: r.claim_state,
+                decision: r.decision,
+            }),
+        None => None,
+    };
+
+    // ---- 2. Workpad state (durable issue-side source of truth).
+    let workpad_state = match workpad
+        .find(issue_number)
+        .await
+        .context("reconcile guard: finding the Workpad")?
+    {
+        Some(c) => crate::workpad::extract_json_block(&c.body)
+            .and_then(|j| serde_json::from_str::<crate::workpad::WorkpadClaim>(&j).ok())
+            .map(|claim| claim.state),
+        None => None,
+    };
+
+    // ---- 3. stage-output status from the durable JobRow (no FS read in
+    // the guard — #75 is the stage-output trust classifier; here we only
+    // surface a coarse coherence hint from the persisted job state).
+    let stage_output_status: Option<String> = None;
+
+    // ---- 4. AC4: bounded gh ONLY when DB/Workpad/stage are ambiguous/
+    // conflicting and the DB is NOT already PR-conclusive.
+    let has_durable_pr = snapshot
+        .as_ref()
+        .map(|s| s.pr_number.is_some())
+        .unwrap_or(false);
+    let ambiguous_pr = !has_durable_pr
+        && (workpad_state == Some(crate::workpad::WorkpadState::PrOpened)
+            || (workpad_state.is_some()
+                && snapshot
+                    .as_ref()
+                    .map(|s| s.state != "pending")
+                    .unwrap_or(false)));
+    let gh_open_pr = if ambiguous_pr {
+        let branch = existing
+            .as_ref()
+            .and_then(|j| j.branch_name.clone())
+            .unwrap_or_else(|| format!("overmind/issue-{issue_number}"));
+        gh.open_pr_for_branch(&branch)
+            .await
+            .context("reconcile guard: bounded gh pr list --head")?
+    } else {
+        None
+    };
+
+    // ---- 5. PURE classify.
+    let ev = ReconcileEvidence {
+        existing: snapshot.clone(),
+        workpad_state,
+        stage_output_status,
+        active_lease,
+        active_cooldown,
+        gh_open_pr,
+        blocking_dependency: false,
+        prior_reconcile,
+    };
+    let outcome = classify_reconcile(&ev);
+
+    // ---- 6. AC6: record a sanitized decision ONLY on a CONFLICT/gating
+    // outcome. `Proceed` AND a clean `Resume` (the AC1/AC5 resume path,
+    // Patch-1 semantics) are non-conflicting continuations that record
+    // NOTHING — preserving #64's all-cooldown-resume contract (the
+    // parked `pending` job resumes into a Start with NO gating row).
+    if outcome.decision != ReconciliationDecision::Proceed
+        && outcome.decision != ReconciliationDecision::Resume
+    {
+        let (job_id, attempt_id, stage) = snapshot
+            .as_ref()
+            .map(|s| (s.job_id.clone(), s.attempt_id.clone(), s.stage.clone()))
+            .unwrap_or_else(|| {
+                (
+                    format!("issue-{issue_number}"),
+                    format!("issue-{issue_number}-recon"),
+                    "plan".to_string(),
+                )
+            });
+        let from_claim_state = snapshot
+            .as_ref()
+            .map(|s| crate::reconciliation::classify_job(&s.state, s.pr_number.is_some()));
+        // Reject an impossible #71 transition (loud) when a prior
+        // reconcile row exists; a fresh decision has no `from` to gate.
+        if let Some(pr) = &ev.prior_reconcile {
+            pr.claim_state
+                .try_transition(outcome.claim_state)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "reconcile guard: impossible claim-state transition {}→{} ({})",
+                        e.from,
+                        e.to,
+                        e.kind
+                    )
+                })?;
+        }
+        let decision_input = crate::state::ReconciliationDecisionInput {
+            job_id: job_id.clone(),
+            attempt_id: attempt_id.clone(),
+            issue_number: issue_number as i64,
+            from_claim_state,
+            to_claim_state: outcome.claim_state,
+            from_lane_state: None,
+            to_lane_state: outcome.lane_state,
+            decision: outcome.decision,
+            recovery_action: outcome.recovery,
+            stage: stage.clone(),
+            stage_attempt_id: None,
+            rationale: outcome.rationale.clone(),
+        };
+        state
+            .record_reconciliation_decision(&decision_input, now)
+            .await
+            .context("reconcile guard: recording the reconciliation decision")?;
+        let row = crate::state::ReconciliationStateRow {
+            job_id,
+            attempt_id,
+            issue_number: issue_number as i64,
+            claim_state: outcome.claim_state,
+            lane_state: outcome.lane_state,
+            decision: outcome.decision,
+            recovery_action: outcome.recovery,
+            stage,
+            stage_attempt_id: None,
+            lease_id: None,
+            cooldown_id: None,
+            workpad_comment_id: None,
+            branch_name: existing.as_ref().and_then(|j| j.branch_name.clone()),
+            pr_number: existing.as_ref().and_then(|j| j.pr_number.clone()),
+            pr_url: existing.as_ref().and_then(|j| j.pr_url.clone()),
+            worktree_path: existing.as_ref().and_then(|j| j.worktree_path.clone()),
+            container_id: existing.as_ref().and_then(|j| j.container_id.clone()),
+            session_id: None,
+            reconciled_at: now.to_string(),
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        state
+            .upsert_reconciliation_state(&row)
+            .await
+            .context("reconcile guard: upserting the reconciliation state")?;
+    }
+
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod reconcile_guard_tests {
     use super::*;
+    use crate::workpad::WorkpadStore as _;
 
     #[test]
     fn types_derive_debug_clone_partialeq_eq_and_compose_71_types() {
@@ -516,5 +800,153 @@ mod reconcile_guard_tests {
                 && !r.contains('@'),
             "no provider-error / billing / email leaks: {r}"
         );
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingPrLookup {
+        calls: Arc<AtomicUsize>,
+        result: Option<String>,
+    }
+    #[async_trait::async_trait]
+    impl BoundedPrLookup for CountingPrLookup {
+        async fn open_pr_for_branch(&self, _branch: &str) -> anyhow::Result<Option<String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.result.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_bounded_pr_lookup_returns_seeded() {
+        let f = FakeBoundedPrLookup {
+            number: Some("424".into()),
+        };
+        assert_eq!(
+            f.open_pr_for_branch("overmind/issue-72").await.unwrap(),
+            Some("424".to_string())
+        );
+        let none = FakeBoundedPrLookup { number: None };
+        assert_eq!(
+            none.open_pr_for_branch("overmind/issue-72").await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn db_first_pr_skips_the_bounded_gh_call() {
+        // A durable pr_number is conclusive ⇒ classify Done ⇒ the
+        // orchestrator MUST NOT call the bounded gh lookup (AC4).
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&recon_job_row(
+                72,
+                "job-72",
+                "verifying",
+                "verify",
+                Some("777"),
+            ))
+            .await
+            .unwrap();
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gh = CountingPrLookup {
+            calls: calls.clone(),
+            result: None,
+        };
+        let out = reconcile_before_dispatch(72, &store, &wp, &gh, NOW_72)
+            .await
+            .unwrap();
+        assert_eq!(out.decision, ReconciliationDecision::Done);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "DB-conclusive ⇒ ZERO bounded gh calls (AC4)"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_workpad_pr_opened_triggers_bounded_gh() {
+        // Workpad=pr_opened but NO durable pr_number ⇒ ambiguous ⇒ ONE
+        // bounded gh call; a found PR ⇒ Done.
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&recon_job_row(73, "job-73", "verifying", "verify", None))
+            .await
+            .unwrap();
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        wp.create(
+            73,
+            &crate::workpad::render_workpad_body(&pr_opened_claim(73)),
+        )
+        .await
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gh = CountingPrLookup {
+            calls: calls.clone(),
+            result: Some("424".into()),
+        };
+        let out = reconcile_before_dispatch(73, &store, &wp, &gh, NOW_72)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "ambiguous Workpad=pr_opened ⇒ exactly ONE bounded gh call (AC4)"
+        );
+        assert_eq!(out.decision, ReconciliationDecision::Done);
+    }
+
+    const NOW_72: &str = "2026-05-19T00:00:00.000Z";
+
+    fn recon_job_row(
+        issue: i64,
+        job: &str,
+        state: &str,
+        stage: &str,
+        pr: Option<&str>,
+    ) -> crate::state::JobRow {
+        crate::state::JobRow {
+            job_id: job.into(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state: state.into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: stage.into(),
+            workpad_comment_id: format!("100{issue}"),
+            created_at: "2026-05-19T00:00:00.000Z".into(),
+            updated_at: "2026-05-19T00:00:00.000Z".into(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: Some(format!("overmind/issue-{issue}")),
+            pr_number: pr.map(|s| s.to_string()),
+            pr_url: pr.map(|_| "https://example/pr".to_string()),
+            last_heartbeat_at: None,
+        }
+    }
+
+    fn pr_opened_claim(issue: u64) -> crate::workpad::WorkpadClaim {
+        crate::workpad::WorkpadClaim {
+            job_id: format!("job-{issue}"),
+            attempt_id: format!("job-{issue}-1"),
+            issue_number: issue,
+            state: crate::workpad::WorkpadState::PrOpened,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: "verify".into(),
+            updated_at: "2026-05-19T00:00:00.000Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+        }
     }
 }

@@ -659,6 +659,65 @@ impl StateStore {
         .context("spawn_blocking find_job_by_issue")?
     }
 
+    /// All non-terminal jobs (Phase 2c / Slice 3, #73). Terminal =
+    /// `done`/`failed`; everything else (incl. `pending`/`claimed`/
+    /// `planning`/`executing`/`verifying`/`reviewable`/`pr_opened`/
+    /// `blocked`) is non-terminal and recovery-relevant. A PURE read —
+    /// no write, no schema/migration change. Reuses the EXACT
+    /// `find_job_by_issue` SELECT list + row->JobRow mapping (one mapping
+    /// idiom in state.rs). Ordered by `issue_number ASC` for a
+    /// deterministic restart-recovery pass.
+    pub async fn list_non_terminal_jobs(&self) -> Result<Vec<JobRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<JobRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT job_id, attempt_id, issue_number, state, workflow_ref,
+                            workflow_hash, account, lane, stage, workpad_comment_id,
+                            created_at, updated_at,
+                            worktree_path, container_id, stage_output_path,
+                            branch_name, pr_number, pr_url, last_heartbeat_at
+                     FROM jobs
+                     WHERE state NOT IN ('done','failed')
+                     ORDER BY issue_number ASC",
+                )
+                .context("preparing list_non_terminal_jobs")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(JobRow {
+                        job_id: row.get(0)?,
+                        attempt_id: row.get(1)?,
+                        issue_number: row.get(2)?,
+                        state: row.get(3)?,
+                        workflow_ref: row.get(4)?,
+                        workflow_hash: row.get(5)?,
+                        account: row.get(6)?,
+                        lane: row.get(7)?,
+                        stage: row.get(8)?,
+                        workpad_comment_id: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                        worktree_path: row.get::<_, Option<String>>(12)?,
+                        container_id: row.get::<_, Option<String>>(13)?,
+                        stage_output_path: row.get::<_, Option<String>>(14)?,
+                        branch_name: row.get::<_, Option<String>>(15)?,
+                        pr_number: row.get::<_, Option<String>>(16)?,
+                        pr_url: row.get::<_, Option<String>>(17)?,
+                        last_heartbeat_at: row.get::<_, Option<String>>(18)?,
+                    })
+                })
+                .context("running list_non_terminal_jobs")?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.context("decoding non-terminal job row")?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("spawn_blocking list_non_terminal_jobs")?
+    }
+
     /// Advance a claimed job's `state`/`stage`/`updated_at`.
     pub async fn set_job_state(
         &self,
@@ -4494,5 +4553,89 @@ mod recon_tests {
             .unwrap();
         assert_eq!(rec.job_id, "job-f");
         assert_eq!(rec.claim_state, JobClaimState::Active);
+    }
+
+    fn nonterm_job(issue: i64, job: &str, state: &str, stage: &str) -> JobRow {
+        JobRow {
+            job_id: job.to_string(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state: state.to_string(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            account: "acct-seed".to_string(),
+            lane: "lane-0".to_string(),
+            stage: stage.to_string(),
+            workpad_comment_id: format!("100{issue}"),
+            created_at: "2026-05-19T00:00:00.000Z".to_string(),
+            updated_at: "2026-05-19T00:00:00.000Z".to_string(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: Some(format!("overmind/issue-{issue}")),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_non_terminal_jobs_excludes_done_and_failed_orders_by_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&nonterm_job(30, "job-30", "claimed", "plan"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(10, "job-10", "pending", "plan"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(20, "job-20", "pr_opened", "verify"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(40, "job-40", "done", "verify"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(50, "job-50", "failed", "execute"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(15, "job-15", "blocked", "plan"))
+            .await
+            .unwrap();
+
+        let rows = store.list_non_terminal_jobs().await.unwrap();
+        let issues: Vec<i64> = rows.iter().map(|r| r.issue_number).collect();
+        assert_eq!(issues, vec![10, 15, 20, 30]);
+        let j20 = rows.iter().find(|r| r.issue_number == 20).unwrap();
+        assert_eq!(j20.job_id, "job-20");
+        assert_eq!(j20.state, "pr_opened");
+        assert_eq!(j20.stage, "verify");
+        assert_eq!(j20.branch_name.as_deref(), Some("overmind/issue-20"));
+    }
+
+    #[tokio::test]
+    async fn list_non_terminal_jobs_empty_when_all_terminal_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        assert!(store.list_non_terminal_jobs().await.unwrap().is_empty());
+        store
+            .claim_job(&nonterm_job(1, "job-1", "done", "verify"))
+            .await
+            .unwrap();
+        store
+            .claim_job(&nonterm_job(2, "job-2", "failed", "execute"))
+            .await
+            .unwrap();
+        assert!(
+            store.list_non_terminal_jobs().await.unwrap().is_empty(),
+            "all-terminal => empty"
+        );
     }
 }

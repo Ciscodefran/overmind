@@ -86,6 +86,55 @@ pub fn classify_job(jobs_state: &str, has_pr: bool) -> JobClaimState {
     }
 }
 
+/// The reconciliation view of a lane's runtime liveness (AC3). ADDITIVE
+/// substrate consumed by Phase-2c worker/lane recovery (#72-#77); it
+/// does not change any Phase-2a/2b lane behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneState {
+    Running,
+    Pending,
+    Crashed,
+    Stuck,
+    Done,
+    Failed,
+    Retryable,
+    AttachNeeded,
+}
+
+impl LaneState {
+    /// The snake_case wire string (same as the serde representation).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LaneState::Running => "running",
+            LaneState::Pending => "pending",
+            LaneState::Crashed => "crashed",
+            LaneState::Stuck => "stuck",
+            LaneState::Done => "done",
+            LaneState::Failed => "failed",
+            LaneState::Retryable => "retryable",
+            LaneState::AttachNeeded => "attach_needed",
+        }
+    }
+}
+
+impl FromStr for LaneState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "running" => Ok(LaneState::Running),
+            "pending" => Ok(LaneState::Pending),
+            "crashed" => Ok(LaneState::Crashed),
+            "stuck" => Ok(LaneState::Stuck),
+            "done" => Ok(LaneState::Done),
+            "failed" => Ok(LaneState::Failed),
+            "retryable" => Ok(LaneState::Retryable),
+            "attach_needed" => Ok(LaneState::AttachNeeded),
+            other => Err(format!("unknown LaneState: {other:?}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +202,42 @@ mod tests {
             JobClaimState::Ambiguous
         );
         assert_eq!(classify_job("", false), JobClaimState::Ambiguous);
+    }
+
+    #[test]
+    fn lane_state_round_trips_as_snake_case() {
+        let all = [
+            (LaneState::Running, "running"),
+            (LaneState::Pending, "pending"),
+            (LaneState::Crashed, "crashed"),
+            (LaneState::Stuck, "stuck"),
+            (LaneState::Done, "done"),
+            (LaneState::Failed, "failed"),
+            (LaneState::Retryable, "retryable"),
+            (LaneState::AttachNeeded, "attach_needed"),
+        ];
+        for (v, s) in all {
+            assert_eq!(v.as_str(), s, "as_str for {v:?}");
+            assert_eq!(LaneState::from_str(s).unwrap(), v, "FromStr {s}");
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json, format!("\"{s}\""), "serde wire for {v:?}");
+            let back: LaneState = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, v, "serde round-trip {v:?}");
+        }
+    }
+
+    #[test]
+    fn lane_state_from_str_rejects_unknown() {
+        assert!(LaneState::from_str("nope").is_err());
+        assert!(LaneState::from_str("").is_err());
+        assert!(
+            LaneState::from_str("Running").is_err(),
+            "case-sensitive closed set"
+        );
+        assert!(
+            LaneState::from_str("attachneeded").is_err(),
+            "exact snake_case only"
+        );
     }
 
     #[test]

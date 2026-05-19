@@ -273,6 +273,21 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2c (#74): worker container & session interruption recovery
+    /// — run a lane-liveness recovery pass over every non-terminal job
+    /// BEFORE normal dispatch. Classifies worker-restart / stale-heartbeat
+    /// / container-exit / session-interruption / lost-lane into typed #71
+    /// LaneStates from DURABLE evidence; attempts same-worker grace-window
+    /// recovery ONLY when evidence is consistent + the lease is valid;
+    /// NEVER reuses an expired lease, starts a worker, or writes the
+    /// Workpad. Exit 0 clean, 2 on needs-attention OR bad config (codebase
+    /// config-class exit-2 convention), 1 on runtime/DB/slug infra error.
+    RecoverWorkers {
+        /// Prepared local repo (used to resolve the GitHub repo slug,
+        /// kept for parity with recover-restart; #74 does NO gh call).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2b (#64): operator op — disable an account (it becomes a
     /// HARD selection exclusion). Idempotent; appends an audit event.
     AccountDisable {
@@ -381,6 +396,9 @@ fn main() -> ExitCode {
         }
         Some(Commands::RecoverRestart { repo_path }) => {
             run_recover_restart(&cli.config, &repo_path)
+        }
+        Some(Commands::RecoverWorkers { repo_path }) => {
+            run_recover_workers(&cli.config, &repo_path)
         }
         Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
         Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
@@ -1231,6 +1249,31 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             );
             return ExitCode::from(1);
         }
+        // Phase 2c (#74): worker/lane interruption recovery runs
+        // immediately AFTER #73's master restart recovery and BEFORE
+        // normal dispatch (both recovery passes run before normal
+        // dispatch). It classifies worker-restart/stale-heartbeat/
+        // container-exit/session-interruption/lost-lane into typed #71
+        // LaneStates from DURABLE evidence and RECORDS a sanitized
+        // decision; it acquires NO lease, starts NO worker, touches NO
+        // FS/git/docker, writes NO Workpad. Like #73 it runs before
+        // EVERY `dispatch-once` BY DESIGN (continuous IDEMPOTENT
+        // self-heal — overmind has no daemon startup moment; a clean
+        // non-terminal set is a fast no-op). Fail-closed: a
+        // `recover_workers` INFRA error fails this whole round BEFORE any
+        // dispatch (no partial dispatch on a half-recovered DB).
+        let worker_recovery_now = overmind::protocol::now_rfc3339();
+        let worker_stale = cfg.heartbeat_settings().stale_threshold_seconds;
+        if let Err(e) =
+            overmind::worker_recovery::recover_workers(&state, worker_stale, &worker_recovery_now)
+                .await
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "dispatch-once: worker recovery pass failed: {e:#}"
+            );
+            return ExitCode::from(1);
+        }
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
         match overmind::dispatch::dispatch_once_reconciled(
@@ -1419,6 +1462,91 @@ fn run_recover_restart(config_path: &std::path::Path, repo_path: &std::path::Pat
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "recover-restart failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_recover_workers(config_path: &std::path::Path, repo_path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Resolve the repo slug only for parity with recover-restart's
+        // CLI shape (a slug failure is infra, exit 1). #74 does NO gh
+        // call — all evidence is durable DB.
+        let _repo = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w.slug().to_string(),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "recover-workers: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let stale = cfg.heartbeat_settings().stale_threshold_seconds;
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::worker_recovery::recover_workers(&state, stale, &now).await {
+            Ok(report) => {
+                let summary = format!(
+                    "recover-workers: total={} resumed_same_worker={} \
+                     requeued={} wait_retry={} attach_needed={} \
+                     terminal={} needs_attention={}",
+                    report.total,
+                    report.resumed_same_worker,
+                    report.requeued,
+                    report.wait_retry,
+                    report.attach_needed,
+                    report.terminal,
+                    report.needs_attention,
+                );
+                for l in &report.lanes {
+                    println!(
+                        "issue {} job {}: lane_state={} recovery={} \
+                         container_outcome={:?} {:?}->{} — {}",
+                        l.issue_number,
+                        l.job_id,
+                        l.lane_state.as_str(),
+                        l.recovery.as_str(),
+                        l.container_outcome,
+                        l.from_lane_state.map(|s| s.as_str()),
+                        l.to_lane_state.as_str(),
+                        l.rationale,
+                    );
+                }
+                if report.needs_attention > 0 {
+                    let _ = writeln!(io::stderr(), "{summary}");
+                    ExitCode::from(2)
+                } else {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "recover-workers failed: {e:#}");
                 ExitCode::from(1)
             }
         }

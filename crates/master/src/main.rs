@@ -239,6 +239,26 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2c (#72): diagnostic — run the reconciliation-first dispatch
+    /// guard for one issue (read durable evidence DB-first, classify, and
+    /// record a sanitized reconciliation decision on a conflict/gating
+    /// outcome). READ-ONLY of dispatch: it acquires NO lease, allocates
+    /// NO worker/lane, runs NO stage, and never writes/corrects the
+    /// GitHub Workpad. SEPARATE from the #51 claim-time duplicate-dispatch
+    /// guard. Exit 0 on a CONTINUE decision (`proceed` OR `resume` — the
+    /// AC1/AC5 resume path), 2 on a conflict/gating decision
+    /// (`blocked`/`pending_attach`/`failed`/`done`/`requeue`) OR a bad
+    /// config (the codebase-wide config-class exit-2 convention), 1 on a
+    /// runtime/DB/slug infra error.
+    ReconcileDispatch {
+        /// Issue number to reconcile-check.
+        #[arg(long)]
+        issue: u64,
+        /// Prepared local repo (used to resolve the GitHub repo slug for
+        /// the bounded duplicate-PR lookup on ambiguous evidence).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2b (#64): operator op — disable an account (it becomes a
     /// HARD selection exclusion). Idempotent; appends an audit event.
     AccountDisable {
@@ -342,6 +362,9 @@ fn main() -> ExitCode {
             run_select_account(&cli.config, issue, &stage)
         }
         Some(Commands::DispatchOnce { repo_path }) => run_dispatch_once(&cli.config, &repo_path),
+        Some(Commands::ReconcileDispatch { issue, repo_path }) => {
+            run_reconcile_dispatch(&cli.config, issue, &repo_path)
+        }
         Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
         Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
         Some(Commands::AccountResetHealth { account }) => {
@@ -1158,9 +1181,15 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
                 return ExitCode::from(1);
             }
         };
+        let workpad = overmind::workpad::GhWorkpadStore::for_repo(repo.clone());
+        let gh = overmind::reconcile_guard::GhBoundedPrLookup { repo: repo.clone() };
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
-        match overmind::dispatch::dispatch_once(&cfg, &state, &source, &now).await {
+        match overmind::dispatch::dispatch_once_reconciled(
+            &cfg, &state, &source, &workpad, &gh, &now,
+        )
+        .await
+        {
             Ok((plan, summary)) => {
                 println!(
                     "{}",
@@ -1170,6 +1199,89 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "dispatch-once failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_reconcile_dispatch(
+    config_path: &std::path::Path,
+    issue: u64,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Resolve the repo slug for the bounded duplicate-PR lookup (used
+        // ONLY on ambiguous evidence — AC4). A slug-resolution failure is
+        // infra (exit 1), mirroring dispatch-once.
+        let repo = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w.slug().to_string(),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "reconcile-dispatch: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let workpad = overmind::workpad::GhWorkpadStore::for_repo(repo.clone());
+        let gh = overmind::reconcile_guard::GhBoundedPrLookup { repo };
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::reconcile_guard::reconcile_before_dispatch(
+            issue, &state, &workpad, &gh, &now,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let line = format!(
+                    "issue {issue}: decision={} recovery={} claim_state={} lane_state={} — {}",
+                    outcome.decision.as_str(),
+                    outcome.recovery.as_str(),
+                    outcome.claim_state.as_str(),
+                    outcome.lane_state.as_str(),
+                    outcome.rationale
+                );
+                // Patch-1 semantics: `Proceed` OR `Resume` is a CONTINUE
+                // (the AC1/AC5 resume path) ⇒ exit 0; every conflict/
+                // gating decision ⇒ exit 2.
+                if matches!(
+                    outcome.decision,
+                    overmind::reconciliation::ReconciliationDecision::Proceed
+                        | overmind::reconciliation::ReconciliationDecision::Resume
+                ) {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                } else {
+                    let _ = writeln!(io::stderr(), "{line}");
+                    ExitCode::from(2)
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "reconcile-dispatch failed: {e:#}");
                 ExitCode::from(1)
             }
         }

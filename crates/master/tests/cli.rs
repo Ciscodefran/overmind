@@ -1718,3 +1718,184 @@ fn account_reset_health_exits_0() {
     let s = String::from_utf8(out.stdout).unwrap();
     assert!(s.contains("reset-health"), "stdout: {s:?}");
 }
+
+// ===== Issue 72 Task 6: reconcile-dispatch CLI exit-code tests =====
+
+/// Install a fake `gh` first on PATH: `repo view` → a slug, `pr list` →
+/// `[]`, anything else → exit 0. Returns (shim_bin_dir, repo_dir).
+/// Mirrors crates/master/tests/cli.rs:1538-1564 (proven in the
+/// dispatch-once CLI test).
+fn install_fake_gh(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let gh_path = bin_dir.join("gh");
+    std::fs::write(
+        &gh_path,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
+  echo "Ciscodefran/overmind"; exit 0
+fi
+if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then
+  echo '[]'; exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perm = std::fs::metadata(&gh_path).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(&gh_path, perm).unwrap();
+    }
+    let repo_dir = dir.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    (bin_dir, repo_dir)
+}
+
+#[test]
+fn reconcile_dispatch_infra_error_on_missing_db_exits_1() {
+    // DB open error (parent path is a file, so create_dir_all fails) ⇒
+    // infra error ⇒ exit 1 (mirrors select-account / dispatch-once
+    // infra-failure convention). The DB error fires BEFORE
+    // GhWorkpadStore::from_repo_path is ever reached (no fake gh needed).
+    let tmp = tempfile::tempdir().unwrap();
+    // Create a FILE at "nope" so that StateStore::open's create_dir_all
+    // fails with EEXIST (the path exists as a file, not a directory).
+    std::fs::write(tmp.path().join("nope"), b"not-a-dir").unwrap();
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}/nope/state.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            tmp.path().display()
+        ),
+    )
+    .unwrap();
+    // No fake gh needed: the DB-open infra error fires (exit 1)
+    // BEFORE GhWorkpadStore::from_repo_path is ever reached.
+    let out = std::process::Command::new(bin())
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "reconcile-dispatch",
+            "--issue",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "DB open error ⇒ infra exit 1");
+}
+
+#[test]
+fn reconcile_dispatch_clean_issue_exits_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    // Pre-create + migrate the DB so it is a clean store with no jobs
+    // (open() runs migrations); a never-claimed issue ⇒ Proceed ⇒ exit 0.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        overmind::state::StateStore::open(&url).await.unwrap();
+    });
+    // Patch 4: fake `gh` (repo view → slug, pr list → []) first on PATH
+    // so GhWorkpadStore::from_repo_path succeeds in a remote-less tmp.
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "reconcile-dispatch",
+            "--issue",
+            "12345",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "clean issue ⇒ Proceed ⇒ exit 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("proceed"), "prints the decision: {stdout}");
+}
+
+#[test]
+fn reconcile_dispatch_gated_issue_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    // Seed an `executing` prior job for issue 999 ⇒ Blocked ⇒ exit 2.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        let store = overmind::state::StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&overmind::state::JobRow {
+                job_id: "job-999".into(),
+                attempt_id: "job-999-1".into(),
+                issue_number: 999,
+                state: "executing".into(),
+                workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+                workflow_hash: "deadbeef".into(),
+                account: "acct-seed".into(),
+                lane: "lane-0".into(),
+                stage: "execute".into(),
+                workpad_comment_id: "1009".into(),
+                created_at: "2026-05-19T00:00:00.000Z".into(),
+                updated_at: "2026-05-19T00:00:00.000Z".into(),
+                worktree_path: None,
+                container_id: None,
+                stage_output_path: None,
+                branch_name: Some("overmind/issue-999".into()),
+                pr_number: None,
+                pr_url: None,
+                last_heartbeat_at: None,
+            })
+            .await
+            .unwrap();
+    });
+    // Patch 4: fake `gh` (repo view → slug, pr list → []) first on PATH
+    // so GhWorkpadStore::from_repo_path succeeds in a remote-less tmp.
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "reconcile-dispatch",
+            "--issue",
+            "999",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "gated decision ⇒ exit 2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("blocked"),
+        "prints the gating decision: {stderr}"
+    );
+}

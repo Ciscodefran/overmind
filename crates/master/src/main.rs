@@ -1210,6 +1210,16 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
         // the already-built `state`/`workpad`/`gh` bindings (all are
         // borrowed, not moved, at this point — `source` moves `repo`
         // only below).
+        //
+        // NB: dispatch is CLI/scheduler-invoked (overmind has no
+        // persistent daemon dispatch-loop), so there is no single
+        // "startup moment" — this recovery pass runs before EVERY
+        // `dispatch-once` BY DESIGN (continuous self-heal, not a
+        // one-shot restart hook). That is safe and cheap because the
+        // pass is IDEMPOTENT: with nothing to recover it is a fast
+        // no-op (mostly `LeaveAsIs`/`AlreadyRecovered`, zero writes),
+        // and the bounded `gh` lookup inside #72 is ambiguity-gated so
+        // a clean non-terminal set stays DB-only.
         let recovery_now = overmind::protocol::now_rfc3339();
         if let Err(e) =
             overmind::restart_recovery::recover_on_restart(&state, &workpad, &gh, &recovery_now)

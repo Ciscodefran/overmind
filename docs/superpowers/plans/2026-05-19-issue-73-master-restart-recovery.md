@@ -2114,33 +2114,40 @@ fn run_recover_restart(
 **Step 6.5 — Implementation: the D6 "before normal dispatch" call site.** In `run_dispatch_once` (main.rs:1148-1206), inside `rt.block_on(async move { … })`, AFTER the `let gh = overmind::reconcile_guard::GhBoundedPrLookup { repo: repo.clone() };` line (main.rs:1185) and BEFORE `let source = overmind::dispatch::GhReadyCandidateSource { repo };` (main.rs:1186), insert the additive pass call:
 
 ```rust
-        // #73: master restart recovery runs BEFORE normal dispatch — a
-        // reconciliation pass over every non-terminal job that APPLIES
-        // the safe durable next state (the APPLY delta over #72's
-        // decide+gate). It acquires NO lease and starts NO worker; the
-        // actual re-dispatch stays with the #72-guarded path below.
-        // A recovery infra error fails this round (exit 1) BEFORE any
-        // dispatch — fail-closed, never dispatch over an unrecovered DB.
+        // Phase 2c (#73): master restart recovery runs BEFORE normal
+        // dispatch — a reconciliation pass over every non-terminal job
+        // that APPLIES the safe durable next state (nudges resumable
+        // rows back to `pending` for the existing #72-guarded dispatch
+        // path below). It acquires NO lease and starts NO worker. It is
+        // fail-closed: an infra error fails this whole round BEFORE any
+        // dispatch (no partial dispatch on a half-recovered DB). Reuses
+        // the already-built `state`/`workpad`/`gh` bindings (all are
+        // borrowed, not moved, at this point — `source` moves `repo`
+        // only below).
+        //
+        // NB: dispatch is CLI/scheduler-invoked (overmind has no
+        // persistent daemon dispatch-loop), so there is no single
+        // "startup moment" — this recovery pass runs before EVERY
+        // `dispatch-once` BY DESIGN (continuous self-heal, not a
+        // one-shot restart hook). That is safe and cheap because the
+        // pass is IDEMPOTENT: with nothing to recover it is a fast
+        // no-op (mostly `LeaveAsIs`/`AlreadyRecovered`, zero writes),
+        // and the bounded `gh` lookup inside #72 is ambiguity-gated so
+        // a clean non-terminal set stays DB-only.
+        let recovery_now = overmind::protocol::now_rfc3339();
+        if let Err(e) =
+            overmind::restart_recovery::recover_on_restart(&state, &workpad, &gh, &recovery_now)
+                .await
         {
-            let recovery_now = overmind::protocol::now_rfc3339();
-            if let Err(e) = overmind::restart_recovery::recover_on_restart(
-                &state,
-                &workpad,
-                &gh,
-                &recovery_now,
-            )
-            .await
-            {
-                let _ = writeln!(
-                    io::stderr(),
-                    "dispatch-once: restart recovery pass failed: {e:#}"
-                );
-                return ExitCode::from(1);
-            }
+            let _ = writeln!(
+                io::stderr(),
+                "dispatch-once: restart recovery pass failed: {e:#}"
+            );
+            return ExitCode::from(1);
         }
 ```
 
-This is the minimal additive wiring: `state`, `workpad`, `gh` are already constructed by `run_dispatch_once` for `dispatch_once_reconciled`; the pass reuses them and runs once before `dispatch_once_reconciled`. `dispatch.rs::dispatch_once_reconciled` and `dispatch.rs::dispatch_once` stay byte-unchanged; `daemon.rs` stays byte-unchanged (it has no dispatch loop — dispatch is CLI-driven).
+This is the minimal additive wiring: `state`, `workpad`, `gh` are already constructed by `run_dispatch_once` for `dispatch_once_reconciled`; the pass reuses them and runs before `dispatch_once_reconciled` on EVERY `dispatch-once` invocation (the CLI/scheduler model has no persistent startup moment — this is a continuous, idempotent self-heal pass, a fast no-op when there is nothing to recover, NOT a one-shot restart hook; the every-tick framing is by-design and was reviewed as a known characteristic, not a defect — a durable-state throttle was deliberately declined since it could skip recovery exactly when a crash needs it). `dispatch.rs::dispatch_once_reconciled` and `dispatch.rs::dispatch_once` stay byte-unchanged; `daemon.rs` stays byte-unchanged (it has no dispatch loop — dispatch is CLI-driven).
 
 **Step 6.6 — Run green + lint.**
 ```bash

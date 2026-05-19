@@ -247,8 +247,9 @@ enum Commands {
     /// GitHub Workpad. SEPARATE from the #51 claim-time duplicate-dispatch
     /// guard. Exit 0 on a CONTINUE decision (`proceed` OR `resume` — the
     /// AC1/AC5 resume path), 2 on a conflict/gating decision
-    /// (`blocked`/`pending_attach`/`failed`/`done`/`requeue`), 1 on infra
-    /// error.
+    /// (`blocked`/`pending_attach`/`failed`/`done`/`requeue`) OR a bad
+    /// config (the codebase-wide config-class exit-2 convention), 1 on a
+    /// runtime/DB/slug infra error.
     ReconcileDispatch {
         /// Issue number to reconcile-check.
         #[arg(long)]

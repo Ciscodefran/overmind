@@ -35,7 +35,7 @@ pub struct ReconcileOutcome {
 
 **D5 — Pure precedence (fail-closed; AC2/AC3). First match wins:**
 1. `existing == None` AND no Workpad/PR/stage conflict (no `gh_open_pr`, no `workpad_state`, no `stage_output_status`, no `blocking_dependency`, no `active_lease`, no `prior_reconcile`) → `Proceed` (recovery=`None`) — clean new dispatch.
-2. duplicate-PR evidence (`existing.pr_number.is_some()` OR `workpad_state == Some(PrOpened)` OR `gh_open_pr == Some(_)`) → `Done` (recovery=`None`) — duplicate-PR prevention; never re-dispatch.
+2. duplicate-PR evidence (`existing.pr_number.is_some()` OR `cs == JobClaimState::PrOpened` [i.e. `existing.state == "pr_opened"` via the same #71 `classify_job` map `claim_state_for` uses — closes the fail-closed gap where a `pr_opened` row with NO durable `pr_number` from a crash between the non-atomic `set_job_runtime`/`set_job_state` writes would otherwise fall to the D5.8 residual `Proceed`] OR `workpad_state == Some(PrOpened)` OR `gh_open_pr == Some(_)`) → `Done` (recovery=`None`) — duplicate-PR prevention; never re-dispatch.
 3. active job (`existing.state` ∈ {`claimed`,`planning`,`executing`,`verifying`,`reviewable`}) OR `active_lease` → `Blocked` (recovery=`WaitRetry`) — duplicate-run prevention BEFORE lease/worker alloc.
 4. unresolved blocking dependency (`blocking_dependency`) OR `existing.state == "blocked"` → `Blocked` (recovery=`AttachManually`).
 5. Workpad ∈ {`Pending`} or `existing.state == "pending"` with consistent evidence and NO active lease/PR → `Resume` (recovery=`ResumeSameWorker`) — AC1 "resuming pending jobs". This is a LEGITIMATE NON-CONFLICTING CONTINUATION (the AC1/AC5 resume path), NOT a conflict: like `Proceed`, a `Resume` decision CONTINUES to lease acquisition + worker/lane allocation in the D7 wiring (it preserves #64's documented all-cooldown-resume contract — the parked `pending` job resumes into a Start). The fail-closed invariant gates ONLY conflicts (duplicate-run / duplicate-PR / cross-source); `Resume` is explicitly NOT among them.
@@ -307,6 +307,24 @@ Append these tests inside `mod reconcile_guard_tests` (after the Task-1 test):
     }
 
     #[test]
+    fn d5_2_pr_opened_state_without_durable_pr_is_done_not_proceed() {
+        // FAIL-CLOSED: a `jobs.state=="pr_opened"` row with NO durable
+        // pr_number, no Workpad, no gh hit (e.g. a crash between the
+        // non-atomic set_job_runtime / set_job_state writes) must be
+        // Done (duplicate-PR prevention) — NEVER the D5.8 residual
+        // Proceed (which would re-dispatch a duplicate PR). Ties to the
+        // same #71 classify_job PrOpened map claim_state_for uses.
+        let mut ev = ev_empty();
+        ev.existing = Some(job("pr_opened", None));
+        let o = classify_reconcile(&ev);
+        assert_eq!(o.decision, ReconciliationDecision::Done);
+        assert_eq!(o.recovery, RecoveryAction::None);
+        assert_eq!(o.claim_state, JobClaimState::PrOpened);
+        assert_eq!(o.lane_state, LaneState::Done);
+        assert!(o.rationale.contains("job_pr_opened=true"));
+    }
+
+    #[test]
     fn d5_3_active_job_or_lease_is_blocked_wait_retry() {
         for st in ["claimed", "planning", "executing", "verifying", "reviewable"] {
             let mut ev = ev_empty();
@@ -521,7 +539,14 @@ pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome {
     }
 
     // -- D5.2: duplicate-PR prevention (DB-first then Workpad then gh).
+    // `cs == PrOpened` ties this fail-closed to the SAME #71 `classify_job`
+    // map `claim_state_for` already uses: a `jobs.state=="pr_opened"` row
+    // with NO durable `pr_number` (e.g. a crash between the non-atomic
+    // `set_job_runtime` and `set_job_state("pr_opened")` writes) must NOT
+    // fall through to the D5.8 residual `Proceed` and re-dispatch a PR.
+    let job_pr_opened = matches!(cs, JobClaimState::PrOpened);
     if has_durable_pr
+        || job_pr_opened
         || ev.workpad_state == Some(crate::workpad::WorkpadState::PrOpened)
         || ev.gh_open_pr.is_some()
     {
@@ -532,7 +557,8 @@ pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome {
             lane_state: LaneState::Done,
             rationale: format!(
                 "done: duplicate-PR prevention (durable_pr={has_durable_pr} \
-                 workpad_pr_opened={} gh_open_pr={}); job={job_id}; not re-dispatching",
+                 job_pr_opened={job_pr_opened} workpad_pr_opened={} gh_open_pr={}); \
+                 job={job_id}; not re-dispatching",
                 ev.workpad_state == Some(crate::workpad::WorkpadState::PrOpened),
                 ev.gh_open_pr.is_some()
             ),

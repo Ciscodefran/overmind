@@ -1537,19 +1537,25 @@ async fn dispatch_once_duplicate_pr_db_first_no_lease() {
 
 /// AC7-4: parked-`pending` job RESUMES through the gate (Patch 1 + Patch
 /// 3 semantics). This case REACHES the #72 gate's `Resume` continuation
-/// path. It mirrors the EXACT #64 all-cooldown setup
-/// (`all_cooldown_lifecycle.rs` ~lines 426-483): claim issue 940, run a
-/// FIRST `dispatch_once_reconciled` round with the ONLY account cooled
-/// so `dispatch_once` itself records the `all_cooldown` selection and
-/// parks the job `pending` (zero leases). Then clear the cooldown and
-/// run a SECOND round: the parked `pending` job (consistent evidence, no
-/// lease, no PR, no observable Workpad disagreement) classifies `Resume`
+/// path.
+///
+/// EXECUTION DEVIATION (plan==code sync): the plan assumed round-1
+/// `dispatch_once_reconciled` would park the job `pending` via bare
+/// `dispatch_once`; however bare `dispatch_once` does NOT do this (that
+/// is `dispatch_once_with_pending`). The test instead pre-seeds the
+/// parked state directly: `claim_job` sets the job `executing`, then
+/// `record_selection{outcome_kind="all_cooldown"}` records the durable
+/// all-cooldown evidence, then `set_job_state("pending")` transitions it
+/// — reproducing the `parked_all_cooldown=true` Tier-A condition that
+/// `dispatch_once_with_pending` would leave behind. Then a single
+/// `dispatch_once_reconciled` call classifies `Resume` and continues.
+/// Assertion intent unchanged (Resume → Start, no `AmbiguousReconcile`,
+/// 0 reconciliation_decisions rows).
 /// — a LEGITIMATE NON-CONFLICTING CONTINUATION (the AC1/AC5 resume path)
 /// — so it CONTINUES to lease acquisition and is STARTED, and NO gating
 /// reconciliation decision row is recorded for a clean Resume. (This is
-/// exactly the #64 `dispatch_resumes_older_pending_before_newer_ready_
-/// after_clear` contract the Proceed-or-Resume-continues rule must keep
-/// passing.)
+/// the Proceed-or-Resume-continues rule that keeps #64's all-cooldown-
+/// resume contract passing.)
 #[tokio::test]
 async fn dispatch_once_parked_pending_resumes_through_gate() {
     let (dir, url) = tmp_url();
@@ -1995,9 +2001,22 @@ Append these tests (using `Command::new(bin())` and, for the clean/gated cases, 
 ```rust
 #[test]
 fn reconcile_dispatch_infra_error_on_missing_db_exits_1() {
-    // No state DB at the configured path ⇒ infra error ⇒ exit 1
-    // (mirrors select-account / dispatch-once infra-failure convention).
+    // DB open error (parent path is a file, so create_dir_all fails) ⇒
+    // infra error ⇒ exit 1 (mirrors select-account / dispatch-once
+    // infra-failure convention). The DB error fires BEFORE
+    // GhWorkpadStore::from_repo_path is ever reached (no fake gh needed).
+    //
+    // EXECUTION DEVIATION (plan==code sync): the plan used
+    // `sqlite://{tmp}/nope/state.db` with no file at `nope`, assuming
+    // that would fail. It does NOT: `StateStore::open` calls
+    // `create_dir_all` which would silently create the directory. The
+    // test instead pre-creates a FILE at `nope` so that `create_dir_all`
+    // fails with ENOTDIR (the path exists as a file, not a directory),
+    // which triggers the infra-error exit 1 before slug resolution.
     let tmp = tempfile::tempdir().unwrap();
+    // Create a FILE at "nope" so that StateStore::open's create_dir_all
+    // fails with EEXIST (the path exists as a file, not a directory).
+    std::fs::write(tmp.path().join("nope"), b"not-a-dir").unwrap();
     let cfg = tmp.path().join("cfg.yaml");
     std::fs::write(
         &cfg,
@@ -2007,13 +2026,13 @@ fn reconcile_dispatch_infra_error_on_missing_db_exits_1() {
         ),
     )
     .unwrap();
-    // No fake gh needed: the missing-DB infra error fires (exit 1)
+    // No fake gh needed: the DB-open infra error fires (exit 1)
     // BEFORE GhWorkpadStore::from_repo_path is ever reached.
     let out = std::process::Command::new(bin())
         .args(["--config", cfg.to_str().unwrap(), "reconcile-dispatch", "--issue", "1"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1), "missing DB ⇒ infra exit 1");
+    assert_eq!(out.status.code(), Some(1), "DB open error ⇒ infra exit 1");
 }
 
 #[test]

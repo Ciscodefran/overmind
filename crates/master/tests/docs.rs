@@ -60,3 +60,41 @@ fn context_defines_master_restart_recovery_after_dispatch_guard() {
         );
     }
 }
+
+#[test]
+fn context_defines_worker_session_recovery_after_master_restart_recovery() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let restart = s
+        .find("**Master Restart Recovery**:")
+        .expect("the #73 term must exist");
+    let worker = s
+        .find("**Worker Session Recovery**:")
+        .expect("the #74 term must exist");
+    let liveness = s
+        .find("**Workpad Liveness Exposure**:")
+        .expect("the next term must exist");
+    assert!(
+        restart < worker && worker < liveness,
+        "Worker Session Recovery must sit AFTER the #73 term and BEFORE \
+         Workpad Liveness Exposure (restart={restart} worker={worker} \
+         liveness={liveness})"
+    );
+    let body = &s[worker..liveness];
+    for needle in [
+        "#74",
+        "classify_lane_recovery",
+        "active_lease_for_job",
+        "LaneState",
+        "ResumeSameWorker",
+        "no magical recovery",
+        "fail-closed",
+        "#75",
+        "#76",
+    ] {
+        assert!(
+            body.contains(needle),
+            "the #74 term body must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

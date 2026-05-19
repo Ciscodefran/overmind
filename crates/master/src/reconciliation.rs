@@ -135,6 +135,98 @@ impl FromStr for LaneState {
     }
 }
 
+/// The durable reconciliation decision for a job (AC1). Recorded in
+/// `reconciliation_state.decision` / `reconciliation_decisions.decision`
+/// and consumed by Phase-2c (#72-#77); #71 only defines + persists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationDecision {
+    Proceed,
+    Resume,
+    Requeue,
+    PendingAttach,
+    Blocked,
+    Failed,
+    Done,
+}
+
+impl ReconciliationDecision {
+    /// The snake_case wire string (same as the serde representation).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReconciliationDecision::Proceed => "proceed",
+            ReconciliationDecision::Resume => "resume",
+            ReconciliationDecision::Requeue => "requeue",
+            ReconciliationDecision::PendingAttach => "pending_attach",
+            ReconciliationDecision::Blocked => "blocked",
+            ReconciliationDecision::Failed => "failed",
+            ReconciliationDecision::Done => "done",
+        }
+    }
+}
+
+impl FromStr for ReconciliationDecision {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "proceed" => Ok(ReconciliationDecision::Proceed),
+            "resume" => Ok(ReconciliationDecision::Resume),
+            "requeue" => Ok(ReconciliationDecision::Requeue),
+            "pending_attach" => Ok(ReconciliationDecision::PendingAttach),
+            "blocked" => Ok(ReconciliationDecision::Blocked),
+            "failed" => Ok(ReconciliationDecision::Failed),
+            "done" => Ok(ReconciliationDecision::Done),
+            other => Err(format!("unknown ReconciliationDecision: {other:?}")),
+        }
+    }
+}
+
+/// The durable recovery action a reconciliation decision selects (AC1).
+/// Recorded in `reconciliation_state.recovery_action` and consumed by
+/// Phase-2c worker/lane recovery (#72-#77); #71 only defines + persists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    None,
+    WaitRetry,
+    ResumeSameWorker,
+    Requeue,
+    AttachManually,
+    Cancel,
+    MarkFailed,
+}
+
+impl RecoveryAction {
+    /// The snake_case wire string (same as the serde representation).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RecoveryAction::None => "none",
+            RecoveryAction::WaitRetry => "wait_retry",
+            RecoveryAction::ResumeSameWorker => "resume_same_worker",
+            RecoveryAction::Requeue => "requeue",
+            RecoveryAction::AttachManually => "attach_manually",
+            RecoveryAction::Cancel => "cancel",
+            RecoveryAction::MarkFailed => "mark_failed",
+        }
+    }
+}
+
+impl FromStr for RecoveryAction {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "none" => Ok(RecoveryAction::None),
+            "wait_retry" => Ok(RecoveryAction::WaitRetry),
+            "resume_same_worker" => Ok(RecoveryAction::ResumeSameWorker),
+            "requeue" => Ok(RecoveryAction::Requeue),
+            "attach_manually" => Ok(RecoveryAction::AttachManually),
+            "cancel" => Ok(RecoveryAction::Cancel),
+            "mark_failed" => Ok(RecoveryAction::MarkFailed),
+            other => Err(format!("unknown RecoveryAction: {other:?}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +330,58 @@ mod tests {
             LaneState::from_str("attachneeded").is_err(),
             "exact snake_case only"
         );
+    }
+
+    #[test]
+    fn reconciliation_decision_round_trips_as_snake_case() {
+        let all = [
+            (ReconciliationDecision::Proceed, "proceed"),
+            (ReconciliationDecision::Resume, "resume"),
+            (ReconciliationDecision::Requeue, "requeue"),
+            (ReconciliationDecision::PendingAttach, "pending_attach"),
+            (ReconciliationDecision::Blocked, "blocked"),
+            (ReconciliationDecision::Failed, "failed"),
+            (ReconciliationDecision::Done, "done"),
+        ];
+        for (v, s) in all {
+            assert_eq!(v.as_str(), s, "as_str for {v:?}");
+            assert_eq!(
+                ReconciliationDecision::from_str(s).unwrap(),
+                v,
+                "FromStr {s}"
+            );
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json, format!("\"{s}\""), "serde wire for {v:?}");
+            let back: ReconciliationDecision = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, v, "serde round-trip {v:?}");
+        }
+        assert!(ReconciliationDecision::from_str("nope").is_err());
+        assert!(ReconciliationDecision::from_str("").is_err());
+        assert!(ReconciliationDecision::from_str("Proceed").is_err());
+    }
+
+    #[test]
+    fn recovery_action_round_trips_as_snake_case() {
+        let all = [
+            (RecoveryAction::None, "none"),
+            (RecoveryAction::WaitRetry, "wait_retry"),
+            (RecoveryAction::ResumeSameWorker, "resume_same_worker"),
+            (RecoveryAction::Requeue, "requeue"),
+            (RecoveryAction::AttachManually, "attach_manually"),
+            (RecoveryAction::Cancel, "cancel"),
+            (RecoveryAction::MarkFailed, "mark_failed"),
+        ];
+        for (v, s) in all {
+            assert_eq!(v.as_str(), s, "as_str for {v:?}");
+            assert_eq!(RecoveryAction::from_str(s).unwrap(), v, "FromStr {s}");
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(json, format!("\"{s}\""), "serde wire for {v:?}");
+            let back: RecoveryAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, v, "serde round-trip {v:?}");
+        }
+        assert!(RecoveryAction::from_str("nope").is_err());
+        assert!(RecoveryAction::from_str("").is_err());
+        assert!(RecoveryAction::from_str("None").is_err());
     }
 
     #[test]

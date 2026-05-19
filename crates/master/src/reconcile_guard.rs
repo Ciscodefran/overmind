@@ -742,6 +742,7 @@ mod reconcile_guard_tests {
     }
 
     #[test]
+    #[allow(clippy::type_complexity)]
     fn invariant_never_proceed_with_any_conflict_evidence() {
         // Fail-closed: any single conflict signal must NOT yield Proceed.
         let conflicts: Vec<Box<dyn Fn(&mut ReconcileEvidence)>> = vec![
@@ -946,5 +947,289 @@ mod reconcile_guard_tests {
             last_heartbeat_at: None,
             blocked: None,
         }
+    }
+
+    // ---- Task 4: persistence + try_transition rejection coverage --------
+
+    /// AC6 persistence: a non-(Proceed|Resume) outcome must write exactly
+    /// ONE `reconciliation_decisions` row and ONE `reconciliation_state`
+    /// row, both with correct fields and a sanitized rationale.
+    #[tokio::test]
+    async fn non_proceed_records_decision_and_state_rows_ac6() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        // executing job, no PR ⇒ Blocked/WaitRetry (non-Proceed).
+        store
+            .claim_job(&recon_job_row(80, "job-80", "executing", "execute", None))
+            .await
+            .unwrap();
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let out = reconcile_before_dispatch(80, &store, &wp, &gh, NOW_72)
+            .await
+            .unwrap();
+        assert_eq!(out.decision, ReconciliationDecision::Blocked);
+
+        // AC6: a decision-log row AND a reconciliation_state row exist,
+        // both carrying the sanitized rationale (operator-safe only).
+        let db = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let dcount: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reconciliation_decisions WHERE job_id='job-80'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dcount, 1, "one decision-log row recorded");
+        let scount: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reconciliation_state WHERE job_id='job-80'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scount, 1, "one reconciliation_state row upserted");
+        let rationale: String = conn
+            .query_row(
+                "SELECT rationale FROM reconciliation_decisions WHERE job_id='job-80'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(rationale.contains("blocked"), "decision token: {rationale}");
+        assert!(
+            !rationale.contains("acct-seed"),
+            "no raw account id leaks into the durable rationale: {rationale}"
+        );
+
+        // Also verify via the StateStore reader API (not just raw rusqlite)
+        // so a silent schema failure in record_reconciliation_decision /
+        // upsert_reconciliation_state would be caught.
+        let decisions = store.list_reconciliation_decisions("job-80").await.unwrap();
+        assert_eq!(
+            decisions.len(),
+            1,
+            "list_reconciliation_decisions returns 1 row"
+        );
+        let d = &decisions[0];
+        assert_eq!(d.decision, ReconciliationDecision::Blocked);
+        assert_eq!(d.recovery_action, RecoveryAction::WaitRetry);
+        assert!(
+            d.rationale.contains("blocked"),
+            "decision row rationale carries decision token: {}",
+            d.rationale
+        );
+        assert!(
+            !d.rationale.contains("acct-seed"),
+            "decision row rationale must not leak account id: {}",
+            d.rationale
+        );
+        assert_eq!(d.to_claim_state, JobClaimState::Active);
+
+        let state_row = store
+            .get_reconciliation_state("job-80")
+            .await
+            .unwrap()
+            .expect("reconciliation_state row must be Some after non-Proceed");
+        assert_eq!(state_row.decision, ReconciliationDecision::Blocked);
+        assert_eq!(state_row.recovery_action, RecoveryAction::WaitRetry);
+        assert_eq!(state_row.claim_state, JobClaimState::Active);
+        assert_eq!(state_row.lane_state, LaneState::Running);
+    }
+
+    /// Proceed records NOTHING: a clean issue with no prior evidence must
+    /// write ZERO reconciliation rows.
+    #[tokio::test]
+    async fn proceed_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        // Never-claimed issue, no Workpad ⇒ Proceed ⇒ NO recorded rows.
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let out = reconcile_before_dispatch(81, &store, &wp, &gh, NOW_72)
+            .await
+            .unwrap();
+        assert_eq!(out.decision, ReconciliationDecision::Proceed);
+
+        let db = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let dcount: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reconciliation_decisions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let scount: i64 = conn
+            .query_row("SELECT COUNT(*) FROM reconciliation_state", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(dcount, 0, "Proceed records NO decision-log row");
+        assert_eq!(scount, 0, "Proceed upserts NO reconciliation_state row");
+
+        // Also verify via the StateStore reader API.
+        let decisions = store.list_reconciliation_decisions("job-81").await.unwrap();
+        assert_eq!(
+            decisions.len(),
+            0,
+            "list_reconciliation_decisions must be empty for Proceed"
+        );
+        assert!(
+            store
+                .get_reconciliation_state("job-81")
+                .await
+                .unwrap()
+                .is_none(),
+            "get_reconciliation_state must be None for Proceed"
+        );
+    }
+
+    /// Resume (AC1/AC5 resume path) records NOTHING — it is a legitimate
+    /// non-conflicting continuation, not a gating/conflict outcome.
+    #[tokio::test]
+    async fn resume_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        // pending job with consistent Workpad=Pending and stage=pending
+        // ⇒ D5.5 Resume ⇒ NO recorded rows.
+        store
+            .claim_job(&recon_job_row(84, "job-84", "pending", "plan", None))
+            .await
+            .unwrap();
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        // Workpad=Pending (consistent).
+        wp.create(
+            84,
+            &crate::workpad::render_workpad_body(&crate::workpad::WorkpadClaim {
+                job_id: "job-84".into(),
+                attempt_id: "job-84-1".into(),
+                issue_number: 84,
+                state: crate::workpad::WorkpadState::Pending,
+                workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+                workflow_hash: "deadbeef".into(),
+                account: "acct-seed".into(),
+                lane: "lane-0".into(),
+                stage: "plan".into(),
+                updated_at: NOW_72.into(),
+                last_heartbeat_at: None,
+                blocked: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+        let out = reconcile_before_dispatch(84, &store, &wp, &gh, NOW_72)
+            .await
+            .unwrap();
+        // D5.5: pending + Workpad Pending + no stage_output_status (None
+        // treated as "pending") + no active_lease/PR ⇒ Resume.
+        assert_eq!(
+            out.decision,
+            ReconciliationDecision::Resume,
+            "pending+consistent Workpad must Resume, got: {:?}",
+            out
+        );
+
+        // Resume is a non-conflicting continuation — records NOTHING.
+        let decisions = store.list_reconciliation_decisions("job-84").await.unwrap();
+        assert_eq!(
+            decisions.len(),
+            0,
+            "Resume records NO decision-log row: {:?}",
+            decisions
+        );
+        assert!(
+            store
+                .get_reconciliation_state("job-84")
+                .await
+                .unwrap()
+                .is_none(),
+            "Resume upserts NO reconciliation_state row"
+        );
+    }
+
+    /// try_transition rejection: an impossible prior→new claim_state
+    /// transition (terminal Failed → PrOpened) must return a LOUD Err,
+    /// NOT a panic, NOT a silent skip — and must write ZERO partial rows.
+    #[tokio::test]
+    async fn impossible_prior_transition_is_a_loud_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = crate::state::StateStore::open(&url).await.unwrap();
+        // job WITH a durable PR ⇒ classify Done (claim_state PrOpened).
+        store
+            .claim_job(&recon_job_row(
+                82,
+                "job-82",
+                "verifying",
+                "verify",
+                Some("777"),
+            ))
+            .await
+            .unwrap();
+        // Seed a prior reconcile row whose claim_state is `Failed`
+        // (terminal — rejects EVERY transition incl. →PrOpened).
+        store
+            .upsert_reconciliation_state(&crate::state::ReconciliationStateRow {
+                job_id: "job-82".into(),
+                attempt_id: "job-82-1".into(),
+                issue_number: 82,
+                claim_state: JobClaimState::Failed,
+                lane_state: LaneState::Failed,
+                decision: ReconciliationDecision::Failed,
+                recovery_action: RecoveryAction::MarkFailed,
+                stage: "verify".into(),
+                stage_attempt_id: None,
+                lease_id: None,
+                cooldown_id: None,
+                workpad_comment_id: None,
+                branch_name: Some("overmind/issue-82".into()),
+                pr_number: Some("777".into()),
+                pr_url: Some("https://example/pr".into()),
+                worktree_path: None,
+                container_id: None,
+                session_id: None,
+                reconciled_at: NOW_72.into(),
+                created_at: NOW_72.into(),
+                updated_at: NOW_72.into(),
+            })
+            .await
+            .unwrap();
+        let wp = crate::workpad::FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let err = reconcile_before_dispatch(82, &store, &wp, &gh, NOW_72)
+            .await
+            .expect_err("a terminal prior claim_state must reject the transition LOUDLY");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("impossible claim-state transition")
+                && msg.contains("job_claim_state_transition"),
+            "loud typed #71 transition rejection: {msg}"
+        );
+
+        // No partial rows must have been written: try_transition fires
+        // BEFORE record_reconciliation_decision / upsert_reconciliation_state.
+        let decisions = store.list_reconciliation_decisions("job-82").await.unwrap();
+        assert_eq!(
+            decisions.len(),
+            0,
+            "impossible transition must write ZERO decision rows (no partial write): {:?}",
+            decisions
+        );
+        // The reconciliation_state row seeded above (Failed) must still be
+        // exactly as seeded — the orchestrator must not have overwritten it.
+        let state_row = store
+            .get_reconciliation_state("job-82")
+            .await
+            .unwrap()
+            .expect("seeded Failed row must still be present");
+        assert_eq!(
+            state_row.claim_state,
+            JobClaimState::Failed,
+            "seeded Failed row must be unchanged after impossible transition Err"
+        );
     }
 }

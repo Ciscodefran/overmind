@@ -227,6 +227,106 @@ pub fn action_guidance(recovery: RecoveryAction) -> ActionGuidance {
     }
 }
 
+/// PURE (D6, AC3): sanitize an evidence path to a NON-IDENTIFYING tail
+/// (adversarial IMPORTANT-2). A real `worktree_path`/`stage_output_path`
+/// is an absolute `/home/<user>/…` path — emitting it verbatim leaks
+/// the OS username, and `accounts::sanitize_detail` does NOT redact a
+/// slash-heavy path. Keep ONLY the last two path components (e.g.
+/// `.overmind/out`, `worktrees/issue-76-…`) then run that through
+/// `sanitize_detail` as a credential-shape backstop (fail-closed to
+/// `[redacted]`). Returns `None` for empty input.
+pub fn sanitize_evidence_path(p: &str) -> Option<String> {
+    let trimmed = p.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut comps: Vec<&str> = trimmed
+        .rsplit('/')
+        .filter(|c| !c.is_empty())
+        .take(2)
+        .collect();
+    comps.reverse();
+    let tail = comps.join("/");
+    crate::accounts::sanitize_detail(Some(&tail))
+}
+
+/// PURE (D6, AC2/AC3): build the sanitized guide from a JobRow + the
+/// persisted reconciliation row. `account_group` is ALWAYS
+/// `REDACTED_ACCOUNT_GROUP` (the raw `JobRow.account` slug is NEVER
+/// rendered). `rationale` is composed ONLY from already-safe closed
+/// tokens and is operator-safe AT THE SOURCE (the #73/#74/#75
+/// precedent) — it is deliberately NOT passed through
+/// `accounts::sanitize_detail` (adversarial IMPORTANT-1: that helper
+/// would entropy-flag the long composed string and redact every
+/// rationale to `[redacted]`). Evidence paths go through
+/// `sanitize_evidence_path` (non-identifying tail + credential
+/// backstop). Branch/PR refs are durable, non-sensitive GitHub links
+/// rendered verbatim ("links when safe"). Total, deterministic, no I/O.
+pub fn build_pending_attach_guide(
+    job: &crate::state::JobRow,
+    rec: &crate::state::ReconciliationStateRow,
+) -> PendingAttachGuide {
+    let reason = classify_recovery_reason(
+        rec.decision,
+        rec.recovery_action,
+        rec.lane_state,
+        rec.claim_state,
+    );
+    let guidance = action_guidance(rec.recovery_action);
+
+    // Evidence: the stage-output artifact dir + the worktree path,
+    // reduced to a NON-IDENTIFYING tail. NEVER the account/lease/
+    // session/container ids.
+    let evidence_paths: Vec<String> = [
+        job.stage_output_path.as_deref(),
+        rec.worktree_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(sanitize_evidence_path)
+    .collect();
+
+    // Operator-safe rationale composed ONLY from closed tokens (mirrors
+    // the #73/#74/#75 "operator-safe AT THE SOURCE" precedent). NOT
+    // round-tripped through sanitize_detail (IMPORTANT-1).
+    let rationale = format!(
+        "issue {issue} job {job} stage `{stage}`: reconciliation decision `{dec}` \
+         recovery `{rec_a}` (claim `{claim}`, lane `{lane}`) — reason `{reason}`. \
+         Next safe action: {safe}",
+        issue = job.issue_number,
+        job = job.job_id,
+        stage = job.stage,
+        dec = rec.decision.as_str(),
+        rec_a = rec.recovery_action.as_str(),
+        claim = rec.claim_state.as_str(),
+        lane = rec.lane_state.as_str(),
+        reason = reason.as_str(),
+        safe = guidance.next_safe_action,
+    );
+
+    PendingAttachGuide {
+        job_id: job.job_id.clone(),
+        attempt_id: job.attempt_id.clone(),
+        issue_number: job.issue_number,
+        current_stage: job.stage.clone(),
+        stage_attempt_id: rec.stage_attempt_id.clone(),
+        branch_name: job.branch_name.clone(),
+        pr_number: job.pr_number.clone(),
+        pr_url: job.pr_url.clone(),
+        account_group: REDACTED_ACCOUNT_GROUP.to_string(),
+        evidence_paths,
+        recovery_reason: reason,
+        recovery_action: rec.recovery_action.as_str().to_string(),
+        next_safe_action: guidance.next_safe_action.to_string(),
+        blocked_unsafe_actions: guidance
+            .blocked_unsafe_actions
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        rationale,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +615,190 @@ mod tests {
         assert_eq!(r.skipped, 0);
         assert_eq!(r.needs_attention, 0);
         assert!(r.jobs.is_empty());
+    }
+
+    fn jobrow(stage: &str) -> crate::state::JobRow {
+        crate::state::JobRow {
+            job_id: "job-x".into(),
+            attempt_id: "att-9".into(),
+            issue_number: 76,
+            state: "blocked".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@abc".into(),
+            workflow_hash: "abc".into(),
+            account: "acct-secret-77".into(),
+            lane: "lane-2".into(),
+            stage: stage.into(),
+            workpad_comment_id: "555".into(),
+            created_at: "2026-05-20T00:00:00Z".into(),
+            updated_at: "2026-05-20T00:00:00Z".into(),
+            worktree_path: Some("/w/76".into()),
+            container_id: Some("ctr-1".into()),
+            stage_output_path: Some("/w/76/.overmind/out".into()),
+            branch_name: Some("overmind/issue-76".into()),
+            pr_number: Some("83".into()),
+            pr_url: Some("https://github.com/o/r/pull/83".into()),
+            last_heartbeat_at: None,
+        }
+    }
+
+    fn recrow(
+        decision: crate::reconciliation::ReconciliationDecision,
+        recovery: crate::reconciliation::RecoveryAction,
+        lane: crate::reconciliation::LaneState,
+        claim: crate::reconciliation::JobClaimState,
+    ) -> crate::state::ReconciliationStateRow {
+        crate::state::ReconciliationStateRow {
+            job_id: "job-x".into(),
+            attempt_id: "att-9".into(),
+            issue_number: 76,
+            claim_state: claim,
+            lane_state: lane,
+            decision,
+            recovery_action: recovery,
+            stage: "execute".into(),
+            stage_attempt_id: Some("sa-3".into()),
+            lease_id: Some("lease-secret".into()),
+            cooldown_id: None,
+            workpad_comment_id: Some("555".into()),
+            branch_name: Some("overmind/issue-76".into()),
+            pr_number: Some("83".into()),
+            pr_url: Some("https://github.com/o/r/pull/83".into()),
+            worktree_path: Some("/w/76".into()),
+            container_id: Some("ctr-1".into()),
+            session_id: Some("tmux-1".into()),
+            reconciled_at: "2026-05-20T00:01:00Z".into(),
+            created_at: "2026-05-20T00:00:00Z".into(),
+            updated_at: "2026-05-20T00:01:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn build_guide_is_sanitized_and_never_leaks_account_or_credential() {
+        let job = jobrow("execute");
+        let rec = recrow(D::Requeue, R::Requeue, L::Retryable, C::Active);
+        let g = build_pending_attach_guide(&job, &rec);
+        assert_eq!(g.recovery_reason, RecoveryReason::StaleStageOutput);
+        assert_eq!(g.recovery_action, "requeue");
+        assert_eq!(g.account_group, REDACTED_ACCOUNT_GROUP);
+        assert_eq!(g.job_id, "job-x");
+        assert_eq!(g.issue_number, 76);
+        assert_eq!(g.current_stage, "execute");
+        assert_eq!(g.stage_attempt_id.as_deref(), Some("sa-3"));
+        assert_eq!(g.branch_name.as_deref(), Some("overmind/issue-76"));
+        assert_eq!(g.pr_url.as_deref(), Some("https://github.com/o/r/pull/83"));
+        assert_eq!(
+            g.next_safe_action,
+            action_guidance(R::Requeue).next_safe_action
+        );
+        assert!(!g.blocked_unsafe_actions.is_empty());
+        // Sanitization: the raw account_id slug and the lease secret never
+        // appear in ANY serialized field of the guide.
+        let blob = serde_json::to_string(&g).unwrap();
+        assert!(
+            !blob.contains("acct-secret-77"),
+            "leaked account_id: {blob}"
+        );
+        assert!(!blob.contains("acct-"), "leaked account prefix: {blob}");
+        assert!(!blob.contains("lease-secret"), "leaked lease id: {blob}");
+    }
+
+    #[test]
+    fn build_guide_evidence_is_non_identifying_and_credential_backstopped() {
+        let mut job = jobrow("plan");
+        // (IMPORTANT-2) a REAL absolute path must NOT leak the OS username.
+        job.stage_output_path = Some("/home/alice/secret-proj/.overmind/out".into());
+        let rec = recrow(
+            D::PendingAttach,
+            R::AttachManually,
+            L::AttachNeeded,
+            C::Active,
+        );
+        let g = build_pending_attach_guide(&job, &rec);
+        assert_eq!(g.recovery_reason, RecoveryReason::LostSession);
+        let blob = serde_json::to_string(&g).unwrap();
+        assert!(!blob.contains("alice"), "OS username leaked: {blob}");
+        assert!(
+            !blob.contains("secret-proj"),
+            "identifying prefix leaked: {blob}"
+        );
+        // the non-identifying tail (last two components) is still useful.
+        assert!(g.evidence_paths.iter().any(|p| p == ".overmind/out"));
+        // a credential-shaped path is still backstopped to [redacted].
+        let mut j2 = jobrow("plan");
+        j2.stage_output_path = Some("ghp_0123456789abcdef0123456789abcdefXYZW".into());
+        let g2 = build_pending_attach_guide(&j2, &rec);
+        for p in &g2.evidence_paths {
+            assert!(!p.contains("ghp_"), "credential-shaped path leaked: {p}");
+        }
+        // (IMPORTANT-1) the rationale is NOT blanket-redacted: it carries
+        // the operator-meaningful closed tokens verbatim.
+        assert!(
+            g.rationale.contains("lost_session"),
+            "rationale lost its reason: {}",
+            g.rationale
+        );
+        assert!(
+            g.rationale.contains("issue 76"),
+            "rationale lost its issue: {}",
+            g.rationale
+        );
+        assert_ne!(g.rationale, "[redacted]");
+        assert!(!g.rationale.contains("acct-"));
+    }
+
+    #[test]
+    fn build_guide_full_matrix_never_panics_and_is_operator_safe() {
+        let job = jobrow("verify");
+        for d in [
+            D::Proceed,
+            D::Resume,
+            D::Requeue,
+            D::PendingAttach,
+            D::Blocked,
+            D::Failed,
+            D::Done,
+        ] {
+            for rec_a in [
+                R::None,
+                R::WaitRetry,
+                R::ResumeSameWorker,
+                R::Requeue,
+                R::AttachManually,
+                R::Cancel,
+                R::MarkFailed,
+            ] {
+                for lane in [
+                    L::Running,
+                    L::Pending,
+                    L::Crashed,
+                    L::Stuck,
+                    L::Done,
+                    L::Failed,
+                    L::Retryable,
+                    L::AttachNeeded,
+                ] {
+                    for claim in [
+                        C::Active,
+                        C::Pending,
+                        C::Blocked,
+                        C::PrOpened,
+                        C::Done,
+                        C::Failed,
+                        C::Stale,
+                        C::Ambiguous,
+                        C::RecoveryNeeded,
+                    ] {
+                        let g = build_pending_attach_guide(&job, &recrow(d, rec_a, lane, claim));
+                        let blob = serde_json::to_string(&g).unwrap();
+                        assert!(!blob.contains("acct-"), "account leak in {blob}");
+                        assert!(
+                            !blob.to_lowercase().contains("credential"),
+                            "credential leak in {blob}"
+                        );
+                        assert_eq!(g.account_group, REDACTED_ACCOUNT_GROUP);
+                    }
+                }
+            }
+        }
     }
 }

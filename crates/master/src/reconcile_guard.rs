@@ -39,6 +39,7 @@ pub struct ExistingJobSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorReconcileSnapshot {
     pub claim_state: JobClaimState,
+    pub lane_state: LaneState,
     pub decision: ReconciliationDecision,
 }
 
@@ -331,10 +332,14 @@ impl BoundedPrLookup for GhBoundedPrLookup {
                 );
             }
             let text = String::from_utf8_lossy(&out.stdout);
-            let v: serde_json::Value = match serde_json::from_str(text.trim()) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
+            // FAIL-CLOSED: a `gh`-success but unparseable/empty body is an
+            // INFRA error, NOT a conclusive "no PR" — swallowing it to
+            // `Ok(None)` could let an ambiguous candidate proceed and open
+            // a DUPLICATE PR. Propagate; `reconcile_before_dispatch`
+            // surfaces it as an Err (caller gates, never Proceeds).
+            let v: serde_json::Value = serde_json::from_str(text.trim()).with_context(|| {
+                format!("parsing `gh pr list --head {branch}` JSON output: {text:?}")
+            })?;
             let n = v
                 .as_array()
                 .and_then(|a| a.first())
@@ -410,6 +415,7 @@ pub async fn reconcile_before_dispatch(
             .context("reconcile guard: get_reconciliation_state")?
             .map(|r| PriorReconcileSnapshot {
                 claim_state: r.claim_state,
+                lane_state: r.lane_state,
                 decision: r.decision,
             }),
         None => None,
@@ -438,13 +444,26 @@ pub async fn reconcile_before_dispatch(
         .as_ref()
         .map(|s| s.pr_number.is_some())
         .unwrap_or(false);
+    // AC4 fail-closed trigger — bounded gh fires when the DB is NOT
+    // PR-conclusive AND evidence hints at a possibly-open PR:
+    //   * a Workpad in PrOpened (explicit PR hint), OR
+    //   * a Workpad present with a present non-`pending` DB row (the
+    //     active-job duplicate-PR defense: gh can upgrade a Blocked to a
+    //     conclusive Done; active jobs are not normally ready-dispatch
+    //     candidates so this is not a per-round hot path — retained
+    //     deliberately, gemini PR#80 G2 efficiency point declined), OR
+    //   * a Workpad present with NO DB row at all (`unwrap_or(true)`) — a
+    //     lost/at-risk Lane Claim row: check GitHub BEFORE any new
+    //     dispatch (gemini PR#80 G2 correctness point — applied; strictly
+    //     more fail-closed). A `pending` DB row with a Workpad is the
+    //     clean Resume path (D5.5) and stays gh-free.
     let ambiguous_pr = !has_durable_pr
         && (workpad_state == Some(crate::workpad::WorkpadState::PrOpened)
             || (workpad_state.is_some()
                 && snapshot
                     .as_ref()
                     .map(|s| s.state != "pending")
-                    .unwrap_or(false)));
+                    .unwrap_or(true)));
     let gh_open_pr = if ambiguous_pr {
         let branch = existing
             .as_ref()
@@ -511,9 +530,10 @@ pub async fn reconcile_before_dispatch(
             issue_number: issue_number as i64,
             from_claim_state,
             to_claim_state: outcome.claim_state,
-            // PriorReconcileSnapshot carries only claim_state+decision (not
-            // lane_state), so the prior lane state is unavailable here — None.
-            from_lane_state: None,
+            // The prior reconcile row's lane state (when a prior row
+            // exists) — recorded so the #71 decision log captures the
+            // full from→to lane transition for operator auditability.
+            from_lane_state: ev.prior_reconcile.as_ref().map(|p| p.lane_state),
             to_lane_state: outcome.lane_state,
             decision: outcome.decision,
             recovery_action: outcome.recovery,
@@ -580,6 +600,7 @@ mod reconcile_guard_tests {
             blocking_dependency: false,
             prior_reconcile: Some(PriorReconcileSnapshot {
                 claim_state: JobClaimState::Pending,
+                lane_state: LaneState::Pending,
                 decision: ReconciliationDecision::Resume,
             }),
         };

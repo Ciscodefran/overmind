@@ -27,7 +27,7 @@ pub struct ReconcileOutcome {
 `rationale` is operator-safe sanitized text ONLY.
 
 **D3 — Pure classifier + async orchestrator (mirror #51's split + #71's pure-core).**
-- `pub struct ReconcileEvidence { pub existing: Option<ExistingJobSnapshot>, pub workpad_state: Option<crate::workpad::WorkpadState>, pub stage_output_status: Option<String>, pub active_lease: bool, pub active_cooldown: bool, pub gh_open_pr: Option<String>, pub blocking_dependency: bool, pub prior_reconcile: Option<PriorReconcileSnapshot> }` — a plain data struct (no I/O). `ExistingJobSnapshot` is the JobRow-derived subset the readers can supply: `{ job_id: String, attempt_id: String, state: String, stage: String, pr_number: Option<String> }`. `PriorReconcileSnapshot` is the `ReconciliationStateRow`-derived subset: `{ claim_state: crate::reconciliation::JobClaimState, decision: crate::reconciliation::ReconciliationDecision }`.
+- `pub struct ReconcileEvidence { pub existing: Option<ExistingJobSnapshot>, pub workpad_state: Option<crate::workpad::WorkpadState>, pub stage_output_status: Option<String>, pub active_lease: bool, pub active_cooldown: bool, pub gh_open_pr: Option<String>, pub blocking_dependency: bool, pub prior_reconcile: Option<PriorReconcileSnapshot> }` — a plain data struct (no I/O). `ExistingJobSnapshot` is the JobRow-derived subset the readers can supply: `{ job_id: String, attempt_id: String, state: String, stage: String, pr_number: Option<String> }`. `PriorReconcileSnapshot` is the `ReconciliationStateRow`-derived subset: `{ claim_state: crate::reconciliation::JobClaimState, lane_state: crate::reconciliation::LaneState, decision: crate::reconciliation::ReconciliationDecision }` (`lane_state` captured so the #71 decision log records the full from→to lane transition — gemini PR#80 G3).
 - `pub fn classify_reconcile(ev: &ReconcileEvidence) -> ReconcileOutcome` — PURE, total, no panic, deterministic, fail-closed precedence (D5). Exhaustively unit-testable.
 - `pub async fn reconcile_before_dispatch(issue_number: u64, state: &crate::state::StateStore, workpad: &dyn crate::workpad::WorkpadStore, gh: &dyn BoundedPrLookup, now: &str) -> anyhow::Result<ReconcileOutcome>` — reads evidence (durable DB FIRST; bounded `gh` ONLY when DB/Workpad/stage evidence is ambiguous/conflicting per AC4), calls `classify_reconcile`, and on a CONFLICT/gating outcome (any decision that is NOT `Proceed` AND NOT `Resume` — i.e. `Blocked`/`PendingAttach`/`Failed`/`Done`/`Requeue`) records it via `state.record_reconciliation_decision(&ReconciliationDecisionInput{..}, now)` + `state.upsert_reconciliation_state(&ReconciliationStateRow{..})` (AC6) using #71 `classify_job` for `from_claim_state` and `try_transition` to reject impossible transitions; returns the `ReconcileOutcome`. A clean `Resume` (the AC1/AC5 resume path, Patch-1 semantics) is a NON-conflicting continuation and records NOTHING — behavior-equivalent to `Proceed` (preserves #64's all-cooldown-resume contract: the parked `pending` job resumes into a Start with no gating row).
 
@@ -128,6 +128,7 @@ pub struct ExistingJobSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorReconcileSnapshot {
     pub claim_state: JobClaimState,
+    pub lane_state: LaneState,
     pub decision: ReconciliationDecision,
 }
 
@@ -177,6 +178,7 @@ mod reconcile_guard_tests {
             blocking_dependency: false,
             prior_reconcile: Some(PriorReconcileSnapshot {
                 claim_state: JobClaimState::Pending,
+                lane_state: LaneState::Pending,
                 decision: ReconciliationDecision::Resume,
             }),
         };
@@ -921,10 +923,14 @@ impl BoundedPrLookup for GhBoundedPrLookup {
                 );
             }
             let text = String::from_utf8_lossy(&out.stdout);
-            let v: serde_json::Value = match serde_json::from_str(text.trim()) {
-                Ok(v) => v,
-                Err(_) => return Ok(None),
-            };
+            // FAIL-CLOSED: a `gh`-success but unparseable/empty body is an
+            // INFRA error, NOT a conclusive "no PR" — swallowing it to
+            // `Ok(None)` could let an ambiguous candidate proceed and open
+            // a DUPLICATE PR. Propagate; `reconcile_before_dispatch`
+            // surfaces it as an Err (caller gates, never Proceeds).
+            let v: serde_json::Value = serde_json::from_str(text.trim()).with_context(|| {
+                format!("parsing `gh pr list --head {branch}` JSON output: {text:?}")
+            })?;
             let n = v
                 .as_array()
                 .and_then(|a| a.first())
@@ -1008,6 +1014,7 @@ pub async fn reconcile_before_dispatch(
             .context("reconcile guard: get_reconciliation_state")?
             .map(|r| PriorReconcileSnapshot {
                 claim_state: r.claim_state,
+                lane_state: r.lane_state,
                 decision: r.decision,
             }),
         None => None,
@@ -1036,13 +1043,26 @@ pub async fn reconcile_before_dispatch(
         .as_ref()
         .map(|s| s.pr_number.is_some())
         .unwrap_or(false);
+    // AC4 fail-closed trigger — bounded gh fires when the DB is NOT
+    // PR-conclusive AND evidence hints at a possibly-open PR:
+    //   * a Workpad in PrOpened (explicit PR hint), OR
+    //   * a Workpad present with a present non-`pending` DB row (the
+    //     active-job duplicate-PR defense: gh can upgrade a Blocked to a
+    //     conclusive Done; active jobs are not normally ready-dispatch
+    //     candidates so this is not a per-round hot path — retained
+    //     deliberately, gemini PR#80 G2 efficiency point declined), OR
+    //   * a Workpad present with NO DB row at all (`unwrap_or(true)`) — a
+    //     lost/at-risk Lane Claim row: check GitHub BEFORE any new
+    //     dispatch (gemini PR#80 G2 correctness point — applied; strictly
+    //     more fail-closed). A `pending` DB row with a Workpad is the
+    //     clean Resume path (D5.5) and stays gh-free.
     let ambiguous_pr = !has_durable_pr
         && (workpad_state == Some(crate::workpad::WorkpadState::PrOpened)
             || (workpad_state.is_some()
                 && snapshot
                     .as_ref()
                     .map(|s| s.state != "pending")
-                    .unwrap_or(false)));
+                    .unwrap_or(true)));
     let gh_open_pr = if ambiguous_pr {
         let branch = existing
             .as_ref()
@@ -1109,7 +1129,11 @@ pub async fn reconcile_before_dispatch(
             issue_number: issue_number as i64,
             from_claim_state,
             to_claim_state: outcome.claim_state,
-            from_lane_state: None,
+            // The prior reconcile row's lane state (when a prior row
+            // exists) — recorded so the #71 decision log captures the
+            // full from→to lane transition for operator auditability
+            // (gemini PR#80 G3).
+            from_lane_state: ev.prior_reconcile.as_ref().map(|p| p.lane_state),
             to_lane_state: outcome.lane_state,
             decision: outcome.decision,
             recovery_action: outcome.recovery,

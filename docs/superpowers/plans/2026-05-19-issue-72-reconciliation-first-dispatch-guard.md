@@ -53,7 +53,7 @@ Invariant (state + test-pin), the fail-closed invariant: NEVER `Proceed`/`Resume
 
 **D9 — CONTEXT.md term.** Add a `**Reconciliation-First Dispatch Guard**:` glossary term (existing `**Term**:` + body + `_Avoid_:` style) describing the read+classify+record+gate-before-lease behaviour; state it is SEPARATE from and does NOT replace the #51 **Duplicate-Dispatch Guard** (claim-time) — it is the dispatch-time Phase-2c reconciliation gate consuming #71's **Reconciliation State** / **Reconciliation Decision**. Place it immediately AFTER the `**Recovery Action**:` term + its `_Avoid_:` line (currently line 177) and BEFORE `**Workpad Liveness Exposure**:` (currently line 179) — i.e. adjacent to the **Reconciliation State** / **Reconciliation Decision** / **Dispatch Verdict** cluster.
 
-**D10 — e2e + freeze + non-regression.** Create `scripts/test/slice72_e2e.sh` mirroring `slice71_e2e.sh` EXACT idiom (`#!/usr/bin/env bash`, `set -Eeuo pipefail`, `OVERMIND_E2E=1` self-skip with the exact skip echo, `log()`/`fail()`/`ok()` helpers with `[slice72_e2e]` tags, `ROOT="$(git rev-parse --show-toplevel)"`, a `START_EPOCH` + `< 720` wall-clock guard): (a) `cargo test -p overmind reconcile_guard` green; (b) the `dispatch_once_reconciled` integration cases (AC7: clean proceed, duplicate active job gated, duplicate PR [pre-#72-planner non-regression], parked-pending RESUMES through the gate [#64], ambiguous source-of-truth [pre-#72-planner non-regression], Workpad+bounded-gh AC2/AC4) green via `cargo test -p overmind --test dispatch_lifecycle`, plus the #64 all-cooldown-resume non-regression `cargo test -p overmind --test all_cooldown_lifecycle` green (the Patch-1 Proceed-or-Resume-continues linchpin proof — `dispatch_resumes_older_pending_before_newer_ready_after_clear` stays green UNMODIFIED); (c) Phase-2a/2b/#71 non-regression by chaining `scripts/test/slice71_e2e.sh` EXACTLY as slice71 chained slice64 (`OVERMIND_E2E=1 bash scripts/test/slice71_e2e.sh`); (d) freeze check `git -C "$ROOT" diff --stat origin/main -- crates/master/src/dispatch_guard.rs crates/master/src/plan_gate.rs crates/master/src/workpad.rs crates/master/src/reconciliation.rs crates/master/src/state.rs` is EMPTY (`state.rs` holds the `jobs`/`JobRow`/`claim_job`/migrations the issue forbids touching — #72 reads them but writes NONE; this proves it byte-unchanged). shellcheck-clean. Validation note: CI = `cargo test --locked --workspace` + shellcheck (the e2e is OVERMIND_E2E-gated, NOT run by CI); the prior #63 handoff time-bomb is FIXED in base (commit `0c7abce`) so the workspace baseline is 0-failed; the ONLY known intermittent is `heartbeat_db.rs::run_reaper_ticks_at_configured_interval` (a timing flake — `gh run rerun --failed` mitigates, NOT a #72 regression). Plan-time baseline (recorded by running `cargo test --locked --workspace` once): **639 passed, 1 ignored, 0 failed** (26 suites; the reaper flake did NOT fire this run).
+**D10 — e2e + freeze + non-regression.** Create `scripts/test/slice72_e2e.sh` mirroring `slice71_e2e.sh` EXACT idiom (`#!/usr/bin/env bash`, `set -Eeuo pipefail`, `OVERMIND_E2E=1` self-skip with the exact skip echo, `log()`/`fail()`/`ok()` helpers with `[slice72_e2e]` tags, `ROOT="$(git rev-parse --show-toplevel)"`, a `START_EPOCH` + `< 720` wall-clock guard): (a) `cargo test -p overmind reconcile_guard` green; (b) the `dispatch_once_reconciled` integration cases (AC7: clean proceed, duplicate active job gated, duplicate PR [pre-#72-planner non-regression], parked-pending RESUMES through the gate [#64], ambiguous source-of-truth [pre-#72-planner non-regression], Workpad+bounded-gh AC2/AC4) green via `cargo test -p overmind --test dispatch_lifecycle`, plus the #64 all-cooldown-resume non-regression `cargo test -p overmind --test all_cooldown_lifecycle` green (the Patch-1 Proceed-or-Resume-continues linchpin proof — `dispatch_resumes_older_pending_before_newer_ready_after_clear` stays green UNMODIFIED); (c) Phase-2a/2b/#71 non-regression — slice72 does NOT transitively chain `slice71_e2e.sh`, because slice71_e2e chains slice64_e2e whose blanket `git diff origin/main -- crates/master/src/dispatch.rs` byte-freeze (a Phase-2b scope boundary) is SUPERSEDED by #72's legitimate additive `dispatch_once_reconciled` wrapper. This is the exact precedent slice64_e2e itself set (it does not chain slice45_e2e, documenting its case-3 re-claim is "superseded by slice51 AC3"; it chains the authoritative Phase-2a gate slice51_e2e + re-runs the intervening integration suites directly). slice72 applies that documented pattern at the #72 layer: (c-i) #71 reconciliation substrate run directly — `cargo test -p overmind reconciliation` + the `state::v3_tests::migration_v8_creates_reconciliation_schema_additively` & `state::v3_tests::v7_db_with_phase2_rows_upgrades_to_v8_preserving_all_rows` lib tests (slice71's own scope, zero dispatch.rs conflict); (c-ii) Phase-2b #62/#63/#64 integration suites run directly — `cargo test -p overmind --test handoff_lifecycle` (dispatch_lifecycle + all_cooldown_lifecycle already ran in (b)); (c-iii) the authoritative Phase-2a gate `OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh` (the exact gate slice64_e2e chains — a pure behavioral smoke with no dispatch.rs freeze). #72's own scope boundary is enforced by (d); (d) freeze check `git -C "$ROOT" diff --stat origin/main -- crates/master/src/dispatch_guard.rs crates/master/src/plan_gate.rs crates/master/src/workpad.rs crates/master/src/reconciliation.rs crates/master/src/state.rs` is EMPTY (`state.rs` holds the `jobs`/`JobRow`/`claim_job`/migrations the issue forbids touching — #72 reads them but writes NONE; this proves it byte-unchanged). shellcheck-clean. Validation note: CI = `cargo test --locked --workspace` + shellcheck (the e2e is OVERMIND_E2E-gated, NOT run by CI); the prior #63 handoff time-bomb is FIXED in base (commit `0c7abce`) so the workspace baseline is 0-failed; the ONLY known intermittent is `heartbeat_db.rs::run_reaper_ticks_at_configured_interval` (a timing flake — `gh run rerun --failed` mitigates, NOT a #72 regression). Plan-time baseline (recorded by running `cargo test --locked --workspace` once): **639 passed, 1 ignored, 0 failed** (26 suites; the reaper flake did NOT fire this run).
 
 ---
 
@@ -68,7 +68,7 @@ Invariant (state + test-pin), the fail-closed invariant: NEVER `Proceed`/`Resume
 | `crates/master/tests/dispatch_lifecycle.rs` | Modify (append AC7 tests + the Workpad-aware integration test + test-local `FakeWp` WorkpadStore + `FakeBoundedPrLookup`) | Integration coverage through `dispatch_once_reconciled`: clean proceed unchanged-behavior, duplicate active job gated, duplicate PR (pre-#72-planner non-regression), parked-pending RESUMES through the gate (#64 Patch-1/3), ambiguous source-of-truth (pre-#72-planner non-regression), Workpad+bounded-gh AC2/AC4 (AC7). |
 | `crates/master/tests/cli.rs` | Modify (append `reconcile-dispatch` exit-code tests + `install_fake_gh` helper) | CLI exit-code coverage for the new verb (0/2/1) with the proven fake-`gh` PATH-shim + the real `bin()` helper. |
 | `CONTEXT.md` | Modify (insert 1 term + `_Avoid_:` after line 177) | The `**Reconciliation-First Dispatch Guard**:` glossary term (D9). |
-| `scripts/test/slice72_e2e.sh` | Create | OVERMIND_E2E-gated smoke: reconcile_guard tests + dispatch_lifecycle AC7 + freeze + chain slice71 (D10). |
+| `scripts/test/slice72_e2e.sh` | Create | OVERMIND_E2E-gated smoke: reconcile_guard tests + dispatch_lifecycle AC7 + freeze + Phase-2a/2b/#71 non-regression run directly (not transitively chained — slice64's dispatch.rs freeze is superseded by #72's additive wrapper; slice51_e2e is the authoritative Phase-2a gate) (D10). |
 | `docs/superpowers/plans/2026-05-19-issue-72-reconciliation-first-dispatch-guard.md` | Create (this file) | The plan; committed in Task 8. |
 
 ---
@@ -2352,7 +2352,7 @@ EOF
 
 ---
 
-### Task 8: `slice72_e2e.sh` + freeze + chain slice71 + full workspace gate + commit plan
+### Task 8: `slice72_e2e.sh` + freeze + Phase-2a/2b/#71 non-regression (direct, not transitively chained) + full workspace gate + commit plan
 
 **Files:**
 - Create: `scripts/test/slice72_e2e.sh`
@@ -2440,12 +2440,49 @@ CHANGED="$(git -C "$ROOT" diff --stat origin/main -- \
 [[ -z "$CHANGED" ]] || fail "freeze breach (dispatch_guard/plan_gate/workpad/reconciliation/state changed): $CHANGED"
 ok "freeze dispatch_guard.rs/plan_gate.rs/workpad.rs/reconciliation.rs/state.rs byte-unchanged"
 
-# --- Phase-2a/2b/#71 non-regression: chain the prior slice's FINAL smoke
-# exactly as slice71_e2e chained slice64_e2e (re-use, no new mechanism).
-if ! ( cd "$ROOT" && OVERMIND_E2E=1 bash scripts/test/slice71_e2e.sh >/dev/null 2>&1 ); then
-  fail "slice71_e2e (Phase-2a/2b/#71 non-regression) regressed (AC7)"
+# --- Phase-2a/2b/#71 non-regression. NOTE: slice72 does NOT transitively
+# chain slice71_e2e, because slice71_e2e chains slice64_e2e whose blanket
+# `git diff origin/main -- crates/master/src/dispatch.rs` byte-freeze (a
+# Phase-2b scope boundary) is SUPERSEDED by #72's legitimate additive
+# `dispatch_once_reconciled` wrapper (the AC1/AC3 deliverable). This is
+# the exact precedent slice64_e2e itself set: it does not chain
+# slice45_e2e (documenting its case-3 re-claim is "superseded by slice51
+# AC3") — it chains the authoritative Phase-2a gate slice51_e2e and
+# re-runs the intervening integration suites directly. We apply that
+# documented pattern at the #72 layer. #72's OWN scope boundary is
+# enforced above (dispatch_guard/plan_gate/workpad/reconciliation/state
+# byte-unchanged; dispatch.rs is legitimately additive-only and NOT
+# frozen by #72).
+#
+# (a) #71 reconciliation substrate, run directly (slice71_e2e's own
+# scope — zero dispatch.rs conflict): the reconciliation enums/
+# transition matrix/persistence + the v8 migration & v7->v8 compat.
+if ! ( cd "$ROOT" && cargo test -p overmind reconciliation >/dev/null 2>&1 ); then
+  fail "#71 reconciliation substrate regressed (AC7)"
 fi
-ok "AC7 Phase-2a/2b/#71 slice71_e2e still green (full prior-slice non-regression)"
+if ! ( cd "$ROOT" && \
+    cargo test -p overmind --lib state::v3_tests::migration_v8_creates_reconciliation_schema_additively >/dev/null 2>&1 && \
+    cargo test -p overmind --lib state::v3_tests::v7_db_with_phase2_rows_upgrades_to_v8_preserving_all_rows >/dev/null 2>&1 ); then
+  fail "#71 v8 migration / v7->v8 compat regressed (AC7)"
+fi
+ok "AC7 #71 reconciliation substrate + v8 migration/compat green"
+
+# (b) Phase-2b #62/#63 handoff integration, run directly (dispatch_
+# lifecycle + all_cooldown_lifecycle already ran above; handoff_
+# lifecycle is the remaining #63 suite — together = slice64_e2e's
+# combined #62/#63/#64 integration coverage).
+if ! ( cd "$ROOT" && cargo test -p overmind --test handoff_lifecycle >/dev/null 2>&1 ); then
+  fail "#63 handoff_lifecycle integration regressed (AC7)"
+fi
+ok "AC7 Phase-2b #62/#63/#64 integration suites green (direct)"
+
+# (c) Phase-2a authoritative gate: slice51_e2e is the canonical
+# reviewable-PR + dispatch-guard smoke (the exact gate slice64_e2e
+# chains; a pure behavioral smoke with no dispatch.rs freeze).
+if ! ( cd "$ROOT" && OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh >/dev/null 2>&1 ); then
+  fail "slice51_e2e (Phase-2a reviewable-PR + dispatch-guard) regressed (AC7)"
+fi
+ok "AC7 Phase-2a slice51_e2e still green (reviewable-PR + dispatch-guard preserved)"
 
 ELAPSED=$(( $(date +%s) - START_EPOCH ))
 (( ELAPSED < 720 )) || fail "wall clock ${ELAPSED}s exceeded 12 min sanity guard"
@@ -2499,7 +2536,7 @@ EOF
 | AC6 | Conflicting evidence records a reconciliation decision with sanitized guidance | Task 2 (D6 rationale test), Task 4 (`record_reconciliation_decision` + `upsert_reconciliation_state` + sanitized-rationale durable test) |
 | AC7 | Tests: clean proceed, duplicate active job, duplicate PR, stale Workpad, ambiguous source-of-truth | Task 5 (6 `dispatch_lifecycle` integration tests through `dispatch_once_reconciled`: clean proceed, duplicate active job gated, duplicate PR [pre-#72-planner non-regression, honest], parked-pending RESUMES through the gate [#64/Patch-1], ambiguous [pre-#72-planner non-regression, honest], Workpad+bounded-gh AC2/AC4), Task 2/3/4 (the #72-gate's stale-Workpad/duplicate-PR/ambiguous classification is GENUINELY covered by the `reconcile_guard` unit tests `d5_*`/`invariant_*` + the bounded-gh tests + the AC6 persistence tests), Task 6 (`reconcile-dispatch` CLI verb), Task 8 (e2e chains them + #64 non-regression) |
 
-**Spec coverage:** D1 (Task 1 — module + alphabetical lib.rs reg, freeze), D2 (Task 1 — `ReconcileOutcome` exact struct), D3 (Task 1/2/3 — evidence struct + pure classifier + async orchestrator; records ONLY on conflict, NOT on a clean `Resume`), D4 (Task 3 — `BoundedPrLookup` shaped like `GhReadyCandidateSource`, DB-first, ambiguous-only gh, trait-fake seam), D5 (Task 2 — full precedence + fail-closed invariant; `Resume` is the non-conflicting AC1/AC5 continuation), D6 (Task 2/4 — sanitized rationale unit + durable test), D7 (Task 5 — the ADDITIVE `dispatch_once_reconciled` wrapper, bare `dispatch_once` byte-frozen, `Proceed`/`Resume` continue, conflicts gated; no #62 test re-shape), D8 (Task 6 — CLI verb + 0/2/1 exits, `Proceed`/`Resume`→0), D9 (Task 7 — CONTEXT term at the exact anchor), D10 (Task 8 — slice72_e2e mirroring slice71, freeze of FIVE files incl. `state.rs`, #64 all-cooldown non-regression, chain slice71, full workspace gate). No spec requirement is unmapped.
+**Spec coverage:** D1 (Task 1 — module + alphabetical lib.rs reg, freeze), D2 (Task 1 — `ReconcileOutcome` exact struct), D3 (Task 1/2/3 — evidence struct + pure classifier + async orchestrator; records ONLY on conflict, NOT on a clean `Resume`), D4 (Task 3 — `BoundedPrLookup` shaped like `GhReadyCandidateSource`, DB-first, ambiguous-only gh, trait-fake seam), D5 (Task 2 — full precedence + fail-closed invariant; `Resume` is the non-conflicting AC1/AC5 continuation), D6 (Task 2/4 — sanitized rationale unit + durable test), D7 (Task 5 — the ADDITIVE `dispatch_once_reconciled` wrapper, bare `dispatch_once` byte-frozen, `Proceed`/`Resume` continue, conflicts gated; no #62 test re-shape), D8 (Task 6 — CLI verb + 0/2/1 exits, `Proceed`/`Resume`→0), D9 (Task 7 — CONTEXT term at the exact anchor), D10 (Task 8 — slice72_e2e mirroring slice71, freeze of FIVE files incl. `state.rs`, #64 all-cooldown non-regression, Phase-2a/2b/#71 non-regression run DIRECTLY [slice64's blanket dispatch.rs freeze is superseded by #72's legitimate additive `dispatch_once_reconciled`; resolved with slice64_e2e's own slice45-superseded precedent — #71 substrate + Phase-2b suites direct + authoritative slice51_e2e gate], full workspace gate). No spec requirement is unmapped.
 
 **Placeholder scan:** every code step contains complete Rust/SQL/bash; no `TODO`/`...`/"similar to"/"add error handling" prose. Task 5's AC7-4 (`dispatch_once_parked_pending_resumes_through_gate`) is fully written (no `let _ = stale;` placeholder — it uses the real #64 all-cooldown record/clear idiom). Task 6's CLI tests use the real `cli.rs:31-33` `bin()` helper via `std::process::Command::new(bin())` (no `overmind_bin()` placeholder) plus the proven `install_fake_gh` PATH-shim.
 

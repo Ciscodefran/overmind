@@ -75,12 +75,49 @@ CHANGED="$(git -C "$ROOT" diff --stat origin/main -- \
 [[ -z "$CHANGED" ]] || fail "freeze breach (dispatch_guard/plan_gate/workpad/reconciliation/state changed): $CHANGED"
 ok "freeze dispatch_guard.rs/plan_gate.rs/workpad.rs/reconciliation.rs/state.rs byte-unchanged"
 
-# --- Phase-2a/2b/#71 non-regression: chain the prior slice's FINAL smoke
-# exactly as slice71_e2e chained slice64_e2e (re-use, no new mechanism).
-if ! ( cd "$ROOT" && OVERMIND_E2E=1 bash scripts/test/slice71_e2e.sh >/dev/null 2>&1 ); then
-  fail "slice71_e2e (Phase-2a/2b/#71 non-regression) regressed (AC7)"
+# --- Phase-2a/2b/#71 non-regression. NOTE: slice72 does NOT transitively
+# chain slice71_e2e, because slice71_e2e chains slice64_e2e whose blanket
+# `git diff origin/main -- crates/master/src/dispatch.rs` byte-freeze (a
+# Phase-2b scope boundary) is SUPERSEDED by #72's legitimate additive
+# `dispatch_once_reconciled` wrapper (the AC1/AC3 deliverable). This is
+# the exact precedent slice64_e2e itself set: it does not chain
+# slice45_e2e (documenting its case-3 re-claim is "superseded by slice51
+# AC3") — it chains the authoritative Phase-2a gate slice51_e2e and
+# re-runs the intervening integration suites directly. We apply that
+# documented pattern at the #72 layer. #72's OWN scope boundary is
+# enforced above (dispatch_guard/plan_gate/workpad/reconciliation/state
+# byte-unchanged; dispatch.rs is legitimately additive-only and NOT
+# frozen by #72).
+#
+# (a) #71 reconciliation substrate, run directly (slice71_e2e's own
+# scope — zero dispatch.rs conflict): the reconciliation enums/
+# transition matrix/persistence + the v8 migration & v7->v8 compat.
+if ! ( cd "$ROOT" && cargo test -p overmind reconciliation >/dev/null 2>&1 ); then
+  fail "#71 reconciliation substrate regressed (AC7)"
 fi
-ok "AC7 Phase-2a/2b/#71 slice71_e2e still green (full prior-slice non-regression)"
+if ! ( cd "$ROOT" && \
+    cargo test -p overmind --lib state::v3_tests::migration_v8_creates_reconciliation_schema_additively >/dev/null 2>&1 && \
+    cargo test -p overmind --lib state::v3_tests::v7_db_with_phase2_rows_upgrades_to_v8_preserving_all_rows >/dev/null 2>&1 ); then
+  fail "#71 v8 migration / v7->v8 compat regressed (AC7)"
+fi
+ok "AC7 #71 reconciliation substrate + v8 migration/compat green"
+
+# (b) Phase-2b #62/#63 handoff integration, run directly (dispatch_
+# lifecycle + all_cooldown_lifecycle already ran above; handoff_
+# lifecycle is the remaining #63 suite — together = slice64_e2e's
+# combined #62/#63/#64 integration coverage).
+if ! ( cd "$ROOT" && cargo test -p overmind --test handoff_lifecycle >/dev/null 2>&1 ); then
+  fail "#63 handoff_lifecycle integration regressed (AC7)"
+fi
+ok "AC7 Phase-2b #62/#63/#64 integration suites green (direct)"
+
+# (c) Phase-2a authoritative gate: slice51_e2e is the canonical
+# reviewable-PR + dispatch-guard smoke (the exact gate slice64_e2e
+# chains; a pure behavioral smoke with no dispatch.rs freeze).
+if ! ( cd "$ROOT" && OVERMIND_E2E=1 bash scripts/test/slice51_e2e.sh >/dev/null 2>&1 ); then
+  fail "slice51_e2e (Phase-2a reviewable-PR + dispatch-guard) regressed (AC7)"
+fi
+ok "AC7 Phase-2a slice51_e2e still green (reviewable-PR + dispatch-guard preserved)"
 
 ELAPSED=$(( $(date +%s) - START_EPOCH ))
 (( ELAPSED < 720 )) || fail "wall clock ${ELAPSED}s exceeded 12 min sanity guard"

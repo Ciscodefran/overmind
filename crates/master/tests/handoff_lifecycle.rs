@@ -440,6 +440,219 @@ async fn token_exhaustion_safe_handoff_reroutes_to_different_account() {
     );
 }
 
+/// #63 idempotency guard — Case 3 (MULTI-REROUTE) regression. Pins
+/// gemini-code-assist's CRITICAL finding: keying the guard on the
+/// retry-chain ROOT globally disables every reroute after the first.
+/// Sequence: A genuinely fails → reroute A→B (Proceed, handoff #1
+/// from=A,to=B). Attempt B then GENUINELY fails (its lease released
+/// token_exhausted) → a fresh reroute MUST reroute B→C (Proceed,
+/// handoff #2 from=B,to=C, a 3rd stage_attempt retry_of=B on acct-c),
+/// NOT a short-circuit. Finally a spurious re-invocation after THAT
+/// (C's lease healthy/active) is still idempotent (short-circuit, no
+/// extra rows). Wall-clock-invariant: the latest-lease tiebreak is
+/// `rowid DESC`, so the most-recently-acquired lease always wins
+/// regardless of the seed's fixed NOW timestamp.
+///
+/// Under the rejected retry-chain-ROOT key this test FAILS at the
+/// B→C step: `from_sa` would resolve to the root SA_A on the 2nd
+/// reroute too, `handoff_event_exists_for_from(SA_A)` is already true
+/// (handoff #1), so the guard wrongly short-circuits — the legitimate
+/// B→C reroute never happens (no 2nd handoff, no 3rd stage_attempt).
+#[tokio::test]
+async fn multi_reroute_b_genuinely_fails_then_reroutes_b_to_c() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(
+            &[
+                acct("acct-a", "g-a"),
+                acct("acct-b", "g-b"),
+                acct("acct-c", "g-c"),
+            ],
+            AuditActorKind::Master,
+            NOW,
+        )
+        .await
+        .unwrap();
+    let wt = mk_worktree(true, true, true);
+    let job = job_row(63, "job-63", wt.path().to_str().unwrap());
+    store.claim_job(&job).await.unwrap();
+    seed_failed_attempt_on_a(&store, &job).await;
+    let wp = FakeWp::new();
+    wp.create(63, "## Overmind Workpad\nseed").await.unwrap();
+    let caps = RetryCaps {
+        stage_max_attempts: 5,
+        job_max_attempts: 9,
+    };
+
+    // ---- Case 1: A genuinely fails → reroute A→B (Proceed) ----
+    let out1 = reroute_or_pend(
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
+        GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out1, GateOutcome::Proceed), "A→B: {out1:?}");
+    let db = dir.path().join("state.db");
+    assert_eq!(count(&db, "SELECT count(*) FROM stage_attempts"), 2);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM handoff_events WHERE decision='retry'"
+        ),
+        1
+    );
+
+    // ---- B GENUINELY fails: release B's (latest) lease as a failure,
+    // exactly as a real failed execute attempt's lease is released. The
+    // selector excludes the cooled acct-a; "B" is whichever of acct-b/
+    // acct-c it landed on — derive it instead of hard-coding. ----
+    let l_b = store
+        .get_account_lease_for_job_latest(&job.job_id)
+        .await
+        .unwrap()
+        .expect("B's lease exists");
+    let b_acct = l_b.account_id.clone();
+    assert_ne!(b_acct, "acct-a", "A→B rerouted off the exhausted account");
+    assert!(
+        l_b.released_at.is_none(),
+        "B holds the active rerouted lease"
+    );
+    store
+        .release_lease(
+            &l_b.lease_id,
+            overmind::accounts::ReleaseReason::TokenExhausted,
+            NOW,
+            Some("attempt B genuinely failed"),
+        )
+        .await
+        .unwrap();
+    // Make B the exhausted selection so the production D13 cooldown
+    // path hard-filters B's account on the next reroute → forces the
+    // remaining third account (mirrors how the seed makes acct-a the
+    // exhausted account).
+    store
+        .record_selection(
+            &overmind::account_selector::SelectionRecordInput {
+                job_id: job.job_id.clone(),
+                attempt_id: job.attempt_id.clone(),
+                stage: "execute".to_string(),
+                policy_name: "default".to_string(),
+                eligible_count: 2,
+                excluded_count: 1,
+                selected_account_id: Some(b_acct.clone()),
+                selected_alias: Some(format!("{b_acct}-alias")),
+                selected_group: Some(format!("g-{}", &b_acct[5..])),
+                selected_rank: Some(0),
+                diversity_outcome: "not_applicable".to_string(),
+                outcome_kind: "selected".to_string(),
+                no_selection_reason: None,
+            },
+            "B selection",
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    // ---- Case 3: a fresh reroute MUST reroute B→C (Proceed) ----
+    let out2 = reroute_or_pend(
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
+        GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out2, GateOutcome::Proceed),
+        "B→C MUST reroute (not blocked by the guard): {out2:?}"
+    );
+    // a 3rd stage_attempt, retry_of = B's stage_attempt.
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM stage_attempts"),
+        3,
+        "a 3rd (B→C) stage_attempt"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "SELECT count(*) FROM stage_attempts \
+                 WHERE retry_of_stage_attempt_id='{}'",
+                l_b.stage_attempt_id
+            )
+        ),
+        1,
+        "the 3rd attempt is retry-of B"
+    );
+    // a 2nd handoff_events row, from = B's stage_attempt.
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM handoff_events"),
+        2,
+        "a 2nd handoff row for B→C"
+    );
+    assert_eq!(
+        count(
+            &db,
+            &format!(
+                "SELECT count(*) FROM handoff_events \
+                 WHERE from_stage_attempt_id='{}' AND decision='retry'",
+                l_b.stage_attempt_id
+            )
+        ),
+        1,
+        "handoff #2 is from=B, decision=retry"
+    );
+    // the rerouted lease is on a THIRD account ≠ acct-a (cooled by the
+    // seed path) and ≠ B's account (cooled by the D13 path above).
+    let l_c = store
+        .get_account_lease_for_job_latest(&job.job_id)
+        .await
+        .unwrap()
+        .expect("C's lease exists");
+    assert!(
+        l_c.released_at.is_none() && l_c.account_id != "acct-a" && l_c.account_id != b_acct,
+        "B→C landed on a fresh 3rd account (got {})",
+        l_c.account_id
+    );
+
+    // ---- Spurious re-invocation AFTER B→C (C's lease active) is
+    // still idempotent: short-circuit, no extra rows. ----
+    let out3 = reroute_or_pend(
+        63,
+        wt.path(),
+        &wp,
+        &store,
+        caps,
+        COOLDOWN_POLICY,
+        GateOutcome::Failed(overmind::stage::ReasonCode::InvalidStageOutput),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(out3, GateOutcome::Failed(_)),
+        "spurious re-invocation after B→C short-circuits: {out3:?}"
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM stage_attempts"),
+        3,
+        "no extra attempt on spurious re-invocation"
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM handoff_events"),
+        2,
+        "no extra handoff row on spurious re-invocation"
+    );
+}
+
 #[tokio::test]
 async fn plain_test_failure_returns_original_failed_with_no_manifest() {
     // MAJOR-3: a non-exhaustion failure must NOT write a manifest nor a

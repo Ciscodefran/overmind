@@ -2419,6 +2419,32 @@ impl StateStore {
         .context("spawn_blocking get_handoff_event")?
     }
 
+    /// #63 (MINOR-1, idempotency): is `stage_attempt_id` the
+    /// `to_stage_attempt_id` (the REROUTE TARGET) of an existing
+    /// `handoff_events` row? Distinguishes a spurious re-invocation
+    /// (the latest attempt is the healthy *target* of a completed
+    /// reroute — Case 2) from a genuine subsequent failure of that
+    /// attempt (Case 3). The caller pairs this with the latest lease's
+    /// release state to tell the two apart. Read-only.
+    pub async fn handoff_event_exists_for_to(&self, to_stage_attempt_id: &str) -> Result<bool> {
+        let pool = self.pool.clone();
+        let to_sa = to_stage_attempt_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM handoff_events
+                     WHERE to_stage_attempt_id=?1",
+                    rusqlite::params![to_sa],
+                    |r| r.get(0),
+                )
+                .context("handoff_event_exists_for_to")?;
+            Ok(n > 0)
+        })
+        .await
+        .context("spawn_blocking handoff_event_exists_for_to")?
+    }
+
     /// #63 (MINOR-1): does a terminal `handoff_events` row already
     /// exist for this FAILED `from_stage_attempt_id`? Used as the
     /// single-shot idempotency guard so a re-invocation of

@@ -1584,12 +1584,59 @@ pub async fn reroute_or_pend(
         .as_ref()
         .and_then(|s| s.selected_account_id.clone());
 
-    let from_sa = match state.get_account_lease_for_job_latest(&job.job_id).await? {
-        Some(l) => l.stage_attempt_id,
+    // #63 idempotency guard — per-FAILED-ATTEMPT key with
+    // re-invocation detection. `from_sa` is the stage_attempt of the
+    // job's LATEST lease: that is precisely the attempt that just ran
+    // and (genuinely) failed, so a reroute records
+    // `handoff_events(from=<that attempt>)`. This key is correct for
+    // all three cases below; the guard then has to short-circuit ONLY
+    // the spurious re-invocation:
+    //
+    //  1. Single reroute (happy path): A genuinely failed. Latest
+    //     lease = A's lease, `from_sa=A`. No handoff has A as `from`
+    //     and A is not the `to` of any handoff → guard does not fire →
+    //     reroute A→B, record handoff(from=A, to=B).
+    //  2. Spurious re-invocation: A already rerouted to B, B's lease is
+    //     still ACTIVE (nothing new failed). Latest lease = B's lease,
+    //     `from_sa=B`. B IS the `to` of handoff(A→B) and B's lease is
+    //     not released → this is a duplicate call over an
+    //     already-handled failure → SHORT-CIRCUIT (Ok(failed_outcome)).
+    //  3. Multi-reroute: after A→B, attempt B GENUINELY fails (B's
+    //     lease released with a failure reason). Latest lease = B's
+    //     (released) lease, `from_sa=B`. B is the `to` of handoff(A→B)
+    //     BUT B's lease is released → a real new failure → guard does
+    //     NOT fire → reroute B→C, record handoff(from=B, to=C).
+    //
+    // The discriminator between (2) and (3) — both have `from_sa=B` and
+    // an existing handoff with `to=B` — is the LATEST LEASE'S RELEASE
+    // STATE: active ⇒ B never failed ⇒ spurious (2); released ⇒ B
+    // failed ⇒ genuine (3). This is durable in `account_leases` and
+    // invocation-stable (it does not depend on wall-clock ordering:
+    // `get_account_lease_for_job_latest` breaks ties by `rowid DESC`,
+    // so the most-recently-inserted lease — always the rerouted one —
+    // wins regardless of the seed's fixed-timestamp foot-gun).
+    let latest_lease = state.get_account_lease_for_job_latest(&job.job_id).await?;
+    let from_sa = match &latest_lease {
+        Some(l) => l.stage_attempt_id.clone(),
         None => format!("execute-{}-{}", job.job_id, job.attempt_id),
     };
 
-    if state.handoff_event_exists_for_from(&from_sa).await? {
+    // Clause A — this attempt already rerouted (it is the `from` of a
+    // handoff): a duplicate call over the same handled failure.
+    let already_rerouted_from = state.handoff_event_exists_for_from(&from_sa).await?;
+    // Clause B — this attempt is the healthy TARGET of a prior reroute
+    // (`to` of a handoff) AND its lease is still active: a spurious
+    // re-invocation after a completed reroute where nothing new failed
+    // (Case 2). If the latest lease is RELEASED the attempt genuinely
+    // failed and must be allowed to reroute (Case 3).
+    let latest_lease_active = latest_lease
+        .as_ref()
+        .map(|l| l.released_at.is_none())
+        .unwrap_or(false);
+    let spurious_reinvocation_of_completed_reroute =
+        latest_lease_active && state.handoff_event_exists_for_to(&from_sa).await?;
+
+    if already_rerouted_from || spurious_reinvocation_of_completed_reroute {
         return Ok(failed_outcome);
     }
 

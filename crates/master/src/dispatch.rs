@@ -829,6 +829,113 @@ pub async fn dispatch_once(
     Ok((final_plan, summary))
 }
 
+/// #72 D7/AC1/AC2/AC3/AC4: the reconciliation-first dispatch wrapper.
+/// ADDITIVE — bare `dispatch_once` is byte-FROZEN (#62-safe); this is
+/// the operator dispatch path (the `dispatch-once` CLI routes here).
+/// Mirrors `plan_gate.rs::dispatch_once_with_pending`'s relationship to
+/// the frozen `dispatch_once`: it composes AROUND it. For each ready
+/// candidate it runs the reconciliation guard with the REAL `workpad` +
+/// `gh` BEFORE any lease: a `Proceed` OR `Resume` decision CONTINUES
+/// (the AC1/AC5 resume path — behavior-equivalent to today; preserves
+/// #64's all-cooldown-resume contract), every conflict
+/// (`Blocked`/`PendingAttach`/`Failed`/`Done`/`Requeue`) is downgraded
+/// to a `Skip{AmbiguousReconcile}` (NO lease, NO worker/lane) and
+/// surfaced via `tracing::warn!`. The continuing issues are passed to
+/// the byte-frozen `dispatch_once` via an in-process filtered
+/// `ReadyCandidateSource`, so its existing acquire/record/touch
+/// machinery runs UNCHANGED for them. SEPARATE from the byte-frozen #51
+/// claim-time duplicate-dispatch guard.
+pub async fn dispatch_once_reconciled(
+    cfg: &crate::config::MasterConfig,
+    state: &crate::state::StateStore,
+    source: &dyn ReadyCandidateSource,
+    workpad: &dyn crate::workpad::WorkpadStore,
+    gh: &dyn crate::reconcile_guard::BoundedPrLookup,
+    now: &str,
+) -> anyhow::Result<(DispatchPlan, DispatchSummary)> {
+    use anyhow::Context as _;
+
+    // ---- 1. THE one bounded GitHub call (same as dispatch_once AC7).
+    let ready: Vec<u64> = source
+        .list_ready()
+        .await
+        .context("dispatch_once_reconciled: listing ready-for-agent candidates")?;
+
+    // ---- 2. Gate each ready candidate with the REAL workpad + gh
+    // BEFORE any lease. Proceed/Resume continue; conflicts are gated.
+    let mut continuing: Vec<u64> = Vec::with_capacity(ready.len());
+    let mut gated: Vec<DispatchAction> = Vec::new();
+    for issue in ready {
+        let recon =
+            crate::reconcile_guard::reconcile_before_dispatch(issue, state, workpad, gh, now)
+                .await
+                .with_context(|| {
+                    format!("dispatch_once_reconciled: reconcile gate for issue {issue}")
+                })?;
+        if matches!(
+            recon.decision,
+            crate::reconciliation::ReconciliationDecision::Proceed
+                | crate::reconciliation::ReconciliationDecision::Resume
+        ) {
+            continuing.push(issue);
+        } else {
+            tracing::warn!(
+                "dispatch_once_reconciled: issue {issue} GATED by the reconciliation guard \
+                 (decision={} recovery={}): {}",
+                recon.decision.as_str(),
+                recon.recovery.as_str(),
+                recon.rationale
+            );
+            gated.push(DispatchAction::Skip {
+                issue_number: issue,
+                reason: CandidateDisposition::AmbiguousReconcile,
+            });
+        }
+    }
+
+    // ---- 3. Delegate the continuing candidates to the BYTE-FROZEN
+    // dispatch_once via an in-process filtered source (gated issues
+    // never enter its candidate list ⇒ they acquire NO lease).
+    struct FilteredSource(Vec<u64>);
+    #[async_trait::async_trait]
+    impl ReadyCandidateSource for FilteredSource {
+        async fn list_ready(&self) -> anyhow::Result<Vec<u64>> {
+            Ok(self.0.clone())
+        }
+    }
+    let filtered = FilteredSource(continuing);
+    let (inner_plan, _inner_summary) = crate::dispatch::dispatch_once(cfg, state, &filtered, now)
+        .await
+        .context("dispatch_once_reconciled: dispatch_once (continuing candidates)")?;
+
+    // ---- 4. Merge the gated Skips with the frozen inner plan and
+    // recompute the summary (same shape dispatch_once recomputes).
+    let mut actions = inner_plan.actions;
+    actions.extend(gated);
+    let mut started = 0u32;
+    let mut skipped = 0u32;
+    let mut no_eligible = 0u32;
+    let mut queued = 0u32;
+    for a in &actions {
+        match a {
+            DispatchAction::Start { .. } => started += 1,
+            DispatchAction::Skip { .. } => skipped += 1,
+            DispatchAction::NoEligibleAccount { .. } => no_eligible += 1,
+            DispatchAction::Queued { .. } => queued += 1,
+        }
+    }
+    let summary = DispatchSummary {
+        started,
+        skipped,
+        no_eligible,
+        queued,
+        lane_capacity: inner_plan.summary.lane_capacity,
+        in_flight_before: inner_plan.summary.in_flight_before,
+    };
+    let final_plan = DispatchPlan { actions, summary };
+    Ok((final_plan, summary))
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;

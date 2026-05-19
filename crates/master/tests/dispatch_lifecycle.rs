@@ -6,10 +6,16 @@
 
 use std::io::Write;
 
+use overmind::account_selector::{DiversityOutcome, SelectionRecordInput};
 use overmind::accounts::{AccountSnapshotInput, AuditActorKind, LeaseAcquireOutcome, LeaseRequest};
-use overmind::dispatch::{dispatch_once, DispatchAction, ReadyCandidateSource};
+use overmind::dispatch::{
+    dispatch_once, dispatch_once_reconciled, CandidateDisposition, DispatchAction,
+    ReadyCandidateSource,
+};
+use overmind::reconcile_guard::BoundedPrLookup;
 use overmind::state::{JobRow, StateStore};
 use overmind::token_classifier::CooldownRecordInput;
+use overmind::workpad::{WorkpadComment, WorkpadStore};
 
 /// Test-local fake (the crate's own `FakeReadyCandidateSource` is
 /// `#[cfg(test)]`-gated and therefore NOT visible to this external
@@ -489,5 +495,450 @@ async fn dispatch_once_no_migration_schema_stays_at_current_version() {
         schema_version(&db),
         8,
         "dispatch_once must not migrate the schema"
+    );
+}
+
+// ---- AC7: dispatch_once_reconciled integration tests ---------------------
+
+// Test-local fakes (the crate's own `FakeWorkpadStore`/`FakeBoundedPrLookup`
+// are `#[cfg(test)]`-gated inside the crate and NOT visible to this
+// external integration-test crate). `FakeWp` mirrors
+// `all_cooldown_lifecycle.rs:32-70` EXACTLY; `FakeBoundedPrLookup` is the
+// minimal external impl of the `pub` `BoundedPrLookup` trait.
+struct FakeWp(
+    std::sync::Mutex<std::collections::HashMap<u64, WorkpadComment>>,
+    std::sync::atomic::AtomicU64,
+);
+impl FakeWp {
+    fn new() -> Self {
+        FakeWp(
+            std::sync::Mutex::new(std::collections::HashMap::new()),
+            std::sync::atomic::AtomicU64::new(1),
+        )
+    }
+}
+#[async_trait::async_trait]
+impl WorkpadStore for FakeWp {
+    async fn find(&self, issue: u64) -> anyhow::Result<Option<WorkpadComment>> {
+        Ok(self.0.lock().unwrap().get(&issue).cloned())
+    }
+    async fn create(&self, issue: u64, body: &str) -> anyhow::Result<WorkpadComment> {
+        let id = self
+            .1
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .to_string();
+        let c = WorkpadComment {
+            id,
+            body: body.to_string(),
+        };
+        self.0.lock().unwrap().insert(issue, c.clone());
+        Ok(c)
+    }
+    async fn update(&self, issue: u64, comment_id: &str, body: &str) -> anyhow::Result<()> {
+        let mut g = self.0.lock().unwrap();
+        let c = g
+            .get_mut(&issue)
+            .filter(|c| c.id == comment_id)
+            .ok_or_else(|| anyhow::anyhow!("fake: update of unknown Workpad"))?;
+        c.body = body.to_string();
+        Ok(())
+    }
+}
+
+struct FakeBoundedPrLookup {
+    number: Option<String>,
+}
+#[async_trait::async_trait]
+impl BoundedPrLookup for FakeBoundedPrLookup {
+    async fn open_pr_for_branch(&self, _branch: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.number.clone())
+    }
+}
+
+/// AC7-1: clean proceed — a brand-new ready issue with no prior claim
+/// still Starts through the `dispatch_once_reconciled` wrapper (the
+/// guard is a no-op pass-through on Proceed; behaviour is unchanged
+/// from #62's bare `dispatch_once`).
+#[tokio::test]
+async fn dispatch_once_clean_proceed_starts_unchanged() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(2);
+    let src = FakeReadyCandidateSource { numbers: vec![910] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+    assert_eq!(summary.started, 1, "clean issue Starts: {plan:?}");
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        DispatchAction::Start {
+            issue_number: 910,
+            ..
+        }
+    )));
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM account_leases WHERE released_at IS NULL"
+        ),
+        1,
+        "clean proceed acquires exactly one lease (unchanged behaviour)"
+    );
+    // The guard recorded NO decision on a Proceed.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM reconciliation_decisions"),
+        0,
+        "Proceed records no reconciliation decision"
+    );
+}
+
+/// AC7-2: duplicate active job — a prior `executing` job (NOT leased,
+/// so #62 would Tier-A resume it) is now GATED through the
+/// `dispatch_once_reconciled` wrapper: the reconciliation guard
+/// classifies `Blocked` (a duplicate-run conflict) ⇒ the issue never
+/// enters the byte-frozen `dispatch_once` candidate list ⇒ surfaced as
+/// Skip{AmbiguousReconcile}, NO lease.
+#[tokio::test]
+async fn dispatch_once_duplicate_active_job_is_gated_no_lease() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    store
+        .claim_job(&job_row(920, "job-920", "executing", "execute", None))
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(4);
+    let src = FakeReadyCandidateSource { numbers: vec![920] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+    assert_eq!(summary.started, 0, "active job must NOT Start: {plan:?}");
+    assert!(
+        plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Skip {
+                issue_number: 920,
+                reason: CandidateDisposition::AmbiguousReconcile,
+            }
+        )),
+        "gated active job downgraded to Skip{{AmbiguousReconcile}}: {plan:?}"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM account_leases"),
+        0,
+        "duplicate-run prevention: NO lease acquired before the gate"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM reconciliation_decisions WHERE job_id='job-920'"
+        ),
+        1,
+        "the gating decision is recorded (AC6)"
+    );
+}
+
+/// AC7-3: duplicate PR — PRE-#72-PLANNER NON-REGRESSION (honest framing,
+/// Patch 6). This test does NOT exercise the #72 reconciliation gate:
+/// the pre-existing #51/#62 PURE planner Skips a durable-`pr_number` row
+/// as `ActivePr` BEFORE the candidate ever reaches `dispatch_once`'s
+/// Start arm, so the #72 gate never runs for issue 930. It asserts only
+/// that the pre-#72 duplicate-PR prevention still holds (issue NOT
+/// Started, NO lease, DB-first, no gh). The #72 gate's duplicate-PR &
+/// `Done` classification is GENUINELY covered by the `reconcile_guard`
+/// unit tests (`d5_2_*`, `db_first_pr_skips_the_bounded_gh_call`,
+/// `ambiguous_workpad_pr_opened_triggers_bounded_gh`) + the
+/// `reconcile-dispatch` CLI verb + the `dispatch_once_reconciled`
+/// Workpad-aware integration test below — NOT by this test.
+#[tokio::test]
+async fn dispatch_once_duplicate_pr_db_first_no_lease() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    store
+        .claim_job(&job_row(930, "job-930", "verifying", "verify", Some("777")))
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(4);
+    let src = FakeReadyCandidateSource { numbers: vec![930] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+    assert_eq!(summary.started, 0, "duplicate PR must NOT Start: {plan:?}");
+    // Pre-#72-planner non-regression: #51/#62's pure planner Skips a
+    // pr_number row as ActivePr BEFORE the walk, so it never reaches the
+    // Start arm and the #72 gate is NOT exercised here. This asserts the
+    // pre-existing duplicate-PR prevention only: issue NOT started, NO
+    // lease/PR-redispatch (DB-first, no gh).
+    assert!(
+        !plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Start {
+                issue_number: 930,
+                ..
+            }
+        )),
+        "issue 930 (durable PR) must never Start: {plan:?}"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM account_leases"),
+        0,
+        "pre-#72 duplicate-PR prevention: NO lease (DB-first, no gh)"
+    );
+}
+
+/// AC7-4: parked-`pending` job RESUMES through the gate (Patch 1 + Patch
+/// 3 semantics). This case REACHES the #72 gate's `Resume` continuation
+/// path. Setup: claim issue 940 as `executing`, record an `all_cooldown`
+/// selection (simulating the durable state left by a prior
+/// `dispatch_once_with_pending` all-cooldown parking cycle), then
+/// transition it to `pending` via `set_job_state`. Then dispatch:
+/// the parked `pending` job (consistent evidence, no lease, no PR, no
+/// observable Workpad disagreement) classifies `Resume` — a LEGITIMATE
+/// NON-CONFLICTING CONTINUATION (the AC1/AC5 resume path) — so it
+/// CONTINUES to lease acquisition and is STARTED, and NO gating
+/// reconciliation decision row is recorded for a clean Resume. (This is
+/// the Proceed-or-Resume-continues rule that keeps #64's all-cooldown-
+/// resume contract passing.)
+#[tokio::test]
+async fn dispatch_once_parked_pending_resumes_through_gate() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    // Claim issue 940 as `executing` (the starting state before parking).
+    store
+        .claim_job(&job_row(940, "job-940", "executing", "execute", None))
+        .await
+        .unwrap();
+    // Record an `all_cooldown` selection (the durable evidence that
+    // `dispatch_once_with_pending` leaves behind; makes `parked_all_cooldown=true`
+    // so bare `dispatch_once` can resume it as Tier-A).
+    store
+        .record_selection(
+            &SelectionRecordInput {
+                job_id: "job-940".to_string(),
+                attempt_id: "job-940-att-1".to_string(),
+                stage: "execute".to_string(),
+                policy_name: "p-default".to_string(),
+                eligible_count: 0,
+                excluded_count: 1,
+                selected_account_id: None,
+                selected_alias: None,
+                selected_group: None,
+                selected_rank: None,
+                diversity_outcome: DiversityOutcome::NotApplicable.as_str().to_string(),
+                outcome_kind: "all_cooldown".to_string(),
+                no_selection_reason: None,
+            },
+            "{}",
+            NOW,
+        )
+        .await
+        .unwrap();
+    // Transition to `pending` (mirrors `write_all_cooldown_pending`'s
+    // `set_job_state(...,"pending",...)` — the LOAD-BEARING DB state that
+    // makes the next round's `parked_all_cooldown=true` Tier-A promotion work).
+    store
+        .set_job_state("job-940", "pending", "execute", NOW)
+        .await
+        .unwrap();
+
+    let (_f, cfg) = mk_cfg(1); // exactly ONE lane (mirror #64)
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let db = dir.path().join("state.db");
+
+    // The parked `pending` job classifies `Resume` (consistent evidence,
+    // no lease/PR, no observable Workpad disagreement) ⇒ the gate is a
+    // no-op pass-through; the issue continues to bare `dispatch_once`
+    // which detects `parked_all_cooldown=true` (from the `all_cooldown`
+    // selection row) + account not cooled ⇒ Tier-A promotion ⇒ Started.
+    // A clean Resume records NO gating decision row.
+    let later = "2026-05-19T02:00:00.000Z";
+    let src = FakeReadyCandidateSource { numbers: vec![940] };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.started, 1,
+        "the parked pending job RESUMES into a Start (Resume continues like Proceed): {plan:?}"
+    );
+    assert!(
+        plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Start {
+                issue_number: 940,
+                ..
+            }
+        )),
+        "issue 940 Started via the Resume continuation path: {plan:?}"
+    );
+    assert!(
+        !plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Skip {
+                issue_number: 940,
+                reason: CandidateDisposition::AmbiguousReconcile,
+            }
+        )),
+        "a clean Resume must NOT be downgraded to Skip{{AmbiguousReconcile}}: {plan:?}"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM account_leases WHERE released_at IS NULL"
+        ),
+        1,
+        "the resumed pending job holds exactly one lease"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM reconciliation_decisions WHERE job_id='job-940'"
+        ),
+        0,
+        "a clean Resume is a non-conflicting continuation — NO gating decision row recorded (Patch-1/Patch-3 semantics)"
+    );
+}
+
+/// AC7-5: ambiguous source-of-truth — PRE-#72-PLANNER NON-REGRESSION
+/// (honest framing, Patch 6). This test does NOT exercise the #72
+/// reconciliation gate: the pre-existing #51/#62 PURE planner maps any
+/// non-empty prior row in an unknown jobs.state to a reject/surface
+/// `AmbiguousReconcile` Skip BEFORE the candidate reaches
+/// `dispatch_once`'s Start arm, so the #72 gate never runs for issue
+/// 950. It asserts only that the pre-#72 ambiguous-prior prevention
+/// still holds (issue NOT Started, NO lease). The #72 gate's ambiguous /
+/// `PendingAttach` classification is GENUINELY covered by the
+/// `reconcile_guard` unit tests (`d5_6_*`, `d5_total_*`,
+/// `invariant_never_proceed_*`) + the `reconcile-dispatch` CLI verb +
+/// the `dispatch_once_reconciled` Workpad-aware integration test — NOT
+/// by this test.
+#[tokio::test]
+async fn dispatch_once_ambiguous_source_of_truth_is_gated() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    // An unknown jobs.state — #51/#62's frozen pure planner maps any
+    // non-empty prior row to a reject/surface verdict BEFORE the walk,
+    // so the #72 gate is NOT exercised here.
+    store
+        .claim_job(&job_row(950, "job-950", "weird-unknown", "plan", None))
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(4);
+    let src = FakeReadyCandidateSource { numbers: vec![950] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.started, 0,
+        "ambiguous prior must NOT Start: {plan:?}"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM account_leases"),
+        0,
+        "pre-#72 ambiguous-prior prevention: NO lease"
+    );
+}
+
+/// AC2/AC4 at the REAL dispatch path: a Workpad-aware integration case
+/// proving `dispatch_once_reconciled` consults the REAL (test-fake)
+/// Workpad + bounded gh. A prior `verifying` job with NO durable
+/// `pr_number` but a Workpad whose machine block is `pr_opened` is
+/// AMBIGUOUS ⇒ the wrapper consults the bounded gh (which finds PR
+/// #424) ⇒ the guard classifies `Done` ⇒ gated, NO lease, decision
+/// recorded. This is the case the bare byte-frozen `dispatch_once`
+/// (no Workpad/gh) could NEVER detect — it is the AC2/AC4 coverage at
+/// the operator dispatch path.
+#[tokio::test]
+async fn dispatch_once_reconciled_consults_workpad_and_bounded_gh() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    // Prior job, NO durable pr_number (DB inconclusive on PR).
+    store
+        .claim_job(&job_row(960, "job-960", "verifying", "verify", None))
+        .await
+        .unwrap();
+    // A Workpad whose machine block says pr_opened (issue-side source) —
+    // disagrees with the DB (no pr_number) ⇒ ambiguous ⇒ bounded gh.
+    let wp = FakeWp::new();
+    wp.create(
+        960,
+        &overmind::workpad::render_workpad_body(&overmind::workpad::WorkpadClaim {
+            job_id: "job-960".into(),
+            attempt_id: "job-960-att-1".into(),
+            issue_number: 960,
+            state: overmind::workpad::WorkpadState::PrOpened,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: "verify".into(),
+            updated_at: NOW.into(),
+            last_heartbeat_at: None,
+            blocked: None,
+        }),
+    )
+    .await
+    .unwrap();
+    // The bounded gh lookup finds an existing PR for the branch.
+    let gh = FakeBoundedPrLookup {
+        number: Some("424".into()),
+    };
+    let (_f, cfg) = mk_cfg(4);
+    let src = FakeReadyCandidateSource { numbers: vec![960] };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.started, 0,
+        "Workpad pr_opened + gh-found PR ⇒ Done ⇒ NOT Started: {plan:?}"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM account_leases"),
+        0,
+        "Workpad/gh-detected duplicate-PR: NO lease"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM reconciliation_decisions WHERE job_id='job-960'"
+        ),
+        1,
+        "the Done (conflict) decision is recorded (AC6) — proves the wrapper consulted the real Workpad + bounded gh (AC2/AC4)"
     );
 }

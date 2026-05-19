@@ -831,8 +831,25 @@ fn render_with_guide_preserves_canonical_block_and_adds_a_second() {
     for u in &g.blocked_unsafe_actions {
         assert!(body.contains(u), "unsafe action {u:?} must be shown");
     }
-    // (e) sanitized: no account/lease leak anywhere in the body.
-    assert!(!body.contains("acct-"), "account leak in body");
+    // (e) sanitization scope (adjudicated #76 plan defect 1, caught by
+    // the Task-4 implementer halt — lesson 9): #76's AC3 guarantee is
+    // about the GUIDE section it ADDS, NOT the canonical WorkpadClaim
+    // block. That block is the FROZEN Phase-2a `## Overmind Workpad`
+    // machine contract — it deliberately serializes
+    // `WorkpadClaim.account` (see workpad.rs
+    // `body_starts_with_exact_heading_and_has_canonical_json`, which
+    // asserts `v["account"]`), and #76 preserves it BYTE-FOR-BYTE (D7).
+    // So assert the ADDED guide block is sanitized AND that the
+    // canonical block is preserved verbatim (incl. its account field).
+    assert!(
+        !pj.contains("acct-"),
+        "the #76 guide block must not leak the account slug: {pj}"
+    );
+    assert_eq!(pg.account_group, REDACTED_ACCOUNT_GROUP);
+    assert_eq!(
+        v["account"], "acct-secret-77",
+        "canonical Phase-2a claim block preserved verbatim (D7)"
+    );
 }
 
 #[test]
@@ -1019,7 +1036,11 @@ async fn orchestrator_attaches_a_guide_to_a_pending_attach_job_single_comment() 
     let pj = extract_pending_attach_json(&body).expect("guide present");
     let g: PendingAttachGuide = serde_json::from_str(&pj).unwrap();
     assert_eq!(g.recovery_reason, RecoveryReason::LostSession);
-    assert!(!body.contains("acct-"));
+    // Sanitization is scoped to the #76-ADDED guide block (the
+    // canonical Phase-2a claim block legitimately carries `account` and
+    // is preserved verbatim — adjudicated #76 plan defect 1).
+    assert!(!pj.contains("acct-"), "guide block must not leak account: {pj}");
+    assert_eq!(g.account_group, "redacted");
     // idempotent: 2nd pass yields a byte-identical body, still 1 comment.
     let _ = render_pending_attach_guides(&st, &wp, "2026-05-20T00:03:00Z")
         .await
@@ -1416,11 +1437,15 @@ async fn run_one(
         serde_json::from_str(&extract_json_block(&body).unwrap()).unwrap();
     assert_eq!(cv["job_id"], format!("job-{issue}"));
     assert!(cv.get("recovery_reason").is_none());
-    // sanitization: no account/lease/credential leak anywhere.
-    assert!(!body.contains("acct-"), "account leak: {body}");
+    // Sanitization (adjudicated #76 plan defect 1): the account-leak
+    // check is scoped to the #76-ADDED guide block — the canonical
+    // Phase-2a claim block legitimately serializes `WorkpadClaim.account`
+    // and is preserved verbatim (D7). The lease id is NEVER emitted
+    // anywhere by #76, so its absence is a valid WHOLE-body check.
+    let pj = extract_pending_attach_json(&body).expect("guide json present");
+    assert!(!pj.contains("acct-"), "guide block account leak: {pj}");
     assert!(!body.contains("lease-secret"), "lease leak: {body}");
-    let g: PendingAttachGuide =
-        serde_json::from_str(&extract_pending_attach_json(&body).unwrap()).unwrap();
+    let g: PendingAttachGuide = serde_json::from_str(&pj).unwrap();
     assert_eq!(g.account_group, "redacted");
     // human summary present.
     assert!(body.contains(&g.next_safe_action));
@@ -2143,6 +2168,8 @@ Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>"
 **2. Placeholder scan:** no TBD/TODO/"handle edge cases"/"similar to Task N"; every code step has complete code. The "implementer note"s (Task 5 unit-store, Task 6 `InMemWorkpad`+`tmp_db`, Task 7 cli harness) cite the EXACT verified sibling precedents (`stage_output_trust_lifecycle.rs:14-19,103,106`, `restart_recovery_lifecycle.rs:10-11,76-77`, `cli.rs:2186-2330`) and the plan code is exact (not "adapt the name"); they are scope/precedent anchors, not placeholders. ✓
 
 **3. Type consistency:** `RecoveryReason`/`ActionGuidance`/`PendingAttachGuide`/`VerifiedPendingAttach`/`PendingAttachReport` and the fns `classify_recovery_reason`/`needs_pending_attach`(4-arg)/`action_guidance`/`sanitize_evidence_path`/`build_pending_attach_guide`/`render_pending_attach_section`/`render_workpad_with_pending_attach`/`extract_pending_attach_json`/`render_pending_attach_guides` are spelled identically across Tasks 1-8, the workpad.rs re-export, main.rs, and both test files. `needs_pending_attach` is the 4-arg `(decision, recovery, lane, claim)` form EVERYWHERE (D4, Task 2 impl+test, Task 5 orchestrator call site). `RecoveryAction`/`ReconciliationDecision`/`LaneState`/`JobClaimState` match the frozen reconciliation.rs names. CLI verb `render-pending-attach`/`Commands::RenderPendingAttach`/`run_render_pending_attach` consistent. ✓
+
+**5. Execution-time adjudication — #76 plan defect 1 (caught by the Task-4 implementer halt-discipline, lesson 9 third net; the adversarial review + author self-review missed it):** the Task-4/5/6 test fixtures set the `WorkpadClaim`/JobRow `account` to `acct-…` and asserted `!body.contains("acct-")` over the WHOLE rendered body. But `crate::workpad::render_workpad_body` (frozen Phase-2a) deliberately serializes `WorkpadClaim.account` into the canonical first ```json block — proven by the existing `workpad.rs` test `body_starts_with_exact_heading_and_has_canonical_json` asserting `v["account"]=="acct-1"`. #76 preserves that canonical block BYTE-FOR-BYTE (D7); its AC3 guarantee is about the GUIDE section it ADDS. Adjudication: every "no account leak" assertion is re-scoped to the #76-added guide block (`extract_pending_attach_json` + `account_group == REDACTED`); whole-body checks for values #76 NEVER emits (e.g. `lease-secret`) are retained as stronger checks; Task-4 additionally asserts the canonical block is preserved verbatim (`v["account"]=="acct-secret-77"`). Tasks 4/5/6 test code updated; impl code (Tasks 1-3, committed) unaffected — plan==code stays in sync. Spec reviewers must independently re-validate this scope is correct vs the real frozen Phase-2a Workpad contract.
 
 **4. Adversarial review adjudications baked in (pre-execution, per pipeline lesson 9):** an adversarial plan review found 3 CRITICAL + 2 IMPORTANT + 1 MINOR; ALL premises were re-verified against the real merged tree in this worktree and ALL fixes are now in the plan above:
 - **CRITICAL-1 (gate skipped `partial_execute`/`stale_stage_output` before classification — AC1 contradiction):** `needs_pending_attach` redesigned to the 4-arg FAIL-CLOSED "not provably-clean-steady-state" predicate (D4 + Task 2). All 6 Task-6 reason tuples re-traced through gate→classifier (first-match arms): each passes the gate AND hits its intended arm with no earlier interception — `ambiguous_restart`(arm4), `partial_execute`(arm3), `lost_session`(arm2), `stale_stage_output`(arm1), `duplicate_pr_ambiguity`(arm5), `manual_decision_required`(arm6). The 3 Task-5 orchestrator tuples likewise verified (attach=LostSession, skip=clean, degrade=ManualDecisionRequired).

@@ -1920,9 +1920,7 @@ pub async fn verify_stage_outputs(
                 let job_rank = crate::reconciliation::stage_rank(&job.stage);
                 // PR already open but the output claims an earlier stage
                 // success => the structured output contradicts PR state.
-                let pr_vs_stage = pr_open
-                    && matches!((claim_rank, job_rank), (Some(c), Some(j)) if c < j);
-                pr_vs_stage
+                pr_open && matches!((claim_rank, job_rank), (Some(c), Some(j)) if c < j)
             }
             _ => false,
         };
@@ -1976,11 +1974,45 @@ pub async fn verify_stage_outputs(
             ),
         };
 
+        let from_lane = prior.as_ref().map(|r| r.lane_state);
+
+        // AC4 legal-nearest-requeue-target remap (NARROW — `Stale` ONLY,
+        // applied BEFORE the try_transition gate; the #75 analog of #74's
+        // I4 remap). A `Stale` output MUST be requeued (AC4: a superseded
+        // prior attempt cannot advance — decision/recovery stay
+        // `Requeue`). But the default requeue lane `Retryable` is
+        // #71-illegal from several plausible prior lanes (e.g. the FROZEN
+        // `Running` allowed set `[Running, Stuck, Crashed, Done, Failed,
+        // AttachNeeded]` excludes `Retryable`), which would make the
+        // generic per-job degrade below WRONGLY suppress the AC4 requeue
+        // into operator-attention. So when `trust == Stale` and a prior
+        // reconcile-row lane exists from which the default `Retryable` is
+        // #71-illegal, remap `want_lane` to the FIRST #71-legal
+        // requeue-class lane for that prior (`Crashed` then `Pending`),
+        // keeping decision/recovery == `Requeue`. Only when NO
+        // requeue-class lane is #71-legal from the prior (e.g.
+        // `AttachNeeded`/terminal) does the generic degrade below
+        // correctly take over (fail-closed). NOT a broad silent remap: it
+        // fires ONLY for `trust == Stale` with an otherwise-#71-illegal
+        // `Retryable` target.
+        let mut want_lane = want_lane;
+        if outcome.trust == StageOutputTrust::Stale {
+            if let Some(prior_lane) = from_lane {
+                if prior_lane.try_transition(want_lane).is_err() {
+                    for cand in [LaneState::Crashed, LaneState::Pending] {
+                        if prior_lane.can_transition_to(cand) {
+                            want_lane = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         // Validate the durable LaneState transition from the prior
         // reconcile row (if any) via #71 try_transition. Per-job degrade
         // on an #71-impossible transition (lesson 8b): hold lane_state,
         // surface needs_attention, CONTINUE the pass.
-        let from_lane = prior.as_ref().map(|r| r.lane_state);
         let mut to_lane = want_lane;
         let mut decision = decision;
         let mut recovery = recovery;

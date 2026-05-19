@@ -259,6 +259,20 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2c (#73): master restart recovery — run a reconciliation
+    /// pass over every non-terminal job BEFORE normal dispatch and APPLY
+    /// the safe durable next state (the APPLY delta over #72's
+    /// decide+gate). Reuses #72's reconcile_before_dispatch; NEVER
+    /// creates a PR, acquires a lease, or starts a worker; validates
+    /// every transition via #71 try_transition + assert_forward_stage.
+    /// Exit 0 clean, 2 on needs-attention OR bad config (codebase
+    /// config-class exit-2 convention), 1 on runtime/DB/slug infra error.
+    RecoverRestart {
+        /// Prepared local repo (used to resolve the GitHub repo slug for
+        /// the bounded duplicate-PR lookup on ambiguous evidence).
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2b (#64): operator op — disable an account (it becomes a
     /// HARD selection exclusion). Idempotent; appends an audit event.
     AccountDisable {
@@ -364,6 +378,9 @@ fn main() -> ExitCode {
         Some(Commands::DispatchOnce { repo_path }) => run_dispatch_once(&cli.config, &repo_path),
         Some(Commands::ReconcileDispatch { issue, repo_path }) => {
             run_reconcile_dispatch(&cli.config, issue, &repo_path)
+        }
+        Some(Commands::RecoverRestart { repo_path }) => {
+            run_recover_restart(&cli.config, &repo_path)
         }
         Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
         Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
@@ -1183,6 +1200,27 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
         };
         let workpad = overmind::workpad::GhWorkpadStore::for_repo(repo.clone());
         let gh = overmind::reconcile_guard::GhBoundedPrLookup { repo: repo.clone() };
+        // Phase 2c (#73): master restart recovery runs BEFORE normal
+        // dispatch — a reconciliation pass over every non-terminal job
+        // that APPLIES the safe durable next state (nudges resumable
+        // rows back to `pending` for the existing #72-guarded dispatch
+        // path below). It acquires NO lease and starts NO worker. It is
+        // fail-closed: an infra error fails this whole round BEFORE any
+        // dispatch (no partial dispatch on a half-recovered DB). Reuses
+        // the already-built `state`/`workpad`/`gh` bindings (all are
+        // borrowed, not moved, at this point — `source` moves `repo`
+        // only below).
+        let recovery_now = overmind::protocol::now_rfc3339();
+        if let Err(e) =
+            overmind::restart_recovery::recover_on_restart(&state, &workpad, &gh, &recovery_now)
+                .await
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "dispatch-once: restart recovery pass failed: {e:#}"
+            );
+            return ExitCode::from(1);
+        }
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
         match overmind::dispatch::dispatch_once_reconciled(
@@ -1282,6 +1320,95 @@ fn run_reconcile_dispatch(
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "reconcile-dispatch failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_recover_restart(config_path: &std::path::Path, repo_path: &std::path::Path) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Resolve the repo slug for the bounded duplicate-PR lookup (used
+        // ONLY on ambiguous evidence — AC4). A slug-resolution failure is
+        // infra (exit 1), mirroring dispatch-once / reconcile-dispatch.
+        let repo = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w.slug().to_string(),
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "recover-restart: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let workpad = overmind::workpad::GhWorkpadStore::for_repo(repo.clone());
+        let gh = overmind::reconcile_guard::GhBoundedPrLookup { repo };
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::restart_recovery::recover_on_restart(&state, &workpad, &gh, &now).await {
+            Ok(report) => {
+                let summary = format!(
+                    "recover-restart: total={} left_as_is={} moved_to_pending={} \
+                     moved_to_pr_opened={} moved_to_failed={} already_recovered={} \
+                     needs_attention={}",
+                    report.total,
+                    report.left_as_is,
+                    report.moved_to_pending,
+                    report.moved_to_pr_opened,
+                    report.moved_to_failed,
+                    report.already_recovered,
+                    report.needs_attention,
+                );
+                for j in &report.jobs {
+                    println!(
+                        "issue {} job {}: decision={} recovery={:?} {}->{} — {}",
+                        j.issue_number,
+                        j.job_id,
+                        j.decision.as_str(),
+                        j.recovery,
+                        j.from_state,
+                        j.to_state,
+                        j.rationale,
+                    );
+                }
+                // needs_attention is the AC4 #73 durable operator signal:
+                // a #72 conflict/gating decision held as LeaveAsIs OR an
+                // #71-impossible transition degraded per-job. Any such
+                // job ⇒ loud stderr summary + exit 2 (mirrors the
+                // codebase config/operator-class exit-2 convention).
+                if report.needs_attention > 0 {
+                    let _ = writeln!(io::stderr(), "{summary}");
+                    ExitCode::from(2)
+                } else {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "recover-restart failed: {e:#}");
                 ExitCode::from(1)
             }
         }

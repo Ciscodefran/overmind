@@ -1899,3 +1899,142 @@ fn reconcile_dispatch_gated_issue_exits_2() {
         "prints the gating decision: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue 73 Task 6: `recover-restart` CLI verb. Mirrors the reconcile-dispatch
+// CLI idiom (cfg YAML + StateStore::open seed + install_fake_gh PATH shim +
+// bin()). The verb runs a reconciliation pass over every non-terminal job
+// BEFORE normal dispatch and APPLIES the safe durable next state. Exit 0
+// clean, 2 on needs-attention OR bad config, 1 on runtime/DB/slug infra.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn recover_restart_infra_error_on_missing_db_exits_1() {
+    // DB open error (parent path is a file, so create_dir_all fails) ⇒
+    // infra error ⇒ exit 1, mirroring reconcile-dispatch. The DB-open
+    // failure fires BEFORE GhWorkpadStore::from_repo_path is reached, so
+    // no fake gh is needed.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("nope"), b"not-a-dir").unwrap();
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}/nope/state.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            tmp.path().display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin())
+        .args(["--config", cfg.to_str().unwrap(), "recover-restart"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "DB open error ⇒ infra exit 1");
+}
+
+#[test]
+fn recover_restart_clean_pass_exits_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    // Pre-create + migrate the DB so it is a clean store with no
+    // non-terminal jobs (open() runs migrations); a clean job set ⇒
+    // zero needs-attention ⇒ exit 0.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        overmind::state::StateStore::open(&url).await.unwrap();
+    });
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "recover-restart",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "clean job set ⇒ zero needs-attention ⇒ exit 0"
+    );
+}
+
+#[test]
+fn recover_restart_needs_attention_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    // Seed an `executing` prior job for issue 991 ⇒ #72 Blocked ⇒ #73
+    // LeaveAsIs but needs_attention++ ⇒ CLI exit 2.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        let store = overmind::state::StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&overmind::state::JobRow {
+                job_id: "job-991".into(),
+                attempt_id: "job-991-1".into(),
+                issue_number: 991,
+                state: "executing".into(),
+                workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+                workflow_hash: "deadbeef".into(),
+                account: "acct-seed".into(),
+                lane: "lane-0".into(),
+                stage: "execute".into(),
+                workpad_comment_id: "1009".into(),
+                created_at: "2026-05-19T00:00:00.000Z".into(),
+                updated_at: "2026-05-19T00:00:00.000Z".into(),
+                worktree_path: None,
+                container_id: None,
+                stage_output_path: None,
+                branch_name: Some("overmind/issue-991".into()),
+                pr_number: None,
+                pr_url: None,
+                last_heartbeat_at: None,
+            })
+            .await
+            .unwrap();
+    });
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "recover-restart",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "executing job ⇒ #72 Blocked ⇒ #73 needs-attention ⇒ exit 2"
+    );
+}

@@ -188,9 +188,407 @@ pub fn apply_one(
     }
 }
 
+/// The thin async restart-recovery orchestrator (D6). On master startup
+/// it enumerates every non-terminal job and, per job:
+///
+///  * reuses #72's [`crate::reconcile_guard::reconcile_before_dispatch`]
+///    VERBATIM to produce the per-job [`ReconciliationDecision`] (the
+///    same dispatch-time reconciliation gate; NO duplicated logic),
+///  * consults the D5 lease/cooldown signals (`job_has_active_lease` +
+///    `active_cooldown_for`) so a `Resume`/`Requeue` whose slot is still
+///    held is left as-is (the next normal #72-guarded pass picks it up),
+///  * maps the decision via [`map_recovery`] then validates the durable
+///    transition via [`apply_one`], and on `Applied` writes ONLY
+///    `jobs.state` via `set_job_state` (the runtime stage is passed
+///    through UNCHANGED — recovery NEVER moves a stage).
+///
+/// It NEVER creates a PR, acquires a lease, or starts a worker — it only
+/// nudges resumable rows back to `pending` for the existing #72-guarded
+/// normal dispatch path, records open-PR evidence as `pr_opened`, and
+/// surfaces `pending_attach`/`blocked`/`failed` conflicts via the
+/// `needs_attention` counter + the per-job rationale (operator-safe
+/// text; `pending_attach` is prefixed with an explicit attach
+/// instruction). It is idempotent: a second pass over an
+/// already-recovered job set is a benign no-op (`AlreadyRecovered` is
+/// swallowed). An #71-illegal transition from a non-terminal source is
+/// loud and fail-closed: it aborts the whole pass with an `Err`.
+pub async fn recover_on_restart(
+    state: &crate::state::StateStore,
+    workpad: &dyn crate::workpad::WorkpadStore,
+    gh: &dyn crate::reconcile_guard::BoundedPrLookup,
+    now: &str,
+) -> anyhow::Result<RestartRecoveryReport> {
+    use anyhow::Context as _;
+    let jobs = state
+        .list_non_terminal_jobs()
+        .await
+        .context("restart recovery: enumerating non-terminal jobs")?;
+    let mut report = RestartRecoveryReport::default();
+    for job in jobs {
+        let outcome = crate::reconcile_guard::reconcile_before_dispatch(
+            job.issue_number as u64,
+            state,
+            workpad,
+            gh,
+            now,
+        )
+        .await
+        .with_context(|| format!("restart recovery: reconcile for issue {}", job.issue_number))?;
+        let active_lease = state
+            .job_has_active_lease(&job.job_id)
+            .await
+            .with_context(|| format!("restart recovery: job_has_active_lease {}", job.job_id))?;
+        let active_cooldown = state
+            .active_cooldown_for(&job.account, now)
+            .await
+            .with_context(|| {
+                format!(
+                    "restart recovery: active_cooldown_for account of job {}",
+                    job.job_id
+                )
+            })?
+            .is_some();
+        let blocks = active_lease || active_cooldown;
+        let target = map_recovery(outcome.decision, blocks);
+        let has_pr = job.pr_number.is_some();
+        let decision = apply_one(&job.state, has_pr, &job.stage, target);
+        let from_state = job.state.clone();
+        let (to_state, _applied) = match decision {
+            ApplyDecision::LeaveAsIs => {
+                report.left_as_is += 1;
+                (from_state.clone(), false)
+            }
+            ApplyDecision::Applied => {
+                let target_state = target
+                    .target_state()
+                    .expect("Applied implies a concrete target state");
+                state
+                    .set_job_state(&job.job_id, target_state, &job.stage, now)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "restart recovery: set_job_state {} -> {}",
+                            job.job_id, target_state
+                        )
+                    })?;
+                match target {
+                    RecoveryAction73::ToPending => report.moved_to_pending += 1,
+                    RecoveryAction73::ToPrOpened => report.moved_to_pr_opened += 1,
+                    RecoveryAction73::ToFailed => report.moved_to_failed += 1,
+                    RecoveryAction73::LeaveAsIs => unreachable!(),
+                }
+                (target_state.to_string(), true)
+            }
+            ApplyDecision::AlreadyRecovered => {
+                report.already_recovered += 1;
+                report.left_as_is += 1;
+                (from_state.clone(), false)
+            }
+            ApplyDecision::ImpossibleTransition { from, to, kind } => {
+                anyhow::bail!("restart recovery: impossible transition {from}->{to} ({kind}) for job {} issue {}; recovery aborted", job.job_id, job.issue_number);
+            }
+        };
+        if matches!(
+            outcome.decision,
+            ReconciliationDecision::PendingAttach
+                | ReconciliationDecision::Failed
+                | ReconciliationDecision::Blocked
+        ) {
+            report.needs_attention += 1;
+        }
+        let rationale = if outcome.decision == ReconciliationDecision::PendingAttach {
+            format!(
+                "operator attention required (attach manually): {}",
+                outcome.rationale
+            )
+        } else {
+            outcome.rationale.clone()
+        };
+        report.jobs.push(RecoveredJob {
+            issue_number: job.issue_number,
+            job_id: job.job_id.clone(),
+            decision: outcome.decision,
+            recovery: target,
+            from_state,
+            to_state,
+            rationale,
+        });
+        report.total += 1;
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod restart_recovery_tests {
     use super::*;
+
+    use crate::reconcile_guard::FakeBoundedPrLookup;
+    use crate::state::{JobRow, StateStore};
+    use crate::workpad::FakeWorkpadStore;
+    use crate::workpad::WorkpadStore as _;
+
+    const NOW73: &str = "2026-05-19T00:00:00.000Z";
+
+    fn rr_job(issue: i64, job: &str, state: &str, stage: &str, pr: Option<&str>) -> JobRow {
+        JobRow {
+            job_id: job.into(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state: state.into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: stage.into(),
+            workpad_comment_id: format!("100{issue}"),
+            created_at: "2026-05-19T00:00:00.000Z".into(),
+            updated_at: "2026-05-19T00:00:00.000Z".into(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: Some(format!("overmind/issue-{issue}")),
+            pr_number: pr.map(|s| s.to_string()),
+            pr_url: pr.map(|_| "https://example/pr".to_string()),
+            last_heartbeat_at: None,
+        }
+    }
+
+    async fn open_store() -> (tempfile::TempDir, StateStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        (dir, store)
+    }
+
+    fn rr_claim(
+        issue: u64,
+        job: &str,
+        state: crate::workpad::WorkpadState,
+        stage: &str,
+    ) -> crate::workpad::WorkpadClaim {
+        crate::workpad::WorkpadClaim {
+            job_id: job.into(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: stage.into(),
+            updated_at: NOW73.into(),
+            last_heartbeat_at: None,
+            blocked: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_on_restart_empty_db_is_clean_zero_report() {
+        let (_dir, store) = open_store().await;
+        let wp = FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(rep.total, 0);
+        assert_eq!(rep.jobs.len(), 0);
+        assert_eq!(rep.needs_attention, 0);
+        assert_eq!(rep.left_as_is, 0);
+        assert_eq!(rep.moved_to_pending, 0);
+        assert_eq!(rep.moved_to_pr_opened, 0);
+        assert_eq!(rep.moved_to_failed, 0);
+        assert_eq!(rep.already_recovered, 0);
+    }
+
+    #[tokio::test]
+    async fn recover_between_stages_marks_resumable_pending_preserving_stage() {
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(60, "job-60", "pending", "plan", None))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        wp.create(
+            60,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                60,
+                "job-60",
+                crate::workpad::WorkpadState::Pending,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(rep.total, 1);
+        let j = &rep.jobs[0];
+        assert_eq!(j.decision, ReconciliationDecision::Resume);
+        assert_eq!(j.recovery, RecoveryAction73::ToPending);
+        assert_eq!(j.from_state, "pending");
+        assert_eq!(j.to_state, "pending");
+        assert_eq!(rep.moved_to_pending, 1);
+        let after = store.find_job_by_issue(60).await.unwrap().unwrap();
+        assert_eq!(after.state, "pending");
+        assert_eq!(after.stage, "plan", "stage must NEVER be moved");
+    }
+
+    #[tokio::test]
+    async fn recover_after_pr_creation_marks_pr_opened_no_duplicate_pr() {
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(61, "job-61", "verifying", "verify", Some("777")))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(rep.total, 1);
+        let j = &rep.jobs[0];
+        assert_eq!(j.decision, ReconciliationDecision::Done);
+        assert_eq!(j.recovery, RecoveryAction73::ToPrOpened);
+        assert_eq!(j.to_state, "pr_opened");
+        assert_eq!(rep.moved_to_pr_opened, 1);
+        let after = store.find_job_by_issue(61).await.unwrap().unwrap();
+        assert_eq!(after.state, "pr_opened");
+        assert_eq!(after.pr_number, Some("777".to_string()));
+    }
+
+    #[tokio::test]
+    async fn recover_ambiguous_evidence_is_left_for_attach_with_operator_guidance() {
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(62, "job-62", "pending", "plan", None))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        wp.create(
+            62,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                62,
+                "job-62",
+                crate::workpad::WorkpadState::Failed,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(rep.total, 1);
+        let j = &rep.jobs[0];
+        assert_eq!(j.decision, ReconciliationDecision::PendingAttach);
+        assert_eq!(j.recovery, RecoveryAction73::LeaveAsIs);
+        assert_eq!(j.to_state, j.from_state);
+        assert_eq!(j.from_state, "pending");
+        assert!(
+            j.rationale.contains("pending_attach"),
+            "rationale carries the #72 decision token: {}",
+            j.rationale
+        );
+        assert!(
+            j.rationale.to_lowercase().contains("operator"),
+            "rationale carries operator guidance: {}",
+            j.rationale
+        );
+        assert_eq!(rep.needs_attention, 1);
+        let after = store.find_job_by_issue(62).await.unwrap().unwrap();
+        assert_eq!(after.state, "pending", "durable state STILL pending");
+    }
+
+    #[tokio::test]
+    async fn recover_is_idempotent_second_pass_is_safe_noop() {
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(63, "job-63", "verifying", "verify", Some("888")))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        let gh = FakeBoundedPrLookup { number: None };
+        let r1 = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(r1.moved_to_pr_opened, 1);
+        let r2 = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        for j in &r2.jobs {
+            assert_eq!(
+                j.to_state, "pr_opened",
+                "second pass over an already-recovered job is a safe no-op"
+            );
+        }
+        let after = store.find_job_by_issue(63).await.unwrap().unwrap();
+        assert_eq!(after.state, "pr_opened");
+    }
+
+    #[tokio::test]
+    async fn recover_d5_active_lease_keeps_resume_as_is_no_double_run() {
+        use crate::accounts::{
+            AccountSnapshotInput, AuditActorKind, LeaseAcquireOutcome, LeaseRequest,
+        };
+        let (_dir, store) = open_store().await;
+        store
+            .sync_accounts(
+                &[AccountSnapshotInput {
+                    account_id: "acct-seed".into(),
+                    alias: "acct-seed-alias".into(),
+                    group: "team-alpha".into(),
+                    provider: "claude".into(),
+                    credential_ref: "env:CLAUDE_TOKEN".into(),
+                    enabled: true,
+                    weight: 1,
+                    max_concurrent_leases: 4,
+                }],
+                AuditActorKind::Master,
+                NOW73,
+            )
+            .await
+            .unwrap();
+        store
+            .claim_job(&rr_job(64, "job-64", "pending", "plan", None))
+            .await
+            .unwrap();
+        let acq = store
+            .acquire_stage_attempt_lease(
+                &LeaseRequest {
+                    job_id: "job-64".into(),
+                    attempt_id: "job-64-1".into(),
+                    issue_number: 64,
+                    stage: "plan".into(),
+                    account_id: "acct-seed".into(),
+                },
+                NOW73,
+                "2026-05-19T01:00:00.000Z",
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(acq, LeaseAcquireOutcome::Acquired(_)),
+            "seed lease for job-64 must acquire: {acq:?}"
+        );
+        let wp = FakeWorkpadStore::new();
+        wp.create(
+            64,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                64,
+                "job-64",
+                crate::workpad::WorkpadState::Pending,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+        assert_eq!(rep.total, 1);
+        let j = &rep.jobs[0];
+        // #72 returns Blocked (D5.3 active_lease) for a leased job.
+        assert_eq!(j.decision, ReconciliationDecision::Blocked);
+        assert_eq!(j.recovery, RecoveryAction73::LeaveAsIs);
+        assert_eq!(j.to_state, j.from_state);
+        assert_eq!(j.from_state, "pending");
+        assert_eq!(rep.needs_attention, 1);
+        let after = store.find_job_by_issue(64).await.unwrap().unwrap();
+        assert_eq!(
+            after.state, "pending",
+            "AC5: an active lease must NOT yield a redispatchable flip"
+        );
+    }
 
     #[test]
     fn types_derive_and_target_state_maps_closed_set() {

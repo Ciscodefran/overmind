@@ -870,6 +870,112 @@ async fn dispatch_once_ambiguous_source_of_truth_is_gated() {
     );
 }
 
+/// Defensive: ALL candidates gated — both ready issues have an active
+/// `executing` job with no lease (would be Tier-A resumable in bare
+/// `dispatch_once`), but the reconciliation guard classifies both as
+/// `Blocked` ⇒ `continuing` is empty ⇒ `dispatch_once` runs over an
+/// empty `FilteredSource([])` ⇒ zero Starts, zero active leases.
+/// The merged plan surfaces BOTH as `Skip{AmbiguousReconcile}` and the
+/// recomputed `DispatchSummary` is internally consistent: `started==0`,
+/// `lane_capacity` equals the configured cluster capacity (not zero —
+/// it is state/cfg-derived, not candidate-derived), and 2
+/// `reconciliation_decisions` rows are recorded (one per gated job).
+#[tokio::test]
+async fn dispatch_once_reconciled_all_candidates_gated_yields_no_starts() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    // Seed TWO ready issues, each with an `executing` job and no lease.
+    // The reconciliation guard classifies these as Blocked (duplicate
+    // active-job conflict) — neither should ever acquire a lease.
+    store
+        .claim_job(&job_row(970, "job-970", "executing", "execute", None))
+        .await
+        .unwrap();
+    store
+        .claim_job(&job_row(971, "job-971", "executing", "execute", None))
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(4); // lane_capacity=4 from config; must survive in summary
+    let src = FakeReadyCandidateSource {
+        numbers: vec![970, 971],
+    };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, summary) = dispatch_once_reconciled(&cfg, &store, &src, &wp, &gh, NOW)
+        .await
+        .unwrap();
+
+    // Zero Starts: both were gated before dispatch_once ever ran.
+    assert_eq!(summary.started, 0, "all-gated: zero Starts: {plan:?}");
+    assert_eq!(summary.queued, 0, "all-gated: zero Queued: {plan:?}");
+
+    // Both issues present as Skip{AmbiguousReconcile}.
+    assert!(
+        plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Skip {
+                issue_number: 970,
+                reason: CandidateDisposition::AmbiguousReconcile,
+            }
+        )),
+        "issue 970 must be Skip{{AmbiguousReconcile}}: {plan:?}"
+    );
+    assert!(
+        plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Skip {
+                issue_number: 971,
+                reason: CandidateDisposition::AmbiguousReconcile,
+            }
+        )),
+        "issue 971 must be Skip{{AmbiguousReconcile}}: {plan:?}"
+    );
+
+    // Exactly 2 Skip actions (one per gated issue), nothing else.
+    let skip_count = plan
+        .actions
+        .iter()
+        .filter(|a| matches!(a, DispatchAction::Skip { .. }))
+        .count();
+    assert_eq!(skip_count, 2, "exactly 2 gated skips in actions: {plan:?}");
+    assert_eq!(plan.actions.len(), 2, "no extra actions: {plan:?}");
+
+    // Summary is internally consistent: skipped reflects both gated issues.
+    assert_eq!(
+        summary.skipped, 2,
+        "skipped count must be 2 (both gated): {plan:?}"
+    );
+    assert_eq!(
+        summary.started + summary.skipped + summary.no_eligible + summary.queued,
+        2,
+        "summary total must equal candidate count: {plan:?}"
+    );
+
+    // lane_capacity is cfg-derived (4), NOT zeroed by the all-gated path.
+    assert_eq!(
+        summary.lane_capacity, 4,
+        "lane_capacity must reflect cfg (not 0): {plan:?}"
+    );
+
+    let db = dir.path().join("state.db");
+    // No leases: neither job acquired any lease.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM account_leases"),
+        0,
+        "all-gated: zero leases in DB"
+    );
+    // Two reconciliation_decisions rows: one per gated job.
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM reconciliation_decisions"),
+        2,
+        "one reconciliation_decisions row per gated job (AC6)"
+    );
+}
+
 /// AC2/AC4 at the REAL dispatch path: a Workpad-aware integration case
 /// proving `dispatch_once_reconciled` consults the REAL (test-fake)
 /// Workpad + bounded gh. A prior `verifying` job with NO durable

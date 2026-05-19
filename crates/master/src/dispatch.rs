@@ -904,6 +904,7 @@ pub async fn dispatch_once_reconciled(
         }
     }
     let filtered = FilteredSource(continuing);
+    // _inner_summary == inner_plan.summary (dispatch_once stores the same value in both); we recompute the summary below over the merged actions.
     let (inner_plan, _inner_summary) = crate::dispatch::dispatch_once(cfg, state, &filtered, now)
         .await
         .context("dispatch_once_reconciled: dispatch_once (continuing candidates)")?;
@@ -911,6 +912,7 @@ pub async fn dispatch_once_reconciled(
     // ---- 4. Merge the gated Skips with the frozen inner plan and
     // recompute the summary (same shape dispatch_once recomputes).
     let mut actions = inner_plan.actions;
+    // Gated reconciliation skips are appended after the inner plan's actions. DispatchPlan.actions has no documented ordering contract (sanitize_dispatch_summary and all callers are order-agnostic / use .any()); appending is intentional.
     actions.extend(gated);
     let mut started = 0u32;
     let mut skipped = 0u32;

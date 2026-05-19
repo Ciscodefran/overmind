@@ -2676,7 +2676,7 @@ impl StateStore {
                     },
                 )
                 .optional()
-                .context("get_reconciliation_state query")?;
+                .context("get_reconciliation_state")?;
             let Some(t) = raw else {
                 return Ok(None);
             };

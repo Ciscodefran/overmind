@@ -238,6 +238,196 @@ pub struct StageOutputTrustReport {
     pub needs_attention: usize,
 }
 
+/// The PURE, total, deterministic, fail-closed stage-output trust
+/// classifier (D3/D5). NO I/O, NO time, NO randomness — the orchestrator
+/// pre-reduces all evidence (the read-only artifact parse, the
+/// attempt-identity derivation, the lease/account consistency, the
+/// timestamp-freshness time math, the syntactic evidence-path check)
+/// into [`StageOutputTrustEvidence`]. Precedence is structured-output-
+/// FIRST (D4): the parse shape is examined before anything else, so a
+/// natural-language sentinel can NEVER override a parsed canonical
+/// output. `Trusted` is NARROW (D5): produced ONLY when the output
+/// parsed, the claimed stage is same-or-#71-legal-forward vs the job
+/// stage, status is the advancing `success`, attempt is `Match`,
+/// lease/account is `Consistent` or `NotApplicable`, there is no DB/PR
+/// or internal contradiction, the evidence paths are syntactically
+/// well-formed, and the timestamp is not `Stale` UNLESS attempt is a
+/// positive `Match`. Attempt identity — NOT the artifact mtime vs the
+/// heartbeat-scale freshness boundary — is the AUTHORITATIVE staleness
+/// signal: AC4 is enforced PRIMARILY by `AttemptIdentity::Mismatch ⇒
+/// Stale`; a positive `Match` is authoritative current-attempt
+/// evidence that permits `Trusted` REGARDLESS of mtime age (a valid
+/// current-attempt artifact is written once and persists unmodified
+/// through every later stage, so an old mtime is EXPECTED); a `Stale`
+/// timestamp only fails closed when attempt is NOT a positive `Match`
+/// (corroborating, never the primary authority). Everything else fails
+/// closed into the locked closed buckets; anything not provably one of
+/// them is the fail-closed default `AttachNeeded` (the #74 "no magical
+/// recovery from unknown state" analog). The `rationale` is operator-
+/// safe (D7): only job/issue/state/stage/trust tokens + booleans —
+/// NEVER a raw account_id/provider/credential.
+pub fn classify_stage_output_trust(e: &StageOutputTrustEvidence) -> StageOutputTrustOutcome {
+    let mk = |trust: StageOutputTrust, why: &str| -> StageOutputTrustOutcome {
+        StageOutputTrustOutcome {
+            trust,
+            rationale: format!(
+                "stage output trust: trust={} job_stage={:?} job_state={:?} \
+                 attempt={:?} lease={:?} timeliness={:?} paths_ok={} \
+                 db_pr_contradiction={} internally_contradictory={} \
+                 nl_sentinel_only={} — {}",
+                trust.as_str(),
+                e.job_stage,
+                e.job_state,
+                e.attempt,
+                e.lease,
+                e.timeliness,
+                e.evidence_paths_wellformed,
+                e.db_pr_contradiction,
+                e.internally_contradictory,
+                e.nl_sentinel_only,
+                why,
+            ),
+        }
+    };
+
+    // --- D4: structured-output-FIRST. Examine the parse shape before
+    // anything else; the natural-language sentinel is NEVER consulted to
+    // upgrade trust and can never override a parsed canonical output. ---
+    let (claimed_stage, status) = match &e.parse {
+        ParseEvidence::FileMissing => {
+            return mk(
+                StageOutputTrust::Missing,
+                "no readable stage-output artifact (fail-closed: cannot advance)",
+            );
+        }
+        ParseEvidence::MalformedSchema => {
+            return mk(
+                StageOutputTrust::Invalid,
+                "stage-output artifact present but schema-invalid (fail-closed)",
+            );
+        }
+        ParseEvidence::Parsed {
+            claimed_stage,
+            status,
+        } => (claimed_stage.as_str(), status.as_str()),
+    };
+
+    // The parsed canonical output exists. From here the sentinel is
+    // structurally irrelevant (D4) — it is never read again.
+
+    // AC5: a parsed-but-internally-contradictory or DB/PR-contradictory
+    // output records a reconciliation decision and fails closed. A
+    // BACKWARD claimed stage vs the job stage is the canonical
+    // contradiction (it would reorder the FIXED plan->execute->verify).
+    let backward = match crate::reconciliation::assert_forward_stage(&e.job_stage, claimed_stage) {
+        Ok(()) => false,
+        Err(it) => it.kind == "stage_backward",
+    };
+    let stage_unknown = crate::reconciliation::stage_rank(&e.job_stage).is_none()
+        || crate::reconciliation::stage_rank(claimed_stage).is_none();
+    if backward || e.db_pr_contradiction || e.internally_contradictory {
+        return mk(
+            StageOutputTrust::Contradictory,
+            "parsed output contradicts Workpad/DB/PR or itself, or claims a \
+             backward stage (record reconciliation decision; fail closed)",
+        );
+    }
+
+    // AC4: output from a prior/superseded attempt cannot advance the
+    // current job.
+    if e.attempt == AttemptIdentity::Mismatch {
+        return mk(
+            StageOutputTrust::Stale,
+            "output is from a superseded prior stage attempt (must not advance)",
+        );
+    }
+
+    // A stale timestamp corroborates AC4 ONLY when attempt identity is
+    // not a positive Match. A valid CURRENT-attempt artifact (Match)
+    // legitimately persists unmodified for the whole duration of every
+    // later stage, so its mtime is expected to be far older than a
+    // heartbeat-scale freshness boundary; treating that as Stale would
+    // requeue completed work and break AC6. Attempt-identity Mismatch
+    // (handled just above) is the authoritative previous-attempt signal;
+    // a Stale timestamp only fails closed when attempt is NOT a Match
+    // (Unknown / no corroborating current-attempt evidence).
+    if e.timeliness == Timeliness::Stale && e.attempt != AttemptIdentity::Match {
+        return mk(
+            StageOutputTrust::Stale,
+            "stage-output timestamp older than the freshness boundary and \
+             attempt identity is not a positive current-attempt match \
+             (must not advance)",
+        );
+    }
+
+    // --- D5: the NARROW Trusted predicate. ---
+    let lease_ok = matches!(
+        e.lease,
+        LeaseConsistency::Consistent | LeaseConsistency::NotApplicable
+    );
+    let status_advances = status == "success";
+    let stage_consistent = !stage_unknown
+        && (claimed_stage.eq_ignore_ascii_case(&e.job_stage)
+            || crate::reconciliation::assert_forward_stage(&e.job_stage, claimed_stage).is_ok());
+    if status_advances
+        && stage_consistent
+        && e.attempt == AttemptIdentity::Match
+        && lease_ok
+        && !e.db_pr_contradiction
+        && !e.internally_contradictory
+        // No timeliness conjunct here BY DESIGN (I1). This gate already
+        // requires `e.attempt == AttemptIdentity::Match` (above), and the
+        // `timeliness == Stale && attempt != Match => Stale` early return
+        // (above) already fails closed for the ONLY dangerous (non-Match)
+        // direction. Given attempt is Match here, a positive current-
+        // attempt artifact is trusted REGARDLESS of mtime age (it is
+        // written once and persists unmodified through every later stage,
+        // so an old mtime is EXPECTED — requeuing it would break AC6). A
+        // `timeliness` disjunct here would be a tautology given the
+        // required Match conjunct (clippy `overly_complex_bool_expr`,
+        // deny-by-default): the I1 invariant is enforced by the early
+        // return + the Match conjunct, never a redundant gate clause.
+        && e.evidence_paths_wellformed
+    // D4/AC3: `nl_sentinel_only` is NOT a Trusted-gate conjunct. When
+    // the artifact PARSED, the structured output is canonical and the
+    // sentinel is structurally irrelevant — it can never *yield*
+    // Trusted (it is only ever set in the parse-failure shape, which
+    // returned early as Missing/Invalid above), and it must never
+    // *block*/downgrade a parsed-canonical Trusted either (that would
+    // be the sentinel OVERRIDING canonical structured output, exactly
+    // what AC3 forbids). So a parsed canonical output's trust is
+    // determined solely by the structured evidence; the sentinel flag
+    // has no effect once the output parsed.
+    {
+        return mk(
+            StageOutputTrust::Trusted,
+            "parsed canonical output is consistent, current-attempt, fresh, \
+             and forward-legal — trusted ground truth (advance without rerun)",
+        );
+    }
+
+    // A structurally valid output that is simply not relevant/superseded
+    // but NOT contradictory (non-advancing status, or attempt Unknown
+    // with no contradiction, or a same-stage output that does not
+    // advance completed work) => Ignored, PROVIDED the remaining
+    // evidence is otherwise self-consistent (paths well-formed, lease
+    // not Inconsistent). Otherwise it falls to the fail-closed default.
+    if e.evidence_paths_wellformed && e.lease != LeaseConsistency::Inconsistent && !stage_unknown {
+        return mk(
+            StageOutputTrust::Ignored,
+            "structurally valid output that does not advance completed work \
+             and is not contradictory (superseded/not-relevant; no rerun, no advance)",
+        );
+    }
+
+    // Anything not provably one of the above — fail closed.
+    mk(
+        StageOutputTrust::AttachNeeded,
+        "fail-closed: unprovable/ inconsistent stage-output evidence — \
+         no magical recovery from unknown state",
+    )
+}
+
 #[cfg(test)]
 mod type_tests {
     use super::*;
@@ -267,5 +457,513 @@ mod type_tests {
             StageOutputTrust::from_str("Trusted").is_err(),
             "case-sensitive closed set"
         );
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn ev(
+        parse: ParseEvidence,
+        job_stage: &str,
+        job_state: &str,
+        attempt: AttemptIdentity,
+        lease: LeaseConsistency,
+        timeliness: Timeliness,
+        paths_ok: bool,
+        db_pr_contra: bool,
+        internal_contra: bool,
+        sentinel_only: bool,
+    ) -> StageOutputTrustEvidence {
+        StageOutputTrustEvidence {
+            parse,
+            job_stage: job_stage.to_string(),
+            job_state: job_state.to_string(),
+            attempt,
+            lease,
+            timeliness,
+            evidence_paths_wellformed: paths_ok,
+            db_pr_contradiction: db_pr_contra,
+            internally_contradictory: internal_contra,
+            nl_sentinel_only: sentinel_only,
+        }
+    }
+
+    fn parsed(stage: &str, status: &str) -> ParseEvidence {
+        ParseEvidence::Parsed {
+            claimed_stage: stage.to_string(),
+            status: status.to_string(),
+        }
+    }
+
+    // --- D5: the narrow Trusted predicate (Plan/Execute/Verify). ---
+
+    #[test]
+    fn trusted_when_all_consistent_plan() {
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Trusted);
+    }
+
+    #[test]
+    fn trusted_when_lease_not_applicable_execute() {
+        // "where 2b is enabled": no lease => NotApplicable is still trusted.
+        let o = classify_stage_output_trust(&ev(
+            parsed("execute", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Match,
+            LeaseConsistency::NotApplicable,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Trusted);
+    }
+
+    #[test]
+    fn trusted_legal_forward_stage_verify() {
+        // job on execute, output claims verify (a #71-legal forward) =>
+        // trusted (advance to the next fixed stage without rerunning).
+        let o = classify_stage_output_trust(&ev(
+            parsed("verify", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Unknown,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Trusted);
+    }
+
+    // --- D5: closed buckets. ---
+
+    #[test]
+    fn file_missing_is_missing() {
+        let o = classify_stage_output_trust(&ev(
+            ParseEvidence::FileMissing,
+            "plan",
+            "planning",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::NotApplicable,
+            Timeliness::Unknown,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Missing);
+    }
+
+    #[test]
+    fn malformed_schema_is_invalid() {
+        let o = classify_stage_output_trust(&ev(
+            ParseEvidence::MalformedSchema,
+            "execute",
+            "executing",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::NotApplicable,
+            Timeliness::Unknown,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Invalid);
+    }
+
+    #[test]
+    fn mismatched_attempt_is_stale_ac4() {
+        // AC4: output from a prior/superseded attempt must NOT advance.
+        let o = classify_stage_output_trust(&ev(
+            parsed("execute", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Mismatch,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Stale);
+    }
+
+    #[test]
+    fn stale_timestamp_without_match_is_stale() {
+        // A Stale timestamp fails closed ONLY when attempt identity is
+        // NOT a positive current-attempt Match (here: Unknown — no
+        // corroborating current-attempt evidence). A Match artifact's
+        // old mtime is expected (see `trusted_when_match_even_if_timestamp_stale`).
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::Consistent,
+            Timeliness::Stale,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Stale);
+    }
+
+    #[test]
+    fn trusted_when_match_even_if_timestamp_stale() {
+        // AC6 production case: a legitimately-completed CURRENT-attempt
+        // (Match) artifact persists unmodified through every later
+        // stage, so its mtime is far older than a heartbeat-scale
+        // freshness boundary. A positive AttemptIdentity::Match is the
+        // authoritative current-attempt evidence — the artifact is
+        // Trusted regardless of the stale mtime; requeuing it here would
+        // be a denial-of-recovery (break AC6).
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Stale,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Trusted);
+    }
+
+    #[test]
+    fn backward_claimed_stage_is_contradictory_ac5() {
+        // AC5: job on verify, output claims plan (a BACKWARD move) =>
+        // Contradictory (record + fail closed).
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "verify",
+            "verifying",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Contradictory);
+    }
+
+    #[test]
+    fn db_pr_contradiction_is_contradictory_ac5() {
+        let o = classify_stage_output_trust(&ev(
+            parsed("verify", "success"),
+            "verify",
+            "verifying",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            true,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Contradictory);
+    }
+
+    #[test]
+    fn internally_contradictory_is_contradictory_ac5() {
+        // status==success while a typed error is present.
+        let o = classify_stage_output_trust(&ev(
+            parsed("execute", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            true,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Contradictory);
+    }
+
+    #[test]
+    fn valid_but_non_advancing_status_is_ignored() {
+        // Structurally valid, same stage, but status=pending => does not
+        // advance completed work and is not contradictory => Ignored.
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "pending"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Ignored);
+    }
+
+    #[test]
+    fn valid_unknown_attempt_no_contradiction_is_ignored() {
+        // Parsed, consistent stage/status, but attempt Unknown and no
+        // contradiction => not provably Trusted, not contradictory,
+        // not stale => Ignored (superseded/not-relevant, fail-soft).
+        let o = classify_stage_output_trust(&ev(
+            parsed("execute", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::Ignored);
+    }
+
+    #[test]
+    fn inconsistent_lease_is_attach_needed() {
+        // Parsed + Match + Fresh but lease metadata Inconsistent and not
+        // a contradiction/stale => fail-closed AttachNeeded.
+        let o = classify_stage_output_trust(&ev(
+            parsed("execute", "success"),
+            "execute",
+            "executing",
+            AttemptIdentity::Match,
+            LeaseConsistency::Inconsistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::AttachNeeded);
+    }
+
+    #[test]
+    fn malformed_evidence_paths_is_attach_needed() {
+        // Everything Trusted-shaped except evidence paths not wellformed
+        // (D8 syntactic check failed) => fail-closed AttachNeeded.
+        let o = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(o.trust, StageOutputTrust::AttachNeeded);
+    }
+
+    // --- D4: sentinel subordination (AC3). ---
+
+    #[test]
+    fn sentinel_cannot_override_parsed_canonical_output() {
+        // AC3/D4: a Parsed input with nl_sentinel_only==true is STILL
+        // canonical-first — the sentinel is irrelevant and the result is
+        // exactly what it would be without the sentinel (Trusted here),
+        // proving the sentinel never overrides parsed structured output.
+        let with = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            true,
+        ));
+        let without = classify_stage_output_trust(&ev(
+            parsed("plan", "success"),
+            "plan",
+            "planning",
+            AttemptIdentity::Match,
+            LeaseConsistency::Consistent,
+            Timeliness::Fresh,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(with.trust, StageOutputTrust::Trusted);
+        assert_eq!(
+            with.trust, without.trust,
+            "a parsed canonical output is unaffected by nl_sentinel_only"
+        );
+    }
+
+    #[test]
+    fn sentinel_only_with_no_structured_output_never_trusted() {
+        // No valid structured output + sentinel => at most informs
+        // Missing/Invalid; NEVER Trusted, NEVER advances.
+        let m = classify_stage_output_trust(&ev(
+            ParseEvidence::FileMissing,
+            "plan",
+            "planning",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::NotApplicable,
+            Timeliness::Unknown,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert_ne!(m.trust, StageOutputTrust::Trusted);
+        assert_eq!(m.trust, StageOutputTrust::Missing);
+        let i = classify_stage_output_trust(&ev(
+            ParseEvidence::MalformedSchema,
+            "execute",
+            "executing",
+            AttemptIdentity::Unknown,
+            LeaseConsistency::NotApplicable,
+            Timeliness::Unknown,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert_ne!(i.trust, StageOutputTrust::Trusted);
+        assert_eq!(i.trust, StageOutputTrust::Invalid);
+    }
+
+    // --- D5: total / never-panics / operator-safe full-matrix oracle
+    // (mirror worker_recovery.rs total_never_panics_*). ---
+
+    #[test]
+    fn total_never_panics_over_the_full_matrix_and_rationale_is_operator_safe() {
+        let parses = [
+            ParseEvidence::FileMissing,
+            ParseEvidence::MalformedSchema,
+            ParseEvidence::Parsed {
+                claimed_stage: "plan".into(),
+                status: "success".into(),
+            },
+            ParseEvidence::Parsed {
+                claimed_stage: "execute".into(),
+                status: "pending".into(),
+            },
+            ParseEvidence::Parsed {
+                claimed_stage: "verify".into(),
+                status: "failed".into(),
+            },
+            ParseEvidence::Parsed {
+                claimed_stage: "bogus".into(),
+                status: "weird".into(),
+            },
+        ];
+        for parse in &parses {
+            for js in ["plan", "execute", "verify", "bogus", ""] {
+                for jst in [
+                    "planning",
+                    "executing",
+                    "verifying",
+                    "pr_opened",
+                    "garbage",
+                    "",
+                ] {
+                    for at in [
+                        AttemptIdentity::Match,
+                        AttemptIdentity::Mismatch,
+                        AttemptIdentity::Unknown,
+                    ] {
+                        for lc in [
+                            LeaseConsistency::Consistent,
+                            LeaseConsistency::Inconsistent,
+                            LeaseConsistency::NotApplicable,
+                        ] {
+                            for tl in [Timeliness::Fresh, Timeliness::Stale, Timeliness::Unknown] {
+                                for p in [false, true] {
+                                    for d in [false, true] {
+                                        for ic in [false, true] {
+                                            for so in [false, true] {
+                                                let o = classify_stage_output_trust(&ev(
+                                                    parse.clone(),
+                                                    js,
+                                                    jst,
+                                                    at,
+                                                    lc,
+                                                    tl,
+                                                    p,
+                                                    d,
+                                                    ic,
+                                                    so,
+                                                ));
+                                                // operator-safe: never a raw account/provider/credential token
+                                                assert!(
+                                                    !o.rationale.contains("acct-"),
+                                                    "rationale leaked account: {}",
+                                                    o.rationale
+                                                );
+                                                assert!(
+                                                    !o.rationale
+                                                        .to_lowercase()
+                                                        .contains("credential"),
+                                                    "rationale leaked credential: {}",
+                                                    o.rationale
+                                                );
+                                                assert!(
+                                                    !o.rationale.contains("claude"),
+                                                    "rationale leaked provider: {}",
+                                                    o.rationale
+                                                );
+                                                // rationale names the trust outcome
+                                                assert!(
+                                                    o.rationale.contains(o.trust.as_str()),
+                                                    "rationale must name the trust outcome: {}",
+                                                    o.rationale
+                                                );
+                                                // D4 invariant: a Parsed input is NEVER
+                                                // Missing (Missing is the file-absent
+                                                // bucket only) and a Parsed-but-sentinel
+                                                // input never silently becomes Trusted
+                                                // via the sentinel.
+                                                if let ParseEvidence::Parsed { .. } = parse {
+                                                    assert_ne!(
+                                                        o.trust,
+                                                        StageOutputTrust::Missing,
+                                                        "a parsed output is never Missing"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

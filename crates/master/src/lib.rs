@@ -27,5 +27,6 @@ pub mod submit;
 pub mod token_classifier;
 pub mod tracer;
 pub mod verify;
+pub mod worker_recovery;
 pub mod workflow;
 pub mod workpad;

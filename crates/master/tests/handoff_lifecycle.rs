@@ -4,7 +4,7 @@
 //! safe handoff reroutes to a DIFFERENT account on a NEW linked
 //! stage_attempt+lease (AC3/AC5); ambiguous/unsafe → pending
 //! partial_execute_needs_handoff (AC4); retry cap → pending
-//! retry_limit_needs_operator_review (AC6); schema is v7.
+//! retry_limit_needs_operator_review (AC6); schema is v8.
 
 use overmind::accounts::{AccountSnapshotInput, AuditActorKind, LeaseRequest};
 use overmind::execute_handoff::{
@@ -938,10 +938,10 @@ async fn retry_cap_sets_pending_retry_limit_needs_operator_review() {
         count(&db, "SELECT count(*) FROM handoff_events WHERE decision='retry_limit_needs_operator_review'"),
         1
     );
-    // schema is v7.
+    // schema is v8.
     assert_eq!(
         count(&db, "SELECT COALESCE(MAX(version),0) FROM schema_version"),
-        7
+        8
     );
 }
 

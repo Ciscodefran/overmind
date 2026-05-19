@@ -17,6 +17,7 @@ pub mod nfs;
 pub mod plan_gate;
 pub mod pr_lifecycle;
 pub mod protocol;
+pub mod reconciliation;
 pub mod registry;
 pub mod stage;
 pub mod state;

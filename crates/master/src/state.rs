@@ -271,6 +271,77 @@ pub struct HandoffEventRow {
     pub created_at: String,
 }
 
+/// A persisted `reconciliation_state` row (#71 Phase 2c / Slice 1).
+/// One row per job (job_id PK; INSERT-OR-REPLACE). All AC5 reference
+/// fields are nullable — `reconciled_at` IS the AC1 last-reconciled
+/// timestamp. Enums are stored via their `.as_str()` and parsed back
+/// via `FromStr` (an unparseable stored token is a loud read error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationStateRow {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub issue_number: i64,
+    pub claim_state: crate::reconciliation::JobClaimState,
+    pub lane_state: crate::reconciliation::LaneState,
+    pub decision: crate::reconciliation::ReconciliationDecision,
+    pub recovery_action: crate::reconciliation::RecoveryAction,
+    pub stage: String,
+    pub stage_attempt_id: Option<String>,
+    pub lease_id: Option<String>,
+    pub cooldown_id: Option<String>,
+    pub workpad_comment_id: Option<String>,
+    pub branch_name: Option<String>,
+    pub pr_number: Option<String>,
+    pub pr_url: Option<String>,
+    pub worktree_path: Option<String>,
+    pub container_id: Option<String>,
+    pub session_id: Option<String>,
+    pub reconciled_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Input to [`StateStore::record_reconciliation_decision`] — one
+/// append-only `reconciliation_decisions` transition-log row. `decision_id`
+/// and `created_at` are assigned by the store. `rationale` is
+/// operator-safe text ONLY (Phase 2c invariant): never raw account ids,
+/// credentials, provider errors, emails, billing/quota, or logs. The
+/// store does NOT transform it — the caller owns sanitization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationDecisionInput {
+    pub job_id: String,
+    pub attempt_id: String,
+    pub issue_number: i64,
+    pub from_claim_state: Option<crate::reconciliation::JobClaimState>,
+    pub to_claim_state: crate::reconciliation::JobClaimState,
+    pub from_lane_state: Option<crate::reconciliation::LaneState>,
+    pub to_lane_state: crate::reconciliation::LaneState,
+    pub decision: crate::reconciliation::ReconciliationDecision,
+    pub recovery_action: crate::reconciliation::RecoveryAction,
+    pub stage: String,
+    pub stage_attempt_id: Option<String>,
+    pub rationale: String,
+}
+
+/// A persisted `reconciliation_decisions` row (read view, #71 AC1/AC6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationDecisionRow {
+    pub decision_id: String,
+    pub job_id: String,
+    pub attempt_id: String,
+    pub issue_number: i64,
+    pub from_claim_state: Option<crate::reconciliation::JobClaimState>,
+    pub to_claim_state: crate::reconciliation::JobClaimState,
+    pub from_lane_state: Option<crate::reconciliation::LaneState>,
+    pub to_lane_state: crate::reconciliation::LaneState,
+    pub decision: crate::reconciliation::ReconciliationDecision,
+    pub recovery_action: crate::reconciliation::RecoveryAction,
+    pub stage: String,
+    pub stage_attempt_id: Option<String>,
+    pub rationale: String,
+    pub created_at: String,
+}
+
 impl StateStore {
     /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
     /// runs migrations, and chmods the file to 0640.
@@ -2470,6 +2541,372 @@ impl StateStore {
     }
 }
 
+impl StateStore {
+    /// #71 (Phase 2c / Slice 1): upsert the single reconciliation-state
+    /// row for a job. Enums are stored via `.as_str()`. `reconciled_at` IS
+    /// the AC1 last-reconciled timestamp (no `jobs` column needed). Strictly
+    /// additive — touches only the v8 `reconciliation_state` table.
+    ///
+    /// Uses `INSERT … ON CONFLICT(job_id) DO UPDATE` to preserve the
+    /// original `created_at` on every subsequent upsert (consistent with
+    /// the repo idiom in `upsert_worker` / `sync_accounts`).
+    pub async fn upsert_reconciliation_state(&self, r: &ReconciliationStateRow) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let r = r.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn
+                .transaction()
+                .context("begin upsert_reconciliation_state tx")?;
+            tx.execute(
+                "INSERT INTO reconciliation_state
+                   (job_id, attempt_id, issue_number, claim_state,
+                    lane_state, decision, recovery_action, stage,
+                    stage_attempt_id, lease_id, cooldown_id,
+                    workpad_comment_id, branch_name, pr_number, pr_url,
+                    worktree_path, container_id, session_id,
+                    reconciled_at, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,
+                         ?15,?16,?17,?18,?19,?20,?21)
+                 ON CONFLICT(job_id) DO UPDATE SET
+                   attempt_id=excluded.attempt_id,
+                   issue_number=excluded.issue_number,
+                   claim_state=excluded.claim_state,
+                   lane_state=excluded.lane_state,
+                   decision=excluded.decision,
+                   recovery_action=excluded.recovery_action,
+                   stage=excluded.stage,
+                   stage_attempt_id=excluded.stage_attempt_id,
+                   lease_id=excluded.lease_id,
+                   cooldown_id=excluded.cooldown_id,
+                   workpad_comment_id=excluded.workpad_comment_id,
+                   branch_name=excluded.branch_name,
+                   pr_number=excluded.pr_number,
+                   pr_url=excluded.pr_url,
+                   worktree_path=excluded.worktree_path,
+                   container_id=excluded.container_id,
+                   session_id=excluded.session_id,
+                   reconciled_at=excluded.reconciled_at,
+                   updated_at=excluded.updated_at",
+                params![
+                    r.job_id,
+                    r.attempt_id,
+                    r.issue_number,
+                    r.claim_state.as_str(),
+                    r.lane_state.as_str(),
+                    r.decision.as_str(),
+                    r.recovery_action.as_str(),
+                    r.stage,
+                    r.stage_attempt_id,
+                    r.lease_id,
+                    r.cooldown_id,
+                    r.workpad_comment_id,
+                    r.branch_name,
+                    r.pr_number,
+                    r.pr_url,
+                    r.worktree_path,
+                    r.container_id,
+                    r.session_id,
+                    r.reconciled_at,
+                    r.created_at,
+                    r.updated_at,
+                ],
+            )
+            .context("insert reconciliation_state row")?;
+            tx.commit().context("commit upsert_reconciliation_state")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking upsert_reconciliation_state")?
+    }
+
+    /// #71: read the single reconciliation-state row for `job_id`
+    /// (`None` if absent). Stored enum strings are parsed back via
+    /// `FromStr`; an unparseable stored token is a LOUD `Err` (never a
+    /// silent default).
+    pub async fn get_reconciliation_state(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<ReconciliationStateRow>> {
+        use crate::reconciliation::{
+            JobClaimState, LaneState, ReconciliationDecision, RecoveryAction,
+        };
+        use std::str::FromStr;
+        let pool = self.pool.clone();
+        let id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<ReconciliationStateRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            // Decode the raw string columns first, then parse the four
+            // enum tokens with `?`-propagated, contextual errors.
+            type Raw = (
+                String,
+                String,
+                i64,
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+                String,
+            );
+            let raw: Option<Raw> = conn
+                .query_row(
+                    "SELECT job_id, attempt_id, issue_number, claim_state,
+                            lane_state, decision, recovery_action, stage,
+                            stage_attempt_id, lease_id, cooldown_id,
+                            workpad_comment_id, branch_name, pr_number,
+                            pr_url, worktree_path, container_id, session_id,
+                            reconciled_at, created_at, updated_at
+                     FROM reconciliation_state WHERE job_id=?1",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
+                            r.get::<_, Option<String>>(12)?,
+                            r.get::<_, Option<String>>(13)?,
+                            r.get::<_, Option<String>>(14)?,
+                            r.get::<_, Option<String>>(15)?,
+                            r.get::<_, Option<String>>(16)?,
+                            r.get::<_, Option<String>>(17)?,
+                            r.get(18)?,
+                            r.get(19)?,
+                            r.get(20)?,
+                        ))
+                    },
+                )
+                .optional()
+                .context("get_reconciliation_state")?;
+            let Some(t) = raw else {
+                return Ok(None);
+            };
+            let claim_state = JobClaimState::from_str(&t.3)
+                .map_err(|e| anyhow::anyhow!("decoding reconciliation_state.claim_state: {e}"))?;
+            let lane_state = LaneState::from_str(&t.4)
+                .map_err(|e| anyhow::anyhow!("decoding reconciliation_state.lane_state: {e}"))?;
+            let decision = ReconciliationDecision::from_str(&t.5)
+                .map_err(|e| anyhow::anyhow!("decoding reconciliation_state.decision: {e}"))?;
+            let recovery_action = RecoveryAction::from_str(&t.6).map_err(|e| {
+                anyhow::anyhow!("decoding reconciliation_state.recovery_action: {e}")
+            })?;
+            Ok(Some(ReconciliationStateRow {
+                job_id: t.0,
+                attempt_id: t.1,
+                issue_number: t.2,
+                claim_state,
+                lane_state,
+                decision,
+                recovery_action,
+                stage: t.7,
+                stage_attempt_id: t.8,
+                lease_id: t.9,
+                cooldown_id: t.10,
+                workpad_comment_id: t.11,
+                branch_name: t.12,
+                pr_number: t.13,
+                pr_url: t.14,
+                worktree_path: t.15,
+                container_id: t.16,
+                session_id: t.17,
+                reconciled_at: t.18,
+                created_at: t.19,
+                updated_at: t.20,
+            }))
+        })
+        .await
+        .context("spawn_blocking get_reconciliation_state")?
+    }
+
+    /// #71: append one `reconciliation_decisions` transition-log row
+    /// (generate a v4 uuid `decision_id`, return it). Append-only — the
+    /// log is never mutated. `rationale` is stored VERBATIM (operator-safe
+    /// contract is the caller's; the store does not transform it).
+    pub async fn record_reconciliation_decision(
+        &self,
+        d: &ReconciliationDecisionInput,
+        now: &str,
+    ) -> Result<String> {
+        use rusqlite::params;
+        let decision_id = uuid::Uuid::new_v4().to_string();
+        let pool = self.pool.clone();
+        let d = d.clone();
+        let now = now.to_string();
+        let decision_id_clone = decision_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn
+                .transaction()
+                .context("begin record_reconciliation_decision tx")?;
+            tx.execute(
+                "INSERT INTO reconciliation_decisions
+                   (decision_id, job_id, attempt_id, issue_number,
+                    from_claim_state, to_claim_state, from_lane_state,
+                    to_lane_state, decision, recovery_action, stage,
+                    stage_attempt_id, rationale, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    decision_id_clone,
+                    d.job_id,
+                    d.attempt_id,
+                    d.issue_number,
+                    d.from_claim_state.map(|s| s.as_str()),
+                    d.to_claim_state.as_str(),
+                    d.from_lane_state.map(|s| s.as_str()),
+                    d.to_lane_state.as_str(),
+                    d.decision.as_str(),
+                    d.recovery_action.as_str(),
+                    d.stage,
+                    d.stage_attempt_id,
+                    d.rationale,
+                    now,
+                ],
+            )
+            .context("insert reconciliation_decisions row")?;
+            tx.commit()
+                .context("commit record_reconciliation_decision")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking record_reconciliation_decision")??;
+        Ok(decision_id)
+    }
+
+    /// #71: all `reconciliation_decisions` rows for `job_id`, ordered
+    /// `created_at ASC, rowid ASC` (the append order). Stored enum
+    /// tokens are parsed via `FromStr`; an unparseable token is a loud
+    /// `Err`.
+    pub async fn list_reconciliation_decisions(
+        &self,
+        job_id: &str,
+    ) -> Result<Vec<ReconciliationDecisionRow>> {
+        use crate::reconciliation::{
+            JobClaimState, LaneState, ReconciliationDecision, RecoveryAction,
+        };
+        use std::str::FromStr;
+        let pool = self.pool.clone();
+        let id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Vec<ReconciliationDecisionRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT decision_id, job_id, attempt_id, issue_number,
+                            from_claim_state, to_claim_state, from_lane_state,
+                            to_lane_state, decision, recovery_action, stage,
+                            stage_attempt_id, rationale, created_at
+                     FROM reconciliation_decisions WHERE job_id=?1
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .context("prepare list_reconciliation_decisions")?;
+            type Raw = (
+                String,
+                String,
+                String,
+                i64,
+                Option<String>,
+                String,
+                Option<String>,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+                String,
+            );
+            let rows = stmt
+                .query_map([&id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                })
+                .context("query_map list_reconciliation_decisions")?;
+            let mut out = Vec::new();
+            for row in rows {
+                let t: Raw = row.context("decode reconciliation_decisions row")?;
+                let from_claim_state = match t.4 {
+                    None => None,
+                    Some(s) => Some(JobClaimState::from_str(&s).map_err(|e| {
+                        anyhow::anyhow!("decoding reconciliation_decisions.from_claim_state: {e}")
+                    })?),
+                };
+                let to_claim_state = JobClaimState::from_str(&t.5).map_err(|e| {
+                    anyhow::anyhow!("decoding reconciliation_decisions.to_claim_state: {e}")
+                })?;
+                let from_lane_state = match t.6 {
+                    None => None,
+                    Some(s) => Some(LaneState::from_str(&s).map_err(|e| {
+                        anyhow::anyhow!("decoding reconciliation_decisions.from_lane_state: {e}")
+                    })?),
+                };
+                let to_lane_state = LaneState::from_str(&t.7).map_err(|e| {
+                    anyhow::anyhow!("decoding reconciliation_decisions.to_lane_state: {e}")
+                })?;
+                let decision = ReconciliationDecision::from_str(&t.8).map_err(|e| {
+                    anyhow::anyhow!("decoding reconciliation_decisions.decision: {e}")
+                })?;
+                let recovery_action = RecoveryAction::from_str(&t.9).map_err(|e| {
+                    anyhow::anyhow!("decoding reconciliation_decisions.recovery_action: {e}")
+                })?;
+                out.push(ReconciliationDecisionRow {
+                    decision_id: t.0,
+                    job_id: t.1,
+                    attempt_id: t.2,
+                    issue_number: t.3,
+                    from_claim_state,
+                    to_claim_state,
+                    from_lane_state,
+                    to_lane_state,
+                    decision,
+                    recovery_action,
+                    stage: t.10,
+                    stage_attempt_id: t.11,
+                    rationale: t.12,
+                    created_at: t.13,
+                });
+            }
+            Ok(out)
+        })
+        .await
+        .context("spawn_blocking list_reconciliation_decisions")?
+    }
+}
+
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The
 /// runner applies migrations whose `target_version > current`,
 /// in array order, each in its own transaction together with the
@@ -2667,6 +3104,60 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX handoff_events_job_idx ON handoff_events(job_id);",
     ),
+    (
+        8,
+        // Issue #71 (Phase 2c/Slice 1): durable reconciliation state model.
+        // ADDITIVE ONLY — NO ALTER of `jobs` or any prior table (the
+        // #59 D4 / #60 D6 / #61 v6 / #63 v7 precedent). Two new tables:
+        // `reconciliation_state` (one row per job, INSERT-OR-REPLACE on the
+        // job_id PK — `reconciled_at` IS the AC1 last-reconciled timestamp,
+        // so NO jobs column is needed) and the append-only
+        // `reconciliation_decisions` transition log. No FK: the decision
+        // log must survive job cleanup (tombstone-not-delete). `rationale`
+        // is operator-safe text only (Phase 2c invariant) — the caller
+        // owns sanitization; persistence stores it verbatim.
+        "CREATE TABLE reconciliation_state (
+             job_id              TEXT NOT NULL PRIMARY KEY,
+             attempt_id          TEXT NOT NULL,
+             issue_number        INTEGER NOT NULL,
+             claim_state         TEXT NOT NULL,
+             lane_state          TEXT NOT NULL,
+             decision            TEXT NOT NULL,
+             recovery_action     TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             lease_id            TEXT,
+             cooldown_id         TEXT,
+             workpad_comment_id  TEXT,
+             branch_name         TEXT,
+             pr_number           TEXT,
+             pr_url              TEXT,
+             worktree_path       TEXT,
+             container_id        TEXT,
+             session_id          TEXT,
+             reconciled_at       TEXT NOT NULL,
+             created_at          TEXT NOT NULL,
+             updated_at          TEXT NOT NULL
+         );
+         CREATE INDEX reconciliation_state_issue_idx ON reconciliation_state(issue_number);
+         CREATE TABLE reconciliation_decisions (
+             decision_id         TEXT NOT NULL PRIMARY KEY,
+             job_id              TEXT NOT NULL,
+             attempt_id          TEXT NOT NULL,
+             issue_number        INTEGER NOT NULL,
+             from_claim_state    TEXT,
+             to_claim_state      TEXT NOT NULL,
+             from_lane_state     TEXT,
+             to_lane_state       TEXT NOT NULL,
+             decision            TEXT NOT NULL,
+             recovery_action     TEXT NOT NULL,
+             stage               TEXT NOT NULL,
+             stage_attempt_id    TEXT,
+             rationale           TEXT NOT NULL,
+             created_at          TEXT NOT NULL
+         );
+         CREATE INDEX reconciliation_decisions_job_idx ON reconciliation_decisions(job_id);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -2742,7 +3233,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "fresh DB ends at v7");
+        assert_eq!(version, 8, "fresh DB ends at v8");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -2780,7 +3271,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "re-running migrations stays at v7");
+        assert_eq!(version, 8, "re-running migrations stays at v8");
     }
 
     #[test]
@@ -2810,7 +3301,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -2933,7 +3424,10 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(
+            version, 8,
+            "fresh DB ends at v8 (Phase 2c reconciliation state)"
+        );
         for t in [
             "accounts",
             "stage_attempts",
@@ -2969,7 +3463,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -3001,7 +3495,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -3048,7 +3542,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 7, "fresh DB ends at v7 (Phase 2b execute handoff)");
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
         // new table present
         let h: i64 = conn
             .query_row(
@@ -3086,6 +3580,207 @@ mod v3_tests {
                 )
                 .unwrap();
             assert_eq!(m, 1, "table {t} still present after v7");
+        }
+    }
+
+    #[test]
+    fn migration_v8_creates_reconciliation_schema_additively() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        // both new tables present and empty
+        for t in ["reconciliation_state", "reconciliation_decisions"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "table {t} exists after v8");
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "table {t} is empty on a fresh DB");
+        }
+        // both new indexes present
+        for ix in [
+            "reconciliation_state_issue_idx",
+            "reconciliation_decisions_job_idx",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [ix],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "index {ix} exists after v8");
+        }
+        // jobs table is BYTE-UNCHANGED: still its 19 v1+v3 columns (no ALTER in v8).
+        let jobs_cols: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_table_info('jobs')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            jobs_cols, 19,
+            "jobs still has its 19 v1+v3 columns (no v8 ALTER)"
+        );
+        // v1-v7 tables still present (strictly additive).
+        for t in [
+            "workers",
+            "jobs",
+            "accounts",
+            "stage_attempts",
+            "account_leases",
+            "account_audit_events",
+            "account_cooldowns",
+            "account_selections",
+            "handoff_events",
+        ] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "table {t} still present after v8");
+        }
+    }
+
+    #[test]
+    fn migration_v8_is_idempotent_across_three_reruns() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "re-running migrations stays at v8");
+    }
+
+    #[test]
+    fn v7_db_with_phase2_rows_upgrades_to_v8_preserving_all_rows() {
+        // Hand-build a v7 DB (apply MIGRATIONS[..7]), seed Phase-2/2a/2b
+        // rows, then run_migrations to v8 and assert every old row is
+        // still readable AND the new tables exist (AC7).
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL PRIMARY KEY);")
+            .unwrap();
+        for (v, sql) in &MIGRATIONS[..7] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_version(version) VALUES (?1)", [v])
+                .unwrap();
+        }
+        // Seed a jobs row (v2 shape).
+        conn.execute(
+            "INSERT INTO jobs (job_id, attempt_id, issue_number, state,
+               workflow_ref, workflow_hash, account, lane, stage,
+               workpad_comment_id, created_at, updated_at)
+             VALUES ('j71','j71-att-1',71,'executing','w@h','hash','acct-1',
+               'lane-0','plan','9001','t0','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed an accounts row (v4 shape).
+        conn.execute(
+            "INSERT INTO accounts (account_id, alias, account_group, provider,
+               credential_ref, enabled, weight, max_concurrent_leases,
+               tombstoned, created_at, updated_at)
+             VALUES ('acct-1','alias-a','group-a','prov','env:TOK',1,1,1,0,'t0','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed a stage_attempts row (v4 shape).
+        conn.execute(
+            "INSERT INTO stage_attempts (stage_attempt_id, job_id, attempt_id,
+               issue_number, stage, account_id, created_at)
+             VALUES ('sa-1','j71','j71-att-1',71,'plan','acct-1','t0')",
+            [],
+        )
+        .unwrap();
+        // Seed an account_leases row (v4 shape).
+        conn.execute(
+            "INSERT INTO account_leases (lease_id, account_id, job_id,
+               attempt_id, stage, stage_attempt_id, account_alias,
+               account_group, acquired_at, expires_at)
+             VALUES ('le-1','acct-1','j71','j71-att-1','plan','sa-1',
+               'alias-a','group-a','t0','t9')",
+            [],
+        )
+        .unwrap();
+        // Upgrade to v8.
+        run_migrations(&mut conn).unwrap();
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8, "v7 DB upgraded to v8");
+        // Every seeded old row still readable.
+        let (jstate, jstage): (String, String) = conn
+            .query_row(
+                "SELECT state, stage FROM jobs WHERE job_id='j71'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(jstate, "executing", "pre-v8 jobs row survived");
+        assert_eq!(jstage, "plan");
+        let alias: String = conn
+            .query_row(
+                "SELECT alias FROM accounts WHERE account_id='acct-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alias, "alias-a", "pre-v8 accounts row survived");
+        let sa: String = conn
+            .query_row(
+                "SELECT stage FROM stage_attempts WHERE stage_attempt_id='sa-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sa, "plan", "pre-v8 stage_attempts row survived");
+        let le: String = conn
+            .query_row(
+                "SELECT account_alias FROM account_leases WHERE lease_id='le-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(le, "alias-a", "pre-v8 account_leases row survived");
+        // New tables present and empty.
+        for t in ["reconciliation_state", "reconciliation_decisions"] {
+            let m: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(m, 1, "new table {t} present after v7->v8 upgrade");
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "new table {t} empty after upgrade");
         }
     }
 
@@ -3486,5 +4181,318 @@ mod v3_tests {
             .await
             .unwrap();
         assert_eq!(out4, AccountEnableOutcome::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod recon_tests {
+    use super::*;
+    use crate::reconciliation::{JobClaimState, LaneState, ReconciliationDecision, RecoveryAction};
+
+    fn full_row(job: &str) -> ReconciliationStateRow {
+        ReconciliationStateRow {
+            job_id: job.to_string(),
+            attempt_id: format!("{job}-att-1"),
+            issue_number: 71,
+            claim_state: JobClaimState::Active,
+            lane_state: LaneState::Running,
+            decision: ReconciliationDecision::Proceed,
+            recovery_action: RecoveryAction::None,
+            stage: "plan".to_string(),
+            stage_attempt_id: Some("sa-1".to_string()),
+            lease_id: Some("le-1".to_string()),
+            cooldown_id: Some("cd-1".to_string()),
+            workpad_comment_id: Some("9001".to_string()),
+            branch_name: Some("overmind/issue-71".to_string()),
+            pr_number: Some("123".to_string()),
+            pr_url: Some("https://github.com/x/y/pull/123".to_string()),
+            worktree_path: Some("/tmp/wt/issue-71".to_string()),
+            container_id: Some("ctr-abc".to_string()),
+            session_id: Some("sess-xyz".to_string()),
+            reconciled_at: "2026-05-19T00:00:00.000Z".to_string(),
+            created_at: "2026-05-19T00:00:00.000Z".to_string(),
+            updated_at: "2026-05-19T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_then_get_round_trips_all_ac5_reference_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let r = full_row("job-a");
+        store.upsert_reconciliation_state(&r).await.unwrap();
+        let got = store
+            .get_reconciliation_state("job-a")
+            .await
+            .unwrap()
+            .expect("row present");
+        assert_eq!(got.job_id, "job-a");
+        assert_eq!(got.attempt_id, "job-a-att-1");
+        assert_eq!(got.issue_number, 71);
+        assert_eq!(got.claim_state, JobClaimState::Active);
+        assert_eq!(got.lane_state, LaneState::Running);
+        assert_eq!(got.decision, ReconciliationDecision::Proceed);
+        assert_eq!(got.recovery_action, RecoveryAction::None);
+        assert_eq!(got.stage, "plan");
+        assert_eq!(got.stage_attempt_id.as_deref(), Some("sa-1"));
+        assert_eq!(got.lease_id.as_deref(), Some("le-1"));
+        assert_eq!(got.cooldown_id.as_deref(), Some("cd-1"));
+        assert_eq!(got.workpad_comment_id.as_deref(), Some("9001"));
+        assert_eq!(got.branch_name.as_deref(), Some("overmind/issue-71"));
+        assert_eq!(got.pr_number.as_deref(), Some("123"));
+        assert_eq!(
+            got.pr_url.as_deref(),
+            Some("https://github.com/x/y/pull/123")
+        );
+        assert_eq!(got.worktree_path.as_deref(), Some("/tmp/wt/issue-71"));
+        assert_eq!(got.container_id.as_deref(), Some("ctr-abc"));
+        assert_eq!(got.session_id.as_deref(), Some("sess-xyz"));
+        assert_eq!(got.reconciled_at, "2026-05-19T00:00:00.000Z");
+    }
+
+    #[tokio::test]
+    async fn upsert_then_get_round_trips_with_all_optional_fields_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let mut r = full_row("job-b");
+        r.stage_attempt_id = None;
+        r.lease_id = None;
+        r.cooldown_id = None;
+        r.workpad_comment_id = None;
+        r.branch_name = None;
+        r.pr_number = None;
+        r.pr_url = None;
+        r.worktree_path = None;
+        r.container_id = None;
+        r.session_id = None;
+        r.claim_state = JobClaimState::RecoveryNeeded;
+        r.lane_state = LaneState::AttachNeeded;
+        r.decision = ReconciliationDecision::PendingAttach;
+        r.recovery_action = RecoveryAction::AttachManually;
+        store.upsert_reconciliation_state(&r).await.unwrap();
+        let got = store
+            .get_reconciliation_state("job-b")
+            .await
+            .unwrap()
+            .expect("row present");
+        assert_eq!(got.claim_state, JobClaimState::RecoveryNeeded);
+        assert_eq!(got.lane_state, LaneState::AttachNeeded);
+        assert_eq!(got.decision, ReconciliationDecision::PendingAttach);
+        assert_eq!(got.recovery_action, RecoveryAction::AttachManually);
+        assert_eq!(got.stage_attempt_id, None);
+        assert_eq!(got.lease_id, None);
+        assert_eq!(got.cooldown_id, None);
+        assert_eq!(got.workpad_comment_id, None);
+        assert_eq!(got.branch_name, None);
+        assert_eq!(got.pr_number, None);
+        assert_eq!(got.pr_url, None);
+        assert_eq!(got.worktree_path, None);
+        assert_eq!(got.container_id, None);
+        assert_eq!(got.session_id, None);
+    }
+
+    #[tokio::test]
+    async fn upsert_reconciliation_state_is_idempotent_preserving_created_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        // First upsert — establishes the original created_at (t0).
+        let mut r1 = full_row("job-c");
+        r1.created_at = "2026-05-19T00:00:00.000Z".to_string();
+        r1.updated_at = "2026-05-19T00:00:00.000Z".to_string();
+        store.upsert_reconciliation_state(&r1).await.unwrap();
+        // Second upsert — same job_id, mutated fields, DIFFERENT created_at input
+        // (a later timestamp). The store must keep the ORIGINAL created_at, not
+        // overwrite it with this newer value.
+        let mut r2 = full_row("job-c");
+        r2.claim_state = JobClaimState::Stale;
+        r2.lane_state = LaneState::Crashed;
+        r2.decision = ReconciliationDecision::Requeue;
+        r2.reconciled_at = "2026-05-19T01:00:00.000Z".to_string();
+        r2.created_at = "2026-05-19T99:00:00.000Z".to_string(); // intentionally "later"
+        r2.updated_at = "2026-05-19T01:00:00.000Z".to_string();
+        store.upsert_reconciliation_state(&r2).await.unwrap();
+        let got = store
+            .get_reconciliation_state("job-c")
+            .await
+            .unwrap()
+            .unwrap();
+        // Mutable fields come from the 2nd call.
+        assert_eq!(
+            got.claim_state,
+            JobClaimState::Stale,
+            "upsert, not duplicate"
+        );
+        assert_eq!(got.lane_state, LaneState::Crashed);
+        assert_eq!(got.decision, ReconciliationDecision::Requeue);
+        assert_eq!(got.reconciled_at, "2026-05-19T01:00:00.000Z");
+        assert_eq!(got.updated_at, "2026-05-19T01:00:00.000Z");
+        // created_at is PRESERVED from the first upsert, not overwritten.
+        assert_eq!(
+            got.created_at, "2026-05-19T00:00:00.000Z",
+            "created_at must be preserved from the first upsert, not reset to the 2nd call's value"
+        );
+        // The state upsert never appends to the decisions table.
+        let n = store
+            .list_reconciliation_decisions("job-c")
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(n, 0, "upsert never writes a decision row");
+    }
+
+    #[tokio::test]
+    async fn get_missing_job_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        assert!(store
+            .get_reconciliation_state("nope")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn record_then_list_decisions_in_created_then_rowid_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let mk = |to_claim: JobClaimState, to_lane: LaneState| ReconciliationDecisionInput {
+            job_id: "job-d".to_string(),
+            attempt_id: "job-d-att-1".to_string(),
+            issue_number: 71,
+            from_claim_state: Some(JobClaimState::Active),
+            to_claim_state: to_claim,
+            from_lane_state: Some(LaneState::Running),
+            to_lane_state: to_lane,
+            decision: ReconciliationDecision::Proceed,
+            recovery_action: RecoveryAction::None,
+            stage: "plan".to_string(),
+            stage_attempt_id: Some("sa-1".to_string()),
+            // Operator-safe rationale ONLY (Phase 2c invariant): no raw
+            // account id, no credential, no provider error, no email,
+            // no billing/quota, no logs.
+            rationale: "lane heartbeat fresh; proceeding".to_string(),
+        };
+        // Same `now` so ordering must fall back to rowid ASC.
+        let now = "2026-05-19T00:00:00.000Z";
+        let id1 = store
+            .record_reconciliation_decision(&mk(JobClaimState::Stale, LaneState::Stuck), now)
+            .await
+            .unwrap();
+        let id2 = store
+            .record_reconciliation_decision(
+                &mk(JobClaimState::RecoveryNeeded, LaneState::Retryable),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_ne!(id1, id2, "each decision gets a fresh uuid");
+        let rows = store.list_reconciliation_decisions("job-d").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].decision_id, id1, "created_at ASC, rowid ASC");
+        assert_eq!(rows[1].decision_id, id2);
+        assert_eq!(rows[0].to_claim_state, JobClaimState::Stale);
+        assert_eq!(rows[0].to_lane_state, LaneState::Stuck);
+        assert_eq!(rows[0].from_claim_state, Some(JobClaimState::Active));
+        assert_eq!(rows[0].from_lane_state, Some(LaneState::Running));
+        assert_eq!(rows[0].decision, ReconciliationDecision::Proceed);
+        assert_eq!(rows[0].recovery_action, RecoveryAction::None);
+        assert_eq!(rows[0].stage, "plan");
+        assert_eq!(rows[0].stage_attempt_id.as_deref(), Some("sa-1"));
+        // Operator-safe rationale is stored VERBATIM (no silent
+        // transform / redaction — the caller owns sanitization).
+        assert_eq!(rows[0].rationale, "lane heartbeat fresh; proceeding");
+        assert_eq!(rows[0].created_at, now);
+        assert_eq!(rows[1].to_claim_state, JobClaimState::RecoveryNeeded);
+        assert_eq!(rows[1].to_lane_state, LaneState::Retryable);
+        // None from-states round-trip too.
+        let mut none_from = mk(JobClaimState::Failed, LaneState::Failed);
+        none_from.from_claim_state = None;
+        none_from.from_lane_state = None;
+        store
+            .record_reconciliation_decision(&none_from, "2026-05-19T02:00:00.000Z")
+            .await
+            .unwrap();
+        let rows2 = store.list_reconciliation_decisions("job-d").await.unwrap();
+        assert_eq!(rows2.len(), 3);
+        assert_eq!(rows2[2].from_claim_state, None);
+        assert_eq!(rows2[2].from_lane_state, None);
+    }
+
+    #[tokio::test]
+    async fn get_with_unparseable_stored_enum_is_a_loud_err_not_a_silent_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let r = full_row("job-e");
+        store.upsert_reconciliation_state(&r).await.unwrap();
+        // Corrupt the stored claim_state to an out-of-set token using a
+        // separate raw connection on the same DB file.
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("state.db")).unwrap();
+            conn.execute(
+                "UPDATE reconciliation_state SET claim_state='not_a_state' WHERE job_id='job-e'",
+                [],
+            )
+            .unwrap();
+        }
+        let err = store.get_reconciliation_state("job-e").await;
+        assert!(
+            err.is_err(),
+            "an unparseable stored enum must be a loud Err, never a silent default"
+        );
+    }
+
+    #[tokio::test]
+    async fn ac7_phase2_seeded_rows_coexist_with_reconciliation_rows() {
+        // A v8 DB (StateStore::open runs all migrations) with a Phase-2
+        // jobs row AND a reconciliation_state row for the SAME job — both
+        // readable, neither corrupts the other (AC7).
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let jr = JobRow {
+            job_id: "job-f".to_string(),
+            attempt_id: "job-f-att-1".to_string(),
+            issue_number: 71,
+            state: "executing".to_string(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".to_string(),
+            workflow_hash: "deadbeef".to_string(),
+            account: "acct-1".to_string(),
+            lane: "lane-0".to_string(),
+            stage: "plan".to_string(),
+            workpad_comment_id: "9001".to_string(),
+            created_at: "2026-05-19T00:00:00Z".to_string(),
+            updated_at: "2026-05-19T00:00:00Z".to_string(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: None,
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        };
+        store.claim_job(&jr).await.unwrap();
+        store
+            .upsert_reconciliation_state(&full_row("job-f"))
+            .await
+            .unwrap();
+        // The Phase-2 jobs row is unchanged and still readable.
+        let back = store.find_job_by_issue(71).await.unwrap().unwrap();
+        assert_eq!(back.job_id, "job-f");
+        assert_eq!(back.state, "executing");
+        assert_eq!(back.stage, "plan");
+        // The reconciliation row is independently readable.
+        let rec = store
+            .get_reconciliation_state("job-f")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.job_id, "job-f");
+        assert_eq!(rec.claim_state, JobClaimState::Active);
     }
 }

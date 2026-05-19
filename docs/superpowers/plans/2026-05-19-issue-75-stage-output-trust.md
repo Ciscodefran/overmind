@@ -1267,13 +1267,29 @@ pub fn classify_stage_output_trust(e: &StageOutputTrustEvidence) -> StageOutputT
         && lease_ok
         && !e.db_pr_contradiction
         && !e.internally_contradictory
-        // timeliness is no longer a hard Trusted blocker: a current-
-        // attempt (Match) artifact is trusted regardless of mtime age;
-        // the Stale-when-not-Match early return above already fails
-        // closed for the dangerous (non-Match) direction.
-        && (e.timeliness != Timeliness::Stale || e.attempt == AttemptIdentity::Match)
+        // No timeliness conjunct here BY DESIGN (I1). This gate already
+        // requires `e.attempt == AttemptIdentity::Match` (above), and the
+        // `timeliness == Stale && attempt != Match => Stale` early return
+        // (above) already fails closed for the ONLY dangerous (non-Match)
+        // direction. Given attempt is Match here, a positive current-
+        // attempt artifact is trusted REGARDLESS of mtime age (it is
+        // written once and persists unmodified through every later stage,
+        // so an old mtime is EXPECTED — requeuing it would break AC6). A
+        // `timeliness` disjunct here would be a tautology given the
+        // required Match conjunct (clippy `overly_complex_bool_expr`,
+        // deny-by-default): the I1 invariant is enforced by the early
+        // return + the Match conjunct, never a redundant gate clause.
         && e.evidence_paths_wellformed
-        && !e.nl_sentinel_only
+        // D4/AC3: `nl_sentinel_only` is NOT a Trusted-gate conjunct. When
+        // the artifact PARSED, the structured output is canonical and the
+        // sentinel is structurally irrelevant — it can never *yield*
+        // Trusted (it is only ever set in the parse-failure shape, which
+        // returned early as Missing/Invalid above), and it must never
+        // *block*/downgrade a parsed-canonical Trusted either (that would
+        // be the sentinel OVERRIDING canonical structured output, exactly
+        // what AC3 forbids). So a parsed canonical output's trust is
+        // determined solely by the structured evidence; the sentinel flag
+        // has no effect once the output parsed.
     {
         return mk(
             StageOutputTrust::Trusted,

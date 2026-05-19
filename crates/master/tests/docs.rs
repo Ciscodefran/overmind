@@ -98,3 +98,42 @@ fn context_defines_worker_session_recovery_after_master_restart_recovery() {
         );
     }
 }
+
+#[test]
+fn context_defines_stage_output_trust_after_worker_session_recovery() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let worker = s
+        .find("**Worker Session Recovery**:")
+        .expect("the #74 term must exist");
+    let trust = s
+        .find("**Stage Output Trust**:")
+        .expect("the #75 term must exist");
+    let liveness = s
+        .find("**Workpad Liveness Exposure**:")
+        .expect("the next term must exist");
+    assert!(
+        worker < trust && trust < liveness,
+        "Stage Output Trust must sit AFTER the #74 Worker Session \
+         Recovery term and BEFORE Workpad Liveness Exposure \
+         (worker={worker} trust={trust} liveness={liveness})"
+    );
+    let body = &s[trust..liveness];
+    for needle in [
+        "#75",
+        "classify_stage_output_trust",
+        "StageOutputTrust",
+        "Trusted",
+        "Stale",
+        "Contradictory",
+        "fail-closed",
+        "cannot override canonical",
+        "#76",
+        "evidence path",
+    ] {
+        assert!(
+            body.contains(needle),
+            "the #75 term body must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

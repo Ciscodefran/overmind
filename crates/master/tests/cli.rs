@@ -2182,3 +2182,136 @@ fn recover_workers_bad_config_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "bad config => exit 2");
 }
+
+#[test]
+fn verify_stage_outputs_infra_error_on_missing_db_exits_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("nope"), b"not-a-dir").unwrap();
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}/nope/state.db\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            tmp.path().display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(bin())
+        .args(["--config", cfg.to_str().unwrap(), "verify-stage-outputs"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "DB open error => infra exit 1");
+}
+
+#[test]
+fn verify_stage_outputs_clean_pass_exits_0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        overmind::state::StateStore::open(&url).await.unwrap();
+    });
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "verify-stage-outputs",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "clean (no non-terminal jobs) => zero needs-attention => exit 0"
+    );
+}
+
+#[test]
+fn verify_stage_outputs_needs_attention_exits_2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("state.db");
+    let cfg = tmp.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "master:\n  bind_addr: \"0.0.0.0:8080\"\n  rabbitmq_url: \"amqp://localhost:5672\"\n  database_url: \"sqlite://{}\"\n  docker_registry: \"localhost:5000\"\n  nfs_export: \"/srv/overmind\"\n  nfs_host: \"localhost\"\nworkers:\n  - id: w1\n    host: localhost\n    ssh_user: overmind\n    os: ubuntu\n    max_lanes: 1\n    enabled: true\n",
+            db.display()
+        ),
+    )
+    .unwrap();
+    // An `executing` job with NO stage_output_path => Missing =>
+    // needs_attention => CLI exit 2.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let url = format!("sqlite://{}", db.display());
+        let store = overmind::state::StateStore::open(&url).await.unwrap();
+        store
+            .claim_job(&overmind::state::JobRow {
+                job_id: "job-993".into(),
+                attempt_id: "job-993-1".into(),
+                issue_number: 993,
+                state: "executing".into(),
+                workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+                workflow_hash: "deadbeef".into(),
+                account: "acct-seed".into(),
+                lane: "lane-0".into(),
+                stage: "execute".into(),
+                workpad_comment_id: "1009".into(),
+                created_at: "2026-05-19T00:00:00.000Z".into(),
+                updated_at: "2026-05-19T00:00:00.000Z".into(),
+                worktree_path: None,
+                container_id: None,
+                stage_output_path: None,
+                branch_name: Some("overmind/issue-993".into()),
+                pr_number: None,
+                pr_url: None,
+                last_heartbeat_at: None,
+            })
+            .await
+            .unwrap();
+    });
+    let (bin_dir, repo_dir) = install_fake_gh(tmp.path());
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{}", bin_dir.display(), orig_path);
+    let out = std::process::Command::new(bin())
+        .env("PATH", &new_path)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "verify-stage-outputs",
+            "--repo-path",
+            repo_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "missing stage output => needs-attention => exit 2"
+    );
+}
+
+#[test]
+fn verify_stage_outputs_bad_config_exits_2() {
+    let out = std::process::Command::new(bin())
+        .args(["--config", "/no/such/cfg.yaml", "verify-stage-outputs"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "bad config => exit 2");
+}

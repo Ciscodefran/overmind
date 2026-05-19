@@ -174,15 +174,22 @@ pub struct RestartRecoveryReport {
     pub moved_to_pending: usize,
     pub moved_to_pr_opened: usize,
     pub moved_to_failed: usize,
+    /// Jobs whose recovery transition was a benign #71 no-op (already in
+    /// a terminal claim state). A SUBSET of `left_as_is` (an
+    /// already-recovered job is also bumped into `left_as_is` — they do
+    /// not sum disjointly with the other counters).
     pub already_recovered: usize,
-    /// Jobs whose #72 decision was `pending_attach`/`failed`/`blocked` —
-    /// the CLI exit-2 "needs operator attention" trigger (D6). For
-    /// `pending_attach`/`blocked` the durable `jobs.state` is left
-    /// UNCHANGED (those #72 decisions map to `LeaveAsIs`; #72 has already
-    /// recorded the conflict's `reconciliation_state` +
-    /// `reconciliation_decisions` row). This counter PLUS the per-job
-    /// report rationale is the sole AC4 #73 durable operator signal —
-    /// #73 NEVER applies an #71-illegal `*->Blocked` transition.
+    /// Jobs that need operator attention — the CLI exit-2 trigger (D6):
+    /// (a) a #72 decision of `pending_attach`/`failed`/`blocked` (those
+    /// map to `LeaveAsIs`; the durable `jobs.state` is left UNCHANGED and
+    /// #72 has already recorded the conflict's `reconciliation_state` +
+    /// `reconciliation_decisions` row), OR (b) a job whose recovery
+    /// transition was #71-impossible from a non-terminal source (degraded
+    /// PER-JOB — `jobs.state` left unchanged, the pass continues, the
+    /// rationale carries the operator guidance — so one crash-shaped job
+    /// never starves recovery of the rest). This counter PLUS the per-job
+    /// report rationale is the AC4 #73 durable operator signal — #73
+    /// NEVER applies an #71-illegal transition.
     pub needs_attention: usize,
 }
 ```
@@ -330,7 +337,7 @@ D4 mapping (decision → RecoveryAction73), with D5 overlaid:
 - `Resume` → `ToPending` (resumable; the existing #72-guarded dispatch picks it up) — UNLESS D5 says wait (active lease OR active cooldown on `JobRow.account`) → `LeaveAsIs` (do NOT flip to an immediately-redispatchable state that would double-run).
 - `Requeue` → `ToPending` — same D5 wait override → `LeaveAsIs`.
 - `Done` → `ToPrOpened` (open-PR evidence; the pass calls NO PR-creation path).
-- `PendingAttach` → `LeaveAsIs` — #73 must NOT mutate `jobs.state` here. `Pending→Blocked`/`Ambiguous→Blocked` are #71-ILLEGAL non-terminal transitions (`crates/master/src/reconciliation.rs`); writing `blocked` would make `apply_one` return `ImpossibleTransition`, `recover_on_restart` `bail!`, and a single conflicting job would permanently block ALL dispatch. The AC4 operator-attention signal is ALREADY durably persisted by #72's `reconcile_before_dispatch` (it records `reconciliation_state` + `reconciliation_decisions` on every non-`Proceed`/`Resume` outcome) PLUS the #73 report's `needs_attention` counter + per-job operator-guidance rationale. The durable `jobs.state` is left exactly as #72 found it.
+- `PendingAttach` → `LeaveAsIs` — #73 must NOT mutate `jobs.state` here. `Pending→Blocked`/`Ambiguous→Blocked` are #71-ILLEGAL non-terminal transitions (`crates/master/src/reconciliation.rs`); writing `blocked` would make `apply_one` return `ImpossibleTransition` — which `recover_on_restart` degrades PER-JOB (operator-attention item, `jobs.state` UNCHANGED, `needs_attention++`, the pass CONTINUES; it never starves recovery of the other jobs). Mapping to `LeaveAsIs` here keeps that clean: the AC4 operator-attention signal is ALREADY durably persisted by #72's `reconcile_before_dispatch` (it records `reconciliation_state` + `reconciliation_decisions` on every non-`Proceed`/`Resume` outcome) PLUS the #73 report's `needs_attention` counter + per-job operator-guidance rationale. The durable `jobs.state` is left exactly as #72 found it.
 - `Blocked` → `LeaveAsIs` — same rationale; #72 already recorded the conflict; `needs_attention++`; `jobs.state` UNCHANGED.
 - `Failed` → `ToFailed` (UNREACHABLE via the orchestrator — failed jobs are excluded by `list_non_terminal_jobs WHERE state NOT IN ('done','failed')`; kept only for `map_recovery` unit completeness).
 
@@ -595,7 +602,9 @@ pub fn map_recovery(
         // AC4: #73 does NOT mutate jobs.state here — #71's
         // Pending->Blocked / Ambiguous->Blocked are ILLEGAL non-terminal
         // transitions, so writing `blocked` would make apply_one return
-        // ImpossibleTransition and abort the whole pass. #72's
+        // ImpossibleTransition (degraded PER-JOB by recover_on_restart:
+        // operator-attention item, jobs.state UNCHANGED, the pass
+        // CONTINUES — never a whole-pass abort). #72's
         // reconcile_before_dispatch has ALREADY recorded the conflict's
         // reconciliation_state + reconciliation_decisions row; #73's
         // report needs_attention counter + per-job operator-guidance
@@ -863,7 +872,7 @@ Expected suite delta after T3: **+2** (679 passed, 1 ignored, 0 failed).
 
 ### T4 — `recover_on_restart` async orchestrator + orchestrator tests with fakes
 
-**Goal**: D6 entry point. Enumerate non-terminal jobs (D2) → for each, reuse #72 `reconcile_before_dispatch` VERBATIM → consult D5 (lease/cooldown) → `map_recovery` → `apply_one` → on `Applied` call `state.set_job_state(job_id, target, stage, now)` (stage UNCHANGED) → build `RestartRecoveryReport`. Swallow `AlreadyRecovered` as a benign no-op; surface `ImpossibleTransition` LOUDLY (return `Err`).
+**Goal**: D6 entry point. Enumerate non-terminal jobs (D2) → for each, reuse #72 `reconcile_before_dispatch` VERBATIM → consult D5 (lease/cooldown) → `map_recovery` → `apply_one` → on `Applied` call `state.set_job_state(job_id, target, stage, now)` (stage UNCHANGED) → build `RestartRecoveryReport`. Swallow `AlreadyRecovered` as a benign no-op; an #71-classified `ImpossibleTransition` is degraded PER-JOB (operator-attention item — `needs_attention++`, the per-job rationale carries the operator guidance, the durable `jobs.state` is LEFT UNCHANGED, and the pass CONTINUES; one crash-shaped job never starves recovery of the rest). Only a genuine INFRA error (`?` on the DB enumerate / reconcile / set_job_state call) aborts the whole pass loudly. This is the AC4 path for the `pending`(DB, no PR) + Workpad-already-`PrOpened` crash shape (#72 → `Done` → `ToPrOpened` → the #71-illegal non-terminal `Pending→PrOpened`): a precise per-job operator-guidance outcome, NOT a whole-pass abort.
 
 ```rust
 pub async fn recover_on_restart(
@@ -915,6 +924,28 @@ D5 wiring inside the orchestrator: for the per-job `lease_or_cooldown_blocks`, c
         let url = format!("sqlite://{}", dir.path().join("state.db").display());
         let store = StateStore::open(&url).await.unwrap();
         (dir, store)
+    }
+
+    fn rr_claim(
+        issue: u64,
+        job: &str,
+        state: crate::workpad::WorkpadState,
+        stage: &str,
+    ) -> crate::workpad::WorkpadClaim {
+        crate::workpad::WorkpadClaim {
+            job_id: job.into(),
+            attempt_id: format!("{job}-1"),
+            issue_number: issue,
+            state,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-seed".into(),
+            lane: "lane-0".into(),
+            stage: stage.into(),
+            updated_at: NOW73.into(),
+            last_heartbeat_at: None,
+            blocked: None,
+        }
     }
 
     #[tokio::test]
@@ -1063,6 +1094,93 @@ D5 wiring inside the orchestrator: for the per-job `lease_or_cooldown_blocks`, c
     }
 
     #[tokio::test]
+    async fn recover_impossible_transition_is_per_job_attention_not_whole_pass_abort() {
+        // A crash-shaped job: a `pending` DB row with NO pr_number whose
+        // Workpad already flipped to `PrOpened` (crash AFTER the Workpad
+        // PR flip, BEFORE the DB pr_number/state write — exactly what
+        // restart recovery exists to repair). #72 -> Done; the
+        // orchestrator maps Done -> ToPrOpened; `apply_one("pending",
+        // has_pr=false, ToPrOpened)` is the #71-ILLEGAL non-terminal
+        // Pending->PrOpened. It MUST be degraded PER-JOB (operator
+        // attention, jobs.state UNCHANGED) and MUST NOT abort the whole
+        // pass: a second clean resumable job (higher issue number,
+        // processed later by the issue-ASC order) is still recovered.
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(70, "job-70", "pending", "plan", None))
+            .await
+            .unwrap();
+        store
+            .claim_job(&rr_job(71, "job-71", "pending", "plan", None))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        wp.create(
+            70,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                70,
+                "job-70",
+                crate::workpad::WorkpadState::PrOpened,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        wp.create(
+            71,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                71,
+                "job-71",
+                crate::workpad::WorkpadState::Pending,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+
+        // The pass was NOT starved by the bad job: BOTH jobs reported.
+        assert_eq!(rep.total, 2, "one bad job must not abort the pass");
+
+        let bad = rep
+            .jobs
+            .iter()
+            .find(|j| j.issue_number == 70)
+            .expect("job-70 reported");
+        assert_eq!(bad.decision, ReconciliationDecision::Done);
+        assert_eq!(bad.recovery, RecoveryAction73::LeaveAsIs);
+        assert_eq!(bad.from_state, "pending");
+        assert_eq!(bad.to_state, "pending");
+        assert!(
+            bad.rationale.to_lowercase().contains("impossible")
+                && bad.rationale.to_lowercase().contains("operator"),
+            "bad job carries impossible-transition operator guidance: {}",
+            bad.rationale
+        );
+        assert_eq!(
+            store.find_job_by_issue(70).await.unwrap().unwrap().state,
+            "pending",
+            "fail-closed: no bad write — jobs.state left unchanged"
+        );
+
+        let good = rep
+            .jobs
+            .iter()
+            .find(|j| j.issue_number == 71)
+            .expect("job-71 reported (pass continued past the bad job)");
+        assert_eq!(good.decision, ReconciliationDecision::Resume);
+        assert_eq!(good.recovery, RecoveryAction73::ToPending);
+        assert_eq!(good.to_state, "pending");
+        assert_eq!(rep.moved_to_pending, 1, "clean job still recovered");
+        assert_eq!(
+            rep.needs_attention, 1,
+            "only the impossible-transition job needs attention"
+        );
+    }
+
+    #[tokio::test]
     async fn recover_is_idempotent_second_pass_is_safe_noop() {
         // pr_opened durable PR ⇒ first pass ToPrOpened; a second pass
         // finds jobs.state already `pr_opened` (still non-terminal, so
@@ -1207,8 +1325,12 @@ Expected: compile error `cannot find function \`recover_on_restart\``. RED.
 /// `try_transition` + `assert_forward_stage`, and APPLY the safe durable
 /// next `jobs.state` (stage UNCHANGED). NEVER creates a PR, acquires a
 /// lease, or starts a worker. Idempotent: a benign #71 rejection on an
-/// already-recovered job is swallowed; a real impossible transition is
-/// a LOUD `Err`.
+/// already-recovered job is swallowed; an #71-classified impossible
+/// transition is degraded PER-JOB (operator-attention item — `jobs.state`
+/// LEFT UNCHANGED, `needs_attention++`, the pass CONTINUES so one
+/// crash-shaped job never starves recovery of the rest). Only a genuine
+/// INFRA error (`?` on DB enumerate / reconcile / set_job_state) aborts
+/// the whole pass loudly.
 pub async fn recover_on_restart(
     state: &crate::state::StateStore,
     workpad: &dyn crate::workpad::WorkpadStore,
@@ -1267,10 +1389,10 @@ pub async fn recover_on_restart(
         let decision = apply_one(&job.state, has_pr, &job.stage, target);
 
         let from_state = job.state.clone();
-        let (to_state, _applied) = match decision {
+        let to_state: String = match decision {
             ApplyDecision::LeaveAsIs => {
                 report.left_as_is += 1;
-                (from_state.clone(), false)
+                from_state.clone()
             }
             ApplyDecision::Applied => {
                 let target_state = target
@@ -1291,21 +1413,48 @@ pub async fn recover_on_restart(
                     RecoveryAction73::ToFailed => report.moved_to_failed += 1,
                     RecoveryAction73::LeaveAsIs => unreachable!(),
                 }
-                (target_state.to_string(), true)
+                target_state.to_string()
             }
             ApplyDecision::AlreadyRecovered => {
                 report.already_recovered += 1;
                 report.left_as_is += 1;
-                (from_state.clone(), false)
+                from_state.clone()
             }
             ApplyDecision::ImpossibleTransition { from, to, kind } => {
-                // Fail-closed: a real impossible transition is LOUD.
-                anyhow::bail!(
-                    "restart recovery: impossible transition {from}->{to} \
-                     ({kind}) for job {} issue {}; recovery aborted",
-                    job.job_id,
-                    job.issue_number
-                );
+                // Fail-closed but DO NOT starve recovery of the rest of
+                // the job set. One crash-shaped job (e.g. a `pending` DB
+                // row whose Workpad already flipped to `PrOpened` — #72
+                // returns `Done` and `Pending->PrOpened` is an #71-illegal
+                // non-terminal transition) is surfaced as a PER-JOB
+                // operator-attention item with its durable `jobs.state`
+                // LEFT UNCHANGED (no bad write); the pass CONTINUES. This
+                // satisfies AC4 (conflicting Workpad/DB evidence -> a
+                // precise operator-guidance outcome, NOT a whole-pass
+                // abort). #72's `reconcile_before_dispatch` has already
+                // durably recorded the conflict's reconciliation_state +
+                // reconciliation_decisions row. A genuine INFRA failure
+                // (DB / enumerate / reconcile) still aborts loudly via
+                // `?`; only an #71-classification `ImpossibleTransition`
+                // is degraded per-job here.
+                report.left_as_is += 1;
+                report.needs_attention += 1;
+                report.jobs.push(RecoveredJob {
+                    issue_number: job.issue_number,
+                    job_id: job.job_id.clone(),
+                    decision: outcome.decision,
+                    recovery: RecoveryAction73::LeaveAsIs,
+                    from_state: job.state.clone(),
+                    to_state: job.state.clone(),
+                    rationale: format!(
+                        "operator attention required (manual reconcile): \
+                         impossible recovery transition {from}->{to} \
+                         ({kind}); jobs.state left unchanged at '{}'; \
+                         reconcile decision was {:?}",
+                        job.state, outcome.decision
+                    ),
+                });
+                report.total += 1;
+                continue;
             }
         };
 
@@ -1351,11 +1500,11 @@ cargo test -p overmind --lib restart_recovery 2>&1 | tail -5
 cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3
 cargo fmt --check
 ```
-Expected: `test result: ok.` with all restart_recovery tests passing (T1+T2+T4 = 1+8+6 = 15); clippy clean; fmt clean.
+Expected: `test result: ok.` with all restart_recovery tests passing (T1+T2+T4 = 1+8+7 = 16); clippy clean; fmt clean.
 
 **Commit**: `Issue 73: recover_on_restart orchestrator (reuse #72 + D4/D5 apply + report)`
 
-Expected suite delta after T4: **+6** (685 passed, 1 ignored, 0 failed).
+Expected suite delta after T4: **+7** (686 passed, 1 ignored, 0 failed).
 
 ---
 
@@ -1697,7 +1846,7 @@ Expected: both clean.
 
 **Commit**: `Issue 73: AC7 integration — shutdown between-stages / after-PR / ambiguous-GH scenarios`
 
-Expected suite delta after T5: **+4** (689 passed, 1 ignored, 0 failed).
+Expected suite delta after T5: **+4** (690 passed, 1 ignored, 0 failed).
 
 ---
 
@@ -2005,7 +2154,7 @@ Expected: `recover_restart` → `test result: ok. 3 passed`; `reconcile_dispatch
 
 **Commit**: `Issue 73: recover-restart CLI verb + run_dispatch_once before-dispatch wiring`
 
-Expected suite delta after T6: **+3** (692 passed, 1 ignored, 0 failed).
+Expected suite delta after T6: **+3** (693 passed, 1 ignored, 0 failed).
 
 ---
 
@@ -2062,7 +2211,7 @@ Expected: panic `the #73 term must exist` (CONTEXT.md has no such term yet). RED
 
 ```
 **Master Restart Recovery**:
-The master-owned STARTUP recovery pass (`restart_recovery` module, Issue #73) — the APPLY delta over the #72 **Reconciliation-First Dispatch Guard** (which only DECIDES + GATES at dispatch). Run BEFORE normal dispatch (an additive call at the top of `run_dispatch_once`, and the additive `recover-restart` CLI verb), it enumerates every non-terminal job via the ADDITIVE `state::list_non_terminal_jobs` read (terminal = `done`/`failed`; everything else incl. `pending`/`claimed`/`planning`/`executing`/`verifying`/`reviewable`/`pr_opened`/`blocked`), reuses #72's `reconcile_before_dispatch` VERBATIM for the decision (no duplicate evidence-read / classify / sanitized decision-record), then APPLIES the safe durable next `jobs.state` via `set_job_state`: `proceed` → leave as-is; `resume`/`requeue` → a resumable `pending` (the existing #72-guarded dispatch picks it up — the pass acquires NO lease, starts NO worker); `done` → `pr_opened` (NEVER creates a PR — the pass calls NO PR-creation path); `pending_attach`/`blocked` → the durable `jobs.state` is LEFT UNCHANGED (#71's `Pending->Blocked`/`Ambiguous->Blocked` are ILLEGAL non-terminal transitions, so #73 must NOT write `blocked`; the AC4 operator-attention signal is the report's `needs_attention` counter + per-job operator-guidance rationale PLUS #72's already-recorded `reconciliation_state` + `reconciliation_decisions` row); `failed` → `failed` (UNREACHABLE in practice — `list_non_terminal_jobs` excludes `failed`; kept for `map_recovery` unit completeness only). Every applied transition is VALIDATED through #71 `JobClaimState::try_transition` (reject impossible/terminal/duplicate transitions — fail-closed, loud) and `assert_forward_stage` (NEVER move the `stage` backward; the recovered job re-enters the FIXED Plan -> Execute -> Verify exactly where it was interrupted — no arbitrary DAG). AC5: before a resume/requeue flip it consults `job_has_active_lease` + `active_cooldown_for` (`JobRow.account`) and, when a lease/cooldown is active, leaves the job as-is rather than flipping it to an immediately-redispatchable state (double-run guard). Idempotent: a benign #71 rejection on an already-recovered job is swallowed as "already recovered"; a real impossible transition aborts the pass loudly. It produces a typed `RestartRecoveryReport` (per-job decision/recovery/from->to/rationale + aggregate counts); the CLI exits 2 when any pending_attach/failed/blocked job needs operator attention. It DECIDES + APPLIES durable job state only — it executes NO worker/lane recovery (#74), NO stage-output trust classification (#75), and never writes/corrects the GitHub **Overmind Workpad** (that stays #76 / #42-family). state.rs is ADDITIVE-only here (exactly the one `list_non_terminal_jobs` read); `reconcile_guard.rs`/`reconciliation.rs` are byte-frozen.
+The master-owned STARTUP recovery pass (`restart_recovery` module, Issue #73) — the APPLY delta over the #72 **Reconciliation-First Dispatch Guard** (which only DECIDES + GATES at dispatch). Run BEFORE normal dispatch (an additive call at the top of `run_dispatch_once`, and the additive `recover-restart` CLI verb), it enumerates every non-terminal job via the ADDITIVE `state::list_non_terminal_jobs` read (terminal = `done`/`failed`; everything else incl. `pending`/`claimed`/`planning`/`executing`/`verifying`/`reviewable`/`pr_opened`/`blocked`), reuses #72's `reconcile_before_dispatch` VERBATIM for the decision (no duplicate evidence-read / classify / sanitized decision-record), then APPLIES the safe durable next `jobs.state` via `set_job_state`: `proceed` → leave as-is; `resume`/`requeue` → a resumable `pending` (the existing #72-guarded dispatch picks it up — the pass acquires NO lease, starts NO worker); `done` → `pr_opened` (NEVER creates a PR — the pass calls NO PR-creation path); `pending_attach`/`blocked` → the durable `jobs.state` is LEFT UNCHANGED (#71's `Pending->Blocked`/`Ambiguous->Blocked` are ILLEGAL non-terminal transitions, so #73 must NOT write `blocked`; the AC4 operator-attention signal is the report's `needs_attention` counter + per-job operator-guidance rationale PLUS #72's already-recorded `reconciliation_state` + `reconciliation_decisions` row); `failed` → `failed` (UNREACHABLE in practice — `list_non_terminal_jobs` excludes `failed`; kept for `map_recovery` unit completeness only). Every applied transition is VALIDATED through #71 `JobClaimState::try_transition` (reject impossible/terminal/duplicate transitions — fail-closed, loud) and `assert_forward_stage` (NEVER move the `stage` backward; the recovered job re-enters the FIXED Plan -> Execute -> Verify exactly where it was interrupted — no arbitrary DAG). AC5: before a resume/requeue flip it consults `job_has_active_lease` + `active_cooldown_for` (`JobRow.account`) and, when a lease/cooldown is active, leaves the job as-is rather than flipping it to an immediately-redispatchable state (double-run guard). Idempotent: a benign #71 rejection on an already-recovered job is swallowed as "already recovered"; an #71-impossible transition from a non-terminal source (the crash shape: a `pending` DB row with no PR whose Workpad already flipped to `PrOpened` — #72 `Done` → `ToPrOpened` → the illegal non-terminal `Pending->PrOpened`) is degraded PER-JOB into an operator-attention report item (`needs_attention++`, durable `jobs.state` LEFT UNCHANGED, the pass CONTINUES — one crash-shaped job never starves recovery of the rest); only a genuine INFRA error (DB enumerate / reconcile / set_job_state) aborts the whole pass loudly. It produces a typed `RestartRecoveryReport` (per-job decision/recovery/from->to/rationale + aggregate counts); the CLI exits 2 when any pending_attach/failed/blocked job needs operator attention. It DECIDES + APPLIES durable job state only — it executes NO worker/lane recovery (#74), NO stage-output trust classification (#75), and never writes/corrects the GitHub **Overmind Workpad** (that stays #76 / #42-family). state.rs is ADDITIVE-only here (exactly the one `list_non_terminal_jobs` read); `reconcile_guard.rs`/`reconciliation.rs` are byte-frozen.
 _Avoid_: dispatch guard, reconciliation guard, workpad reconciler, worker recovery, stale-job auto-restart
 ```
 
@@ -2076,7 +2225,7 @@ Expected: `test result: ok. 2 passed; 0 failed` (the existing `brainstorming_pha
 
 **Commit**: `Issue 73: CONTEXT.md — Master Restart Recovery glossary term (D8)`
 
-Expected suite delta after T7: **+1** (693 passed, 1 ignored, 0 failed).
+Expected suite delta after T7: **+1** (694 passed, 1 ignored, 0 failed).
 
 ---
 
@@ -2298,13 +2447,13 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tail -3
 cargo test --workspace 2>&1 | tail -3
 ```
-Expected: fmt prints nothing; clippy ends `Finished` with no warnings; `cargo test --workspace` reports the new baseline **693 passed, 1 ignored, 0 failed** (668 + 1 T1 + 8 T2 + 2 T3 + 6 T4 + 4 T5 + 3 T6 + 1 T7 = 693; T8 adds no Rust unit tests, only the shell smoke). If ONLY `heartbeat_db.rs::run_reaper_ticks_at_configured_interval` fails, re-run it singly (known flake — `cargo test -p overmind --test heartbeat_db run_reaper_ticks_at_configured_interval`); a second green run is NOT a regression.
+Expected: fmt prints nothing; clippy ends `Finished` with no warnings; `cargo test --workspace` reports the new baseline **694 passed, 1 ignored, 0 failed** (668 + 1 T1 + 8 T2 + 2 T3 + 7 T4 + 4 T5 + 3 T6 + 1 T7 = 694; T8 adds no Rust unit tests, only the shell smoke). If ONLY `heartbeat_db.rs::run_reaper_ticks_at_configured_interval` fails, re-run it singly (known flake — `cargo test -p overmind --test heartbeat_db run_reaper_ticks_at_configured_interval`); a second green run is NOT a regression.
 
 **Step 8.5 — plan==code sync confirmation.** Manually diff this plan's code blocks against the committed implementation (the slice72 Task 8 "plan==code sync" convention — there is no automated test for it). Confirm: every `pub fn`/`pub struct`/`enum` signature in the plan matches the committed source byte-for-byte; the `lib.rs` line is exactly between `registry` and `stage`; the CONTEXT.md term is between the #72 term and Workpad Liveness Exposure; `git diff --stat origin/main` shows ONLY: `lib.rs` (1 line), `restart_recovery.rs` (new), `state.rs` (additive), `main.rs` (additive), `tests/restart_recovery_lifecycle.rs` (new), `tests/cli.rs` (additive), `tests/docs.rs` (additive), `CONTEXT.md` (additive), `scripts/test/slice73_e2e.sh` (new), and this plan file — and that `dispatch_guard.rs/plan_gate.rs/workpad.rs/reconciliation.rs/reconcile_guard.rs/dispatch.rs/daemon.rs` are NOT in the diff.
 
 **Commit**: `Issue 73: slice73_e2e smoke + Phase-2a/2b/#71/#72 direct non-regression + plan sync`
 
-Expected suite delta after T8: **+0** (693 passed, 1 ignored, 0 failed — the final state).
+Expected suite delta after T8: **+0** (694 passed, 1 ignored, 0 failed — the final state).
 
 ---
 
@@ -2317,20 +2466,20 @@ Expected suite delta after T8: **+0** (693 passed, 1 ignored, 0 failed — the f
 | **AC1** master startup runs a reconciliation pass over non-terminal jobs before normal dispatch | T4 `recover_on_restart` (enumerate via `list_non_terminal_jobs`); T6 D6 call site at top of `run_dispatch_once` before `dispatch_once_reconciled` + `recover-restart` verb | T4 `recover_on_restart_empty_db_is_clean_zero_report`; T5 `shutdown_*`; T6 `recover_restart_clean_pass_exits_0`; T8 slice73 step (a)/(CLI) |
 | **AC2** active jobs with consistent durable evidence → resumable/pending/done/failed per typed outcomes | T2 `map_recovery` (D4 decision→target); T4 applies via `set_job_state` | T2 `map_recovery_d4_decision_to_target`; T4 `recover_between_stages_*`/`recover_after_pr_creation_*`; T5 (i)/(ii) |
 | **AC3** open-PR evidence → pr_opened/done with NO new PR | T2 `Done→ToPrOpened`; T4 calls NO PR path; `apply_one` via #71 | T4 `recover_after_pr_creation_marks_pr_opened_no_duplicate_pr`; T5 `shutdown_after_pr_creation_marks_pr_opened_no_duplicate_pr` (asserts gh-call-count==0, pr_number untouched) |
-| **AC4** missing/conflicting evidence → operator attention; durable `jobs.state` LEFT UNCHANGED (#71's `*->blocked` is an illegal non-terminal transition) — AC4 signal = report `needs_attention` + per-job operator-guidance rationale + #72's already-recorded `reconciliation_state`/`reconciliation_decisions` row | T2 `PendingAttach`/`Blocked` → `LeaveAsIs`; T4 increments `needs_attention` + prefixes operator-guidance rationale, writes NO `jobs.state` | T2 `map_recovery_d4_decision_to_target` (PendingAttach/Blocked ⇒ LeaveAsIs); T4 `recover_ambiguous_evidence_is_left_for_attach_with_operator_guidance` (recovery==LeaveAsIs, to_state==from_state=="pending", needs_attention==1, durable row still "pending"); T5 `shutdown_during_ambiguous_github_update_is_left_for_attach_with_guidance`; T8 explicit AC4 smoke (durable row UNCHANGED + exit 2) |
+| **AC4** missing/conflicting evidence → a precise operator-guidance outcome (NOT a whole-pass abort); durable `jobs.state` LEFT UNCHANGED (#71's `*->blocked`/non-terminal `Pending->PrOpened` are illegal transitions) — AC4 signal = report `needs_attention` + per-job operator-guidance rationale + #72's already-recorded `reconciliation_state`/`reconciliation_decisions` row | T2 `PendingAttach`/`Blocked` → `LeaveAsIs`; T4 increments `needs_attention` + prefixes operator-guidance rationale, writes NO `jobs.state`; T4 an #71-impossible transition (e.g. the `pending`(DB,no-PR)+Workpad-`PrOpened`→`Done`→`ToPrOpened`→illegal `Pending->PrOpened` crash shape) is degraded PER-JOB (`needs_attention++`, `jobs.state` unchanged, the pass CONTINUES — never a whole-pass abort) | T2 `map_recovery_d4_decision_to_target` (PendingAttach/Blocked ⇒ LeaveAsIs); T4 `recover_ambiguous_evidence_is_left_for_attach_with_operator_guidance` (recovery==LeaveAsIs, to_state==from_state=="pending", needs_attention==1, durable row still "pending"); T4 `recover_impossible_transition_is_per_job_attention_not_whole_pass_abort` (the crash-shaped `pending`+Workpad-`PrOpened` job is a per-job operator-attention item — `rep.total==2`, decision==Done, recovery==LeaveAsIs, durable row still "pending", `needs_attention==1` — and the second clean job is STILL recovered: the pass was NOT aborted); T5 `shutdown_during_ambiguous_github_update_is_left_for_attach_with_guidance`; T8 explicit AC4 smoke (durable row UNCHANGED + exit 2) |
 | **AC5** account cooldown + lease respected on resume/requeue (an active lease/cooldown ⇒ leave as-is, NOT flipped to a redispatchable state) | T2 `map_recovery` D5 wait override (Resume/Requeue ⇒ LeaveAsIs when blocked); T4 `job_has_active_lease` + `active_cooldown_for` reads only — never acquires/clears | T2 `map_recovery_d5_lease_or_cooldown_wait_keeps_resume_requeue_as_is`; T4 `recover_d5_active_lease_keeps_resume_as_is_no_double_run` (active lease ⇒ #72 Blocked ⇒ recovery==LeaveAsIs, durable row stays "pending", needs_attention==1) |
 | **AC6** recovered jobs still continue fixed Plan→Execute→Verify (no arbitrary DAG) | T2 `apply_one` `assert_forward_stage` same-stage validation; T4 passes `job.stage` unchanged to `set_job_state` | T2 `apply_one_unknown_stage_is_loud_fail_closed`; T4 `recover_between_stages_*` (stage preserved); T5 `recovered_jobs_keep_fixed_plan_execute_verify_stage` |
 | **AC7** smoke/unit tests simulate shutdown between stages / after PR / ambiguous GH | T5 integration file; T8 slice73_e2e.sh | T5 three `shutdown_*` tests; T8 slice73 step (AC7 integration) |
 | **D1** new `restart_recovery.rs` pure core + thin async orchestrator; `lib.rs` reg alphabetical; frozen files unchanged | T1 module+lib.rs; T2 pure core; T4 orchestrator | T1 freeze baseline check; T8 freeze assertion (5 files byte-unchanged) |
 | **D2** additive `list_non_terminal_jobs` reusing `find_job_by_issue` mapping; no schema/migration/JobRow/claim_job change | T3 | T3 `list_non_terminal_jobs_*` (2 tests); T8 state.rs ADDITIVE-only assertion |
 | **D3** reuse #72 `reconcile_before_dispatch` verbatim — no duplicate read/classify/record | T4 calls `reconcile_guard::reconcile_before_dispatch` | T4 orchestrator tests (decision matches #72 classification); T8 #72 reconcile_guard direct non-regression |
-| **D4** decision → durable next state map, validated via #71 try_transition + assert_forward_stage; idempotent | T2 `map_recovery` + `apply_one`; T4 apply + swallow AlreadyRecovered / loud ImpossibleTransition | T2 `apply_one_*` (6 tests); T4 `recover_is_idempotent_second_pass_is_safe_noop` |
+| **D4** decision → durable next state map, validated via #71 try_transition + assert_forward_stage; idempotent | T2 `map_recovery` + `apply_one`; T4 apply + swallow AlreadyRecovered / degrade an #71-impossible transition PER-JOB (operator-attention item, `jobs.state` unchanged, pass continues) — only a genuine INFRA error aborts | T2 `apply_one_*` (6 tests); T4 `recover_is_idempotent_second_pass_is_safe_noop`; T4 `recover_impossible_transition_is_per_job_attention_not_whole_pass_abort` (per-job degradation, pass not aborted) |
 | **D5** consult lease/cooldown before resume/requeue; never acquire lease/clear cooldown/start worker | T2 D5 override; T4 lease+cooldown reads only | T2 D5 test; T4 D5 lease test; T5 (i) asserts 0 leases acquired |
 | **D6** entry point `recover_on_restart` → typed `RestartRecoveryReport`; CLI `recover-restart` verb (0/2/1); before-dispatch call site | T1 report types; T4 fn; T6 clap variant + `run_recover_restart` + `run_dispatch_once` wiring | T1 type test; T4 report assertions; T6 3 CLI exit-code tests |
 | **D7** `slice73_e2e.sh` mirrors slice72 idiom; direct (not transitive) non-regression; freeze + state additive assertions; shellcheck-clean | T8 | T8 steps 8.2/8.3 (shellcheck + self-skip + real run) |
 | **D8** freeze summary + one CONTEXT.md term after #72 term | T7 CONTEXT.md edit | T7 `context_defines_master_restart_recovery_after_dispatch_guard`; T8 slice73 D8 step |
 
-Every AC1–AC7 and D1–D8 is implemented AND tested. No requirement is unmapped. NB on AC4: a #72 `pending_attach`/`blocked` decision maps to `RecoveryAction73::LeaveAsIs` — #73 does NOT mutate `jobs.state` (writing `blocked` would be an #71-illegal `Pending->Blocked`/`Ambiguous->Blocked` non-terminal transition that `apply_one` rejects as `ImpossibleTransition`, aborting the whole pass). The AC4 durable operator-attention signal is the `RestartRecoveryReport.needs_attention` counter + the per-job operator-guidance rationale PLUS #72's `reconcile_before_dispatch` already-recorded `reconciliation_state` + `reconciliation_decisions` row — verified by T2 (`PendingAttach`/`Blocked` ⇒ `LeaveAsIs`), the renamed T4/T5 `*_is_left_for_attach_*` tests (`recovery==LeaveAsIs`, `to_state==from_state`, durable row still `"pending"`, `needs_attention==1`), and the explicit T8 AC4 smoke gate (durable row UNCHANGED + CLI still exits 2). The `RecoveryAction73` variant set is exactly `{ LeaveAsIs, ToPending, ToPrOpened, ToFailed }` (NO `ToBlocked`); `ToFailed` is unreachable via `recover_on_restart` (failed jobs excluded by `list_non_terminal_jobs`) and exists only for `map_recovery` unit completeness.
+Every AC1–AC7 and D1–D8 is implemented AND tested. No requirement is unmapped. NB on AC4: a #72 `pending_attach`/`blocked` decision maps to `RecoveryAction73::LeaveAsIs` — #73 does NOT mutate `jobs.state` (writing `blocked` would be an #71-illegal `Pending->Blocked`/`Ambiguous->Blocked` non-terminal transition). And if a crash-shaped job DOES reach `apply_one` as an #71-impossible transition (the canonical case: a `pending` DB row with NO pr_number whose Workpad already flipped to `PrOpened` — #72 returns `Done`, the orchestrator maps `ToPrOpened`, and `apply_one("pending", has_pr=false, ToPrOpened)` is the #71-illegal non-terminal `Pending->PrOpened`), `recover_on_restart` degrades it PER-JOB: it emits an operator-attention `RecoveredJob` with the durable `jobs.state` LEFT UNCHANGED (no bad write), increments `needs_attention`, and the pass CONTINUES — one crash-shaped job NEVER starves recovery of the rest, and there is NO whole-pass abort (only a genuine INFRA error on the DB enumerate / reconcile / set_job_state call still aborts loudly via `?`). The AC4 durable operator-attention signal is the `RestartRecoveryReport.needs_attention` counter + the per-job operator-guidance rationale PLUS #72's `reconcile_before_dispatch` already-recorded `reconciliation_state` + `reconciliation_decisions` row — verified by T2 (`PendingAttach`/`Blocked` ⇒ `LeaveAsIs`), the T4/T5 `*_is_left_for_attach_*` tests (`recovery==LeaveAsIs`, `to_state==from_state`, durable row still `"pending"`, `needs_attention==1`), T4 `recover_impossible_transition_is_per_job_attention_not_whole_pass_abort` (the crash-shaped per-job degradation — the pass continues and the second clean job is still recovered), and the explicit T8 AC4 smoke gate (durable row UNCHANGED + CLI still exits 2). The `RecoveryAction73` variant set is exactly `{ LeaveAsIs, ToPending, ToPrOpened, ToFailed }` (NO `ToBlocked`); `ToFailed` is unreachable via `recover_on_restart` (failed jobs excluded by `list_non_terminal_jobs`) and exists only for `map_recovery` unit completeness.
 
 ### Placeholder scan
 Searched this plan for `TBD`, `similar to`, `add error handling`, `...`, `etc.`, `<your`, `FIXME`, `TODO` in code blocks: NONE present. Every code step is complete real Rust/SQL/bash. The single deferred detail is explicitly flagged (T4 Step 4.1's `acquire_stage_attempt_lease`/`LeaseRequest`/`sync_accounts` signatures — now pinned VERBATIM from the live `accounts.rs:341-407`/`state.rs:740-989`/`dispatch_lifecycle.rs:68-284`, with the implementer instructed to re-confirm them against those exact lines before use; a TEST-ONLY fixture, not a placeholder in the production path). This is the correct discipline, not hidden.
@@ -2351,4 +2500,4 @@ All signatures cross-checked against cited file:line. No type drift.
 ---
 
 ## Commit cadence summary
-T1…T8 each end in exactly one `Issue 73:`-prefixed commit (8 commits). Each task: RED (failing test + observed failure message) → GREEN (minimal impl) → fmt/clippy → commit. The final state is **693 passed, 1 ignored, 0 failed**; `+1+8+2+6+4+3+1+0` from the 668 baseline.
+T1…T8 each end in exactly one `Issue 73:`-prefixed commit (8 commits). Each task: RED (failing test + observed failure message) → GREEN (minimal impl) → fmt/clippy → commit. The final state is **694 passed, 1 ignored, 0 failed**; `+1+8+2+7+4+3+1+0` from the 668 baseline.

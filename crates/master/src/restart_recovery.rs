@@ -72,15 +72,22 @@ pub struct RestartRecoveryReport {
     pub moved_to_pending: usize,
     pub moved_to_pr_opened: usize,
     pub moved_to_failed: usize,
+    /// Jobs whose recovery transition was a benign #71 no-op (already in
+    /// a terminal claim state). A SUBSET of `left_as_is` (an
+    /// already-recovered job is also bumped into `left_as_is` — they do
+    /// not sum disjointly with the other counters).
     pub already_recovered: usize,
-    /// Jobs whose #72 decision was `pending_attach`/`failed`/`blocked` —
-    /// the CLI exit-2 "needs operator attention" trigger (D6). For
-    /// `pending_attach`/`blocked` the durable `jobs.state` is left
-    /// UNCHANGED (those #72 decisions map to `LeaveAsIs`; #72 has already
-    /// recorded the conflict's `reconciliation_state` +
-    /// `reconciliation_decisions` row). This counter PLUS the per-job
-    /// report rationale is the sole AC4 #73 durable operator signal —
-    /// #73 NEVER applies an #71-illegal `*->Blocked` transition.
+    /// Jobs that need operator attention — the CLI exit-2 trigger (D6):
+    /// (a) a #72 decision of `pending_attach`/`failed`/`blocked` (those
+    /// map to `LeaveAsIs`; the durable `jobs.state` is left UNCHANGED and
+    /// #72 has already recorded the conflict's `reconciliation_state` +
+    /// `reconciliation_decisions` row), OR (b) a job whose recovery
+    /// transition was #71-impossible from a non-terminal source (degraded
+    /// PER-JOB — `jobs.state` left unchanged, the pass continues, the
+    /// rationale carries the operator guidance — so one crash-shaped job
+    /// never starves recovery of the rest). This counter PLUS the per-job
+    /// report rationale is the AC4 #73 durable operator signal — #73
+    /// NEVER applies an #71-illegal transition.
     pub needs_attention: usize,
 }
 
@@ -253,10 +260,10 @@ pub async fn recover_on_restart(
         let has_pr = job.pr_number.is_some();
         let decision = apply_one(&job.state, has_pr, &job.stage, target);
         let from_state = job.state.clone();
-        let (to_state, _applied) = match decision {
+        let to_state: String = match decision {
             ApplyDecision::LeaveAsIs => {
                 report.left_as_is += 1;
-                (from_state.clone(), false)
+                from_state.clone()
             }
             ApplyDecision::Applied => {
                 let target_state = target
@@ -277,15 +284,48 @@ pub async fn recover_on_restart(
                     RecoveryAction73::ToFailed => report.moved_to_failed += 1,
                     RecoveryAction73::LeaveAsIs => unreachable!(),
                 }
-                (target_state.to_string(), true)
+                target_state.to_string()
             }
             ApplyDecision::AlreadyRecovered => {
                 report.already_recovered += 1;
                 report.left_as_is += 1;
-                (from_state.clone(), false)
+                from_state.clone()
             }
             ApplyDecision::ImpossibleTransition { from, to, kind } => {
-                anyhow::bail!("restart recovery: impossible transition {from}->{to} ({kind}) for job {} issue {}; recovery aborted", job.job_id, job.issue_number);
+                // Fail-closed but DO NOT starve recovery of the rest of
+                // the job set. One crash-shaped job (e.g. a `pending` DB
+                // row whose Workpad already flipped to `PrOpened` — #72
+                // returns `Done` and `Pending->PrOpened` is an #71-illegal
+                // non-terminal transition) is surfaced as a PER-JOB
+                // operator-attention item with its durable `jobs.state`
+                // LEFT UNCHANGED (no bad write); the pass CONTINUES. This
+                // satisfies AC4 (conflicting Workpad/DB evidence -> a
+                // precise operator-guidance outcome, NOT a whole-pass
+                // abort). #72's `reconcile_before_dispatch` has already
+                // durably recorded the conflict's reconciliation_state +
+                // reconciliation_decisions row. A genuine INFRA failure
+                // (DB / enumerate / reconcile) still aborts loudly via
+                // `?`; only an #71-classification `ImpossibleTransition`
+                // is degraded per-job here.
+                report.left_as_is += 1;
+                report.needs_attention += 1;
+                report.jobs.push(RecoveredJob {
+                    issue_number: job.issue_number,
+                    job_id: job.job_id.clone(),
+                    decision: outcome.decision,
+                    recovery: RecoveryAction73::LeaveAsIs,
+                    from_state: job.state.clone(),
+                    to_state: job.state.clone(),
+                    rationale: format!(
+                        "operator attention required (manual reconcile): \
+                         impossible recovery transition {from}->{to} \
+                         ({kind}); jobs.state left unchanged at '{}'; \
+                         reconcile decision was {:?}",
+                        job.state, outcome.decision
+                    ),
+                });
+                report.total += 1;
+                continue;
             }
         };
         if matches!(
@@ -492,6 +532,93 @@ mod restart_recovery_tests {
         assert_eq!(rep.needs_attention, 1);
         let after = store.find_job_by_issue(62).await.unwrap().unwrap();
         assert_eq!(after.state, "pending", "durable state STILL pending");
+    }
+
+    #[tokio::test]
+    async fn recover_impossible_transition_is_per_job_attention_not_whole_pass_abort() {
+        // A crash-shaped job: a `pending` DB row with NO pr_number whose
+        // Workpad already flipped to `PrOpened` (crash AFTER the Workpad
+        // PR flip, BEFORE the DB pr_number/state write — exactly what
+        // restart recovery exists to repair). #72 -> Done; the
+        // orchestrator maps Done -> ToPrOpened; `apply_one("pending",
+        // has_pr=false, ToPrOpened)` is the #71-ILLEGAL non-terminal
+        // Pending->PrOpened. It MUST be degraded PER-JOB (operator
+        // attention, jobs.state UNCHANGED) and MUST NOT abort the whole
+        // pass: a second clean resumable job (higher issue number,
+        // processed later by the issue-ASC order) is still recovered.
+        let (_dir, store) = open_store().await;
+        store
+            .claim_job(&rr_job(70, "job-70", "pending", "plan", None))
+            .await
+            .unwrap();
+        store
+            .claim_job(&rr_job(71, "job-71", "pending", "plan", None))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new();
+        wp.create(
+            70,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                70,
+                "job-70",
+                crate::workpad::WorkpadState::PrOpened,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        wp.create(
+            71,
+            &crate::workpad::render_workpad_body(&rr_claim(
+                71,
+                "job-71",
+                crate::workpad::WorkpadState::Pending,
+                "plan",
+            )),
+        )
+        .await
+        .unwrap();
+        let gh = FakeBoundedPrLookup { number: None };
+
+        let rep = recover_on_restart(&store, &wp, &gh, NOW73).await.unwrap();
+
+        // The pass was NOT starved by the bad job: BOTH jobs reported.
+        assert_eq!(rep.total, 2, "one bad job must not abort the pass");
+
+        let bad = rep
+            .jobs
+            .iter()
+            .find(|j| j.issue_number == 70)
+            .expect("job-70 reported");
+        assert_eq!(bad.decision, ReconciliationDecision::Done);
+        assert_eq!(bad.recovery, RecoveryAction73::LeaveAsIs);
+        assert_eq!(bad.from_state, "pending");
+        assert_eq!(bad.to_state, "pending");
+        assert!(
+            bad.rationale.to_lowercase().contains("impossible")
+                && bad.rationale.to_lowercase().contains("operator"),
+            "bad job carries impossible-transition operator guidance: {}",
+            bad.rationale
+        );
+        assert_eq!(
+            store.find_job_by_issue(70).await.unwrap().unwrap().state,
+            "pending",
+            "fail-closed: no bad write — jobs.state left unchanged"
+        );
+
+        let good = rep
+            .jobs
+            .iter()
+            .find(|j| j.issue_number == 71)
+            .expect("job-71 reported (pass continued past the bad job)");
+        assert_eq!(good.decision, ReconciliationDecision::Resume);
+        assert_eq!(good.recovery, RecoveryAction73::ToPending);
+        assert_eq!(good.to_state, "pending");
+        assert_eq!(rep.moved_to_pending, 1, "clean job still recovered");
+        assert_eq!(
+            rep.needs_attention, 1,
+            "only the impossible-transition job needs attention"
+        );
     }
 
     #[tokio::test]

@@ -305,6 +305,13 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2c (#76): render the pending-attach Workpad guide for every
+    /// non-terminal job whose persisted reconciliation state needs human
+    /// attention. Exit 0 clean, 2 needs-attention, 1 infra.
+    RenderPendingAttach {
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2b (#64): operator op — disable an account (it becomes a
     /// HARD selection exclusion). Idempotent; appends an audit event.
     AccountDisable {
@@ -419,6 +426,9 @@ fn main() -> ExitCode {
         }
         Some(Commands::VerifyStageOutputs { repo_path }) => {
             run_verify_stage_outputs(&cli.config, &repo_path)
+        }
+        Some(Commands::RenderPendingAttach { repo_path }) => {
+            run_render_pending_attach(&cli.config, &repo_path)
         }
         Some(Commands::AccountDisable { account }) => run_account_disable(&cli.config, &account),
         Some(Commands::AccountEnable { account }) => run_account_enable(&cli.config, &account),
@@ -1323,6 +1333,33 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             );
             return ExitCode::from(1);
         }
+        // Phase 2c (#76): the pending-attach Workpad guide runs
+        // immediately AFTER #75's stage-output trust and BEFORE normal
+        // dispatch. For every non-terminal job whose persisted
+        // reconciliation state needs human attention it rebuilds the
+        // SINGLE `## Overmind Workpad` comment with a sanitized guide
+        // appended (canonical claim block preserved; single-comment;
+        // per-job lesson-8b degrade). It writes ONLY the guide section
+        // — never jobs.state / reconciliation_state / a PR/lease/worker
+        // / git/docker / a 2nd comment. Like #73/#74/#75 it runs before
+        // EVERY dispatch-once BY DESIGN (continuous IDEMPOTENT self-heal
+        // — a clean set is a fast no-op). Fail-closed: a
+        // render_pending_attach_guides INFRA error (DB enumerate) fails
+        // this whole round BEFORE any dispatch.
+        let pending_attach_now = overmind::protocol::now_rfc3339();
+        if let Err(e) = overmind::pending_attach::render_pending_attach_guides(
+            &state,
+            &workpad,
+            &pending_attach_now,
+        )
+        .await
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "dispatch-once: pending-attach guide pass failed: {e:#}"
+            );
+            return ExitCode::from(1);
+        }
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
         match overmind::dispatch::dispatch_once_reconciled(
@@ -1687,6 +1724,80 @@ fn run_verify_stage_outputs(
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "verify-stage-outputs failed: {e:#}");
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+fn run_render_pending_attach(
+    config_path: &std::path::Path,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let workpad = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "render-pending-attach: resolving repo slug failed: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let now = overmind::protocol::now_rfc3339();
+        match overmind::pending_attach::render_pending_attach_guides(&state, &workpad, &now).await {
+            Ok(report) => {
+                let summary = format!(
+                    "render-pending-attach: total={} attached={} skipped={} \
+                     needs_attention={}",
+                    report.total, report.attached, report.skipped, report.needs_attention,
+                );
+                for v in &report.jobs {
+                    println!(
+                        "issue {} job {}: reason={} recovery={} attached={} — {}",
+                        v.issue_number,
+                        v.job_id,
+                        v.recovery_reason.as_str(),
+                        v.recovery_action.as_str(),
+                        v.attached,
+                        v.rationale,
+                    );
+                }
+                if report.needs_attention > 0 {
+                    let _ = writeln!(io::stderr(), "{summary}");
+                    ExitCode::from(2)
+                } else {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "render-pending-attach failed: {e:#}");
                 ExitCode::from(1)
             }
         }

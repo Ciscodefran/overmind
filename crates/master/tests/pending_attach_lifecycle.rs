@@ -159,8 +159,7 @@ async fn run_one(issue: i64, d: D, r: R, l: L, c: C) -> (PendingAttachGuide, Str
     // single comment, canonical claim preserved & still parseable.
     assert_eq!(wp.comment_count(issue as u64), 1);
     assert!(body.starts_with(WORKPAD_HEADING));
-    let cv: serde_json::Value =
-        serde_json::from_str(&extract_json_block(&body).unwrap()).unwrap();
+    let cv: serde_json::Value = serde_json::from_str(&extract_json_block(&body).unwrap()).unwrap();
     assert_eq!(cv["job_id"], format!("job-{issue}"));
     assert!(cv.get("recovery_reason").is_none());
     // Sanitization (adjudicated #76 plan defect 1): the account-leak

@@ -353,7 +353,10 @@ pub fn render_pending_attach_section(g: &PendingAttachGuide) -> String {
         unsafe_list = unsafe_list,
         why = flat(&g.rationale),
     );
-    let summary = summary.replace('\n', " ");
+    // (No outer `replace('\n', " ")` here — every embedded value is
+    // already passed through `flat()` and the template literal has no
+    // newlines, so the section is single-line by construction. Removed
+    // per gemini G2 review on PR #84 — behavior-identical cleanup.)
     format!("{PENDING_ATTACH_HEADING}\n\n{summary}\n\n```json\n{json}\n```\n")
 }
 
@@ -1150,7 +1153,7 @@ mod tests {
         assert_eq!(rep.total, 1);
         assert_eq!(rep.attached, 1);
         assert_eq!(rep.skipped, 0);
-        assert!(rep.needs_attention >= 1);
+        assert_eq!(rep.needs_attention, 1);
         // single comment, guide appended, canonical block intact.
         assert_eq!(wp.comment_count(76), 1);
         let body = wp.find(76).await.unwrap().unwrap().body;

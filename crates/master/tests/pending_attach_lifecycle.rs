@@ -154,7 +154,7 @@ async fn run_one(issue: i64, d: D, r: R, l: L, c: C) -> (PendingAttachGuide, Str
         .unwrap();
     assert_eq!(rep.total, 1);
     assert_eq!(rep.attached, 1);
-    assert!(rep.needs_attention >= 1);
+    assert_eq!(rep.needs_attention, 1);
     let body = wp.find(issue as u64).await.unwrap().unwrap().body;
     // single comment, canonical claim preserved & still parseable.
     assert_eq!(wp.comment_count(issue as u64), 1);

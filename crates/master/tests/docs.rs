@@ -137,3 +137,41 @@ fn context_defines_stage_output_trust_after_worker_session_recovery() {
         );
     }
 }
+
+#[test]
+fn context_defines_workpad_pending_attach_guide_after_stage_output_trust() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let trust = s
+        .find("**Stage Output Trust**:")
+        .expect("the #75 term must exist");
+    let guide = s
+        .find("**Workpad Pending Attach Guide**:")
+        .expect("the #76 term must exist");
+    let liveness = s
+        .find("**Workpad Liveness Exposure**:")
+        .expect("the next term must exist");
+    assert!(
+        trust < guide && guide < liveness,
+        "Workpad Pending Attach Guide must sit AFTER the #75 Stage \
+         Output Trust term and BEFORE Workpad Liveness Exposure \
+         (trust={trust} guide={guide} liveness={liveness})"
+    );
+    let body = &s[guide..liveness];
+    for needle in [
+        "#76",
+        "pending_attach",
+        "render_pending_attach_guides",
+        "RecoveryReason",
+        "single-comment",
+        "sanitiz",
+        "never",
+        "fail-closed",
+        "#77",
+    ] {
+        assert!(
+            body.contains(needle),
+            "the #76 term body must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

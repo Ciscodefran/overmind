@@ -191,14 +191,18 @@ async fn full_recovery_pipeline_composes_73_to_76_idempotently_without_leak() {
 
     // (c) Sanitization (#76 AC3, scope adjudicated per #76 plan
     // defect 1): the account-leak check is scoped to the #76-ADDED
-    // guide block, not the whole body. If a guide block exists, it
-    // MUST NOT carry the raw account_id slug.
-    if let Some(pj) = extract_pending_attach_json(&body1) {
-        assert!(
-            !pj.contains("acct-"),
-            "the #76 guide block must not leak the account slug: {pj}"
-        );
-    }
+    // guide block, not the whole body. The seeded job
+    // (state=blocked, stage_output_path=None) deliberately exercises
+    // #75→Missing→#76 PendingAttach so the guide block MUST be
+    // rendered — use `.expect()` (per gemini G1 PR #85) so a
+    // regression in the rendering logic fails loudly instead of
+    // silently skipping the leak check.
+    let pj = extract_pending_attach_json(&body1)
+        .expect("the seeded job must trigger a #76 pending-attach guide block");
+    assert!(
+        !pj.contains("acct-"),
+        "the #76 guide block must not leak the account slug: {pj}"
+    );
 
     // (d) Plan→Execute→Verify preservation (#71 forward-stage invariant):
     // recovery NEVER moves the job stage. The seeded stage is "execute";

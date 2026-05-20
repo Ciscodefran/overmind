@@ -384,6 +384,137 @@ pub fn extract_pending_attach_json(body: &str) -> Option<String> {
     Some(after[start..start + end].to_string())
 }
 
+/// The thin async orchestrator (D9). Mirrors #75 `verify_stage_outputs`
+/// EXACTLY: enumerate non-terminal jobs (the ONLY `?`-abort — a genuine
+/// INFRA error), per job read the persisted reconciliation row, and for
+/// jobs that `needs_pending_attach` rebuild the SINGLE Workpad comment
+/// from the parsed canonical claim with the sanitized guide appended
+/// (idempotent — rebuilding from the claim drops any prior section).
+/// Per-job lesson-8b degrade: missing Workpad / unparseable claim /
+/// `update` error ⇒ `needs_attention += 1` and CONTINUE. It writes
+/// ONLY the Workpad guide section and NEVER a second comment.
+pub async fn render_pending_attach_guides(
+    state: &crate::state::StateStore,
+    workpad: &dyn crate::workpad::WorkpadStore,
+    _now: &str,
+) -> anyhow::Result<PendingAttachReport> {
+    use anyhow::Context as _;
+
+    let jobs = state
+        .list_non_terminal_jobs()
+        .await
+        .context("pending-attach: enumerating non-terminal jobs")?;
+    let mut report = PendingAttachReport::default();
+
+    for job in jobs {
+        report.total += 1;
+        let rec = match state.get_reconciliation_state(&job.job_id).await {
+            Ok(Some(r)) => r,
+            // No reconciliation row yet ⇒ nothing to attach (the #72-#75
+            // passes have not classified this job). Not attention.
+            Ok(None) => {
+                report.skipped += 1;
+                continue;
+            }
+            // A decode/read error for ONE job degrades that job; the
+            // pass continues (lesson 8b).
+            Err(_) => {
+                report.needs_attention += 1;
+                report.jobs.push(VerifiedPendingAttach {
+                    issue_number: job.issue_number,
+                    job_id: job.job_id.clone(),
+                    recovery_reason: RecoveryReason::ManualDecisionRequired,
+                    recovery_action: crate::reconciliation::RecoveryAction::AttachManually,
+                    attached: false,
+                    rationale: "reconciliation state unreadable; manual inspection required"
+                        .to_string(),
+                });
+                continue;
+            }
+        };
+
+        if !needs_pending_attach(
+            rec.decision,
+            rec.recovery_action,
+            rec.lane_state,
+            rec.claim_state,
+        ) {
+            report.skipped += 1;
+            continue;
+        }
+
+        let guide = build_pending_attach_guide(&job, &rec);
+        let issue = u64::try_from(job.issue_number).unwrap_or(0);
+
+        // Single-comment: find the existing Workpad, parse its canonical
+        // claim, rebuild deterministically (idempotent), update in place.
+        // Missing Workpad / unparseable claim / update error ⇒ per-job
+        // degrade (NEVER create a 2nd comment).
+        let degrade = |report: &mut PendingAttachReport, why: &str| {
+            report.needs_attention += 1;
+            report.jobs.push(VerifiedPendingAttach {
+                issue_number: job.issue_number,
+                job_id: job.job_id.clone(),
+                recovery_reason: guide.recovery_reason,
+                recovery_action: rec.recovery_action,
+                attached: false,
+                rationale: format!("{} — {}", guide.rationale, why),
+            });
+        };
+
+        let existing = match workpad.find(issue).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                degrade(
+                    &mut report,
+                    "no Overmind Workpad comment to attach the guide to",
+                );
+                continue;
+            }
+            Err(_) => {
+                degrade(&mut report, "Workpad lookup failed");
+                continue;
+            }
+        };
+        let canon = match crate::workpad::extract_json_block(&existing.body) {
+            Some(j) => j,
+            None => {
+                degrade(&mut report, "Workpad has no canonical claim block");
+                continue;
+            }
+        };
+        let claim: crate::workpad::WorkpadClaim = match serde_json::from_str(&canon) {
+            Ok(c) => c,
+            Err(_) => {
+                degrade(&mut report, "Workpad canonical claim did not parse");
+                continue;
+            }
+        };
+        let new_body = render_workpad_with_pending_attach(&claim, Some(&guide));
+        if workpad
+            .update(issue, &existing.id, &new_body)
+            .await
+            .is_err()
+        {
+            degrade(&mut report, "Workpad update failed");
+            continue;
+        }
+
+        report.attached += 1;
+        report.needs_attention += 1;
+        report.jobs.push(VerifiedPendingAttach {
+            issue_number: job.issue_number,
+            job_id: job.job_id.clone(),
+            recovery_reason: guide.recovery_reason,
+            recovery_action: rec.recovery_action,
+            attached: true,
+            rationale: guide.rationale.clone(),
+        });
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,5 +1099,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- Task 5 orchestrator tests ----
+
+    use crate::state::StateStore;
+    use crate::workpad::{FakeWorkpadStore, WorkpadStore as _};
+
+    // Verified sibling pattern (stage_output_trust_lifecycle.rs:15-19,103,
+    // 106): a real temp file-backed SQLite store (StateStore::open runs
+    // migrations internally — there is NO `run_migrations` method and NO
+    // in-memory `sqlite::memory:` support), seeded via `claim_job` (there
+    // is NO `insert_job_for_test`). The TempDir guard MUST stay alive.
+    fn tmp_db() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        (dir, url)
+    }
+
+    async fn store_with_job(
+        decision: D,
+        recovery: R,
+        lane: L,
+        claim: C,
+    ) -> (tempfile::TempDir, StateStore, FakeWorkpadStore) {
+        let (dir, url) = tmp_db();
+        let st = StateStore::open(&url).await.unwrap();
+        let mut j = jobrow("execute");
+        j.state = "blocked".into();
+        j.issue_number = 76;
+        st.claim_job(&j).await.unwrap();
+        let r = recrow(decision, recovery, lane, claim);
+        st.upsert_reconciliation_state(&r).await.unwrap();
+        let wp = FakeWorkpadStore::new();
+        // Phase-2a wrote the canonical Workpad already.
+        let claim_wp = sample_claim();
+        wp.create(76, &crate::workpad::render_workpad_body(&claim_wp))
+            .await
+            .unwrap();
+        (dir, st, wp)
+    }
+
+    #[tokio::test]
+    async fn orchestrator_attaches_a_guide_to_a_pending_attach_job_single_comment() {
+        let (_dir, st, wp) =
+            store_with_job(D::Blocked, R::AttachManually, L::AttachNeeded, C::Active).await;
+        let rep = render_pending_attach_guides(&st, &wp, "2026-05-20T00:02:00Z")
+            .await
+            .unwrap();
+        assert_eq!(rep.total, 1);
+        assert_eq!(rep.attached, 1);
+        assert_eq!(rep.skipped, 0);
+        assert!(rep.needs_attention >= 1);
+        // single comment, guide appended, canonical block intact.
+        assert_eq!(wp.comment_count(76), 1);
+        let body = wp.find(76).await.unwrap().unwrap().body;
+        assert!(body.starts_with(crate::workpad::WORKPAD_HEADING));
+        let pj = extract_pending_attach_json(&body).expect("guide present");
+        let g: PendingAttachGuide = serde_json::from_str(&pj).unwrap();
+        assert_eq!(g.recovery_reason, RecoveryReason::LostSession);
+        // Sanitization is scoped to the #76-ADDED guide block (the
+        // canonical Phase-2a claim block legitimately carries `account` and
+        // is preserved verbatim — adjudicated #76 plan defect 1).
+        assert!(
+            !pj.contains("acct-"),
+            "guide block must not leak account: {pj}"
+        );
+        assert_eq!(g.account_group, "redacted");
+        // idempotent: 2nd pass yields a byte-identical body, still 1 comment.
+        let _ = render_pending_attach_guides(&st, &wp, "2026-05-20T00:03:00Z")
+            .await
+            .unwrap();
+        assert_eq!(wp.comment_count(76), 1);
+        assert_eq!(wp.find(76).await.unwrap().unwrap().body, body);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_skips_a_job_that_does_not_need_attention() {
+        let (_dir, st, wp) = store_with_job(D::Proceed, R::None, L::Running, C::Active).await;
+        let before = wp.find(76).await.unwrap().unwrap().body;
+        let rep = render_pending_attach_guides(&st, &wp, "2026-05-20T00:02:00Z")
+            .await
+            .unwrap();
+        assert_eq!(rep.total, 1);
+        assert_eq!(rep.attached, 0);
+        assert_eq!(rep.skipped, 1);
+        assert_eq!(rep.needs_attention, 0);
+        assert_eq!(
+            wp.find(76).await.unwrap().unwrap().body,
+            before,
+            "untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestrator_degrades_per_job_when_workpad_missing() {
+        let (_dir, url) = tmp_db();
+        let st = StateStore::open(&url).await.unwrap();
+        let mut j = jobrow("execute");
+        j.state = "blocked".into();
+        j.issue_number = 76;
+        st.claim_job(&j).await.unwrap();
+        st.upsert_reconciliation_state(&recrow(D::Failed, R::MarkFailed, L::Failed, C::Failed))
+            .await
+            .unwrap();
+        let wp = FakeWorkpadStore::new(); // NO Workpad created
+        let rep = render_pending_attach_guides(&st, &wp, "2026-05-20T00:02:00Z")
+            .await
+            .unwrap();
+        assert_eq!(rep.total, 1);
+        assert_eq!(rep.attached, 0);
+        assert_eq!(rep.needs_attention, 1, "missing Workpad degrades per-job");
+        assert_eq!(wp.comment_count(76), 0, "never creates a 2nd/!st comment");
     }
 }

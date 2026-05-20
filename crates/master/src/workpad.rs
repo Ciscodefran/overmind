@@ -203,6 +203,15 @@ pub fn extract_json_block(body: &str) -> Option<String> {
     Some(body[start..start + end].to_string())
 }
 
+/// Issue #76 ergonomic re-exports: the pending-attach Workpad render
+/// entrypoints live in the `pending_attach` module (pure core +
+/// orchestrator); they are re-exported here so Workpad call sites have
+/// one import path. This is the ONLY #76 change to `workpad.rs` and is
+/// purely additive (no existing item is modified).
+pub use crate::pending_attach::{
+    extract_pending_attach_json, render_pending_attach_section, render_workpad_with_pending_attach,
+};
+
 /// One issue comment as seen by the store.
 #[derive(Debug, Clone)]
 pub struct WorkpadComment {

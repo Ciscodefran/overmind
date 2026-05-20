@@ -175,3 +175,41 @@ fn context_defines_workpad_pending_attach_guide_after_stage_output_trust() {
         );
     }
 }
+
+#[test]
+fn context_defines_recovery_smoke_after_workpad_pending_attach_guide() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let guide = s
+        .find("**Workpad Pending Attach Guide**:")
+        .expect("the #76 term must exist");
+    let smoke = s
+        .find("**Recovery Smoke**:")
+        .expect("the #77 term must exist");
+    let liveness = s
+        .find("**Workpad Liveness Exposure**:")
+        .expect("the next term must exist");
+    assert!(
+        guide < smoke && smoke < liveness,
+        "Recovery Smoke must sit AFTER the #76 Workpad Pending Attach \
+         Guide term and BEFORE Workpad Liveness Exposure \
+         (guide={guide} smoke={smoke} liveness={liveness})"
+    );
+    let body = &s[smoke..liveness];
+    for needle in [
+        "#77",
+        "recovery_smoke",
+        "slice77_e2e",
+        "duplicate-PR",
+        "Plan",
+        "Execute",
+        "Verify",
+        "idempotent",
+        "#42",
+    ] {
+        assert!(
+            body.contains(needle),
+            "the #77 term body must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

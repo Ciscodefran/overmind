@@ -327,6 +327,63 @@ pub fn build_pending_attach_guide(
     }
 }
 
+/// PURE (D7/D8): the pending-attach section appended after the
+/// canonical Workpad body. A distinct `### Pending Attach Guide`
+/// subheading, a single-line human summary, then a SECOND fenced
+/// ```json block. Every embedded free-text value is newline-flattened
+/// (the existing `render_workpad_body` precedent) so an injected
+/// `\n```json` cannot create a false fence before the real one.
+pub fn render_pending_attach_section(g: &PendingAttachGuide) -> String {
+    let json = serde_json::to_string(g).expect("PendingAttachGuide is always serializable");
+    let flat = |s: &str| s.replace('\n', " ");
+    let unsafe_list = g
+        .blocked_unsafe_actions
+        .iter()
+        .map(|s| flat(s))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let summary = format!(
+        "**Recovery:** `{reason}` (action `{action}`). \
+         **Next safe action:** {safe} \
+         **Do NOT:** {unsafe_list} \
+         **Why:** {why}",
+        reason = g.recovery_reason.as_str(),
+        action = flat(&g.recovery_action),
+        safe = flat(&g.next_safe_action),
+        unsafe_list = unsafe_list,
+        why = flat(&g.rationale),
+    );
+    let summary = summary.replace('\n', " ");
+    format!("{PENDING_ATTACH_HEADING}\n\n{summary}\n\n```json\n{json}\n```\n")
+}
+
+/// PURE (D7): the canonical Workpad body, then — when a guide is
+/// present — the pending-attach section appended after it. The
+/// canonical `WorkpadClaim` JSON stays the FIRST ```json block, so
+/// `workpad::extract_json_block` and every existing parser/test is
+/// unaffected; the guide is the SECOND, distinctly-headed block.
+pub fn render_workpad_with_pending_attach(
+    claim: &crate::workpad::WorkpadClaim,
+    guide: Option<&PendingAttachGuide>,
+) -> String {
+    let base = crate::workpad::render_workpad_body(claim);
+    match guide {
+        None => base,
+        Some(g) => format!("{base}\n{}", render_pending_attach_section(g)),
+    }
+}
+
+/// PURE (D7): extract the guide JSON — the first ```json block that
+/// appears AFTER `PENDING_ATTACH_HEADING`. Returns `None` if there is
+/// no pending-attach section (an ordinary Workpad body).
+pub fn extract_pending_attach_json(body: &str) -> Option<String> {
+    let sec = body.find(PENDING_ATTACH_HEADING)?;
+    let after = &body[sec..];
+    let start = after.find("```json\n")? + "```json\n".len();
+    let end = after[start..].find("\n```")?;
+    Some(after[start..start + end].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +801,117 @@ mod tests {
         );
         assert_ne!(g.rationale, "[redacted]");
         assert!(!g.rationale.contains("acct-"));
+    }
+
+    fn sample_claim() -> crate::workpad::WorkpadClaim {
+        crate::workpad::WorkpadClaim {
+            job_id: "job-x".into(),
+            attempt_id: "att-9".into(),
+            issue_number: 76,
+            state: crate::workpad::WorkpadState::Blocked,
+            workflow_ref: "OVERMIND_WORKFLOW.md@abc".into(),
+            workflow_hash: "abc".into(),
+            account: "acct-secret-77".into(),
+            lane: "lane-2".into(),
+            stage: "execute".into(),
+            updated_at: "2026-05-20T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+        }
+    }
+
+    #[test]
+    fn render_with_none_is_exactly_render_workpad_body() {
+        let claim = sample_claim();
+        let plain = crate::workpad::render_workpad_body(&claim);
+        let composed = render_workpad_with_pending_attach(&claim, None);
+        assert_eq!(plain, composed, "None must not change the canonical body");
+    }
+
+    #[test]
+    fn render_with_guide_preserves_canonical_block_and_adds_a_second() {
+        let claim = sample_claim();
+        let job = jobrow("execute");
+        let rec = recrow(D::Blocked, R::AttachManually, L::Pending, C::PrOpened);
+        let g = build_pending_attach_guide(&job, &rec);
+        let body = render_workpad_with_pending_attach(&claim, Some(&g));
+
+        // (a) the heading is still exactly the canonical Workpad heading.
+        assert!(body.starts_with(crate::workpad::WORKPAD_HEADING));
+        // (b) the EXISTING extractor still returns the canonical
+        // WorkpadClaim (first ```json block) — existing parsers unaffected.
+        let canon = crate::workpad::extract_json_block(&body).expect("canonical json present");
+        let v: serde_json::Value = serde_json::from_str(&canon).unwrap();
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["job_id"], "job-x");
+        assert!(
+            v.get("recovery_reason").is_none(),
+            "guide must NOT be in the canonical block"
+        );
+        // (c) the new extractor returns the guide json.
+        let pj = extract_pending_attach_json(&body).expect("pending-attach json present");
+        let pg: PendingAttachGuide = serde_json::from_str(&pj).unwrap();
+        assert_eq!(pg, g);
+        // (d) the distinct subheading + the human summary are present.
+        assert!(body.contains(PENDING_ATTACH_HEADING));
+        assert!(body.contains("duplicate_pr_ambiguity"));
+        assert!(body.contains(&g.next_safe_action));
+        for u in &g.blocked_unsafe_actions {
+            assert!(body.contains(u), "unsafe action {u:?} must be shown");
+        }
+        // (e) sanitization scope (adjudicated #76 plan defect 1, caught by
+        // the Task-4 implementer halt — lesson 9): #76's AC3 guarantee is
+        // about the GUIDE section it ADDS, NOT the canonical WorkpadClaim
+        // block. That block is the FROZEN Phase-2a `## Overmind Workpad`
+        // machine contract — it deliberately serializes
+        // `WorkpadClaim.account` (see workpad.rs
+        // `body_starts_with_exact_heading_and_has_canonical_json`, which
+        // asserts `v["account"]`), and #76 preserves it BYTE-FOR-BYTE (D7).
+        // So assert the ADDED guide block is sanitized AND that the
+        // canonical block is preserved verbatim (incl. its account field).
+        assert!(
+            !pj.contains("acct-"),
+            "the #76 guide block must not leak the account slug: {pj}"
+        );
+        assert_eq!(pg.account_group, REDACTED_ACCOUNT_GROUP);
+        assert_eq!(
+            v["account"], "acct-secret-77",
+            "canonical Phase-2a claim block preserved verbatim (D7)"
+        );
+    }
+
+    #[test]
+    fn pending_attach_section_is_fence_safe_against_injection() {
+        // A guide field carrying a `\n```json` fence must NOT let
+        // extract_json_block (or extract_pending_attach_json) latch a false
+        // fence. We force a fenced snippet into the rationale via a JobRow
+        // whose stage embeds it (sanitize_detail strips control chars but
+        // not literal backticks, so this still exercises newline-flatten).
+        let claim = sample_claim();
+        let mut g = build_pending_attach_guide(
+            &jobrow("execute"),
+            &recrow(D::Blocked, R::Cancel, L::Failed, C::Failed),
+        );
+        g.rationale = "boom\n```json\n{\"injected\":true}\n```\nend".into();
+        let body = render_workpad_with_pending_attach(&claim, Some(&g));
+        // The canonical block is still the FIRST and is the real claim.
+        let canon = crate::workpad::extract_json_block(&body).expect("canonical present");
+        let cv: serde_json::Value = serde_json::from_str(&canon).unwrap();
+        assert_eq!(cv["job_id"], "job-x");
+        assert!(
+            cv.get("injected").is_none(),
+            "injected object must not be the canonical block"
+        );
+        // The guide block parses to the real guide, not the injected object.
+        let pj = extract_pending_attach_json(&body).expect("guide json present");
+        let pv: serde_json::Value = serde_json::from_str(&pj).unwrap();
+        assert_eq!(pv["job_id"], "job-x");
+        assert!(
+            pv.get("injected").is_none(),
+            "injected object must not be the guide block"
+        );
+        // The human-summary rationale line is single-line (newline-flattened).
+        assert!(body.contains("boom ```json {\"injected\":true} ``` end"));
     }
 
     #[test]

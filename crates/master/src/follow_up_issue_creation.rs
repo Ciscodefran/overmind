@@ -261,6 +261,71 @@ fn extract_acceptance_criteria(body: &str) -> Vec<String> {
     out
 }
 
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// (#87) Async orchestrator that creates GitHub follow-up issues for
+/// every entry in the parent Workpad's `follow_up_evidence` Vec that
+/// is NOT already recorded in `created_follow_ups`. Idempotent by
+/// source-index alignment: on re-run, indices already created are
+/// skipped (true content-based dedup is #90's scope).
+///
+/// **D-IMP6 idempotency contract**: source-index alignment is sound
+/// IFF `follow_up_evidence` is write-once per claim lifecycle — the
+/// Plan stage writes it on outcome and never rewrites it. The
+/// dispatch-guard (#51, `reconcile_guard::classify_dispatch`)
+/// enforces this: a `Blocked(BlockingDependencyUnresolved)` outcome
+/// leaves `JobRow.state = blocked`, and the next dispatch is rejected
+/// until an operator transitions the job. A future slice that enables
+/// a Plan-stage replan MUST EITHER content-hash-dedup the existing
+/// `created_follow_ups` against the new evidence OR seed-write
+/// `created_follow_ups: vec![]` on Plan re-entry to invalidate stale
+/// `source_index` references.
+///
+/// **D14 partial-batch durability**: writes back the updated
+/// `created_follow_ups` after EACH successful create so a re-run
+/// continues from the failure point. Errors only on infra failure
+/// (gh down, Workpad missing, etc.).
+pub async fn run_create_follow_up_issues(
+    parent_issue: u64,
+    creator: &dyn FollowUpIssueCreator,
+    store: &dyn crate::workpad::WorkpadStore,
+) -> anyhow::Result<()> {
+    // 1. Read the parent Workpad.
+    let wp = store
+        .find(parent_issue)
+        .await?
+        .with_context(|| format!("no Workpad for parent issue {parent_issue}"))?;
+    let json = crate::workpad::extract_json_block(&wp.body)
+        .with_context(|| format!("Workpad for issue {parent_issue} has no canonical JSON block"))?;
+    let mut claim: crate::workpad::WorkpadClaim = serde_json::from_str(&json)
+        .with_context(|| format!("parsing Workpad JSON for issue {parent_issue}"))?;
+    // 2. Iterate evidence in source order. Clone the evidence Vec to
+    // detach the iteration borrow from the mutating push below.
+    let evidence = claim.follow_up_evidence.clone();
+    for (i, e) in evidence.iter().enumerate() {
+        if claim.created_follow_ups.iter().any(|c| c.source_index == i) {
+            // D-IMP6: source-index already recorded → already created
+            // on a prior run; skip.
+            continue;
+        }
+        let r = creator.create_issue(parent_issue, e).await?;
+        claim.created_follow_ups.push(CreatedFollowUp {
+            source_index: i,
+            issue_number: r.issue_number,
+            issue_url: r.issue_url,
+            kind: r.kind,
+            created_at: now(),
+        });
+        // 3. D14: write back after EACH success so a partial-batch
+        // failure on a later index preserves the work done so far.
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.update(parent_issue, &wp.id, &body).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub struct FakeFollowUpIssueCreator {
     repo: String,
@@ -427,5 +492,105 @@ mod tests {
                 "* [X] STAR CAPS".to_string(),
             ]
         );
+    }
+
+    // (#87 Task 6) Orchestrator tests — drive `run_create_follow_up_issues`
+    // through a `FakeWorkpadStore` + `FakeFollowUpIssueCreator`.
+    use crate::workpad::{FakeWorkpadStore, WorkpadStore};
+
+    async fn seed_workpad(
+        store: &FakeWorkpadStore,
+        parent_issue: u64,
+        evidence: Vec<FollowUpEvidence>,
+    ) {
+        // Render a canonical WorkpadClaim with the seeded evidence and
+        // write it via the store.
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent_issue}"),
+            attempt_id: format!("job-{parent_issue}-1"),
+            issue_number: parent_issue,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: evidence,
+            created_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent_issue, &body).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn orchestrator_creates_one_issue_per_evidence_entry_in_source_order() {
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 86_u64;
+        seed_workpad(
+            &store,
+            parent,
+            vec![
+                evidence(FollowUpKind::Blocking, "blocker", "body1"),
+                evidence(FollowUpKind::NonBlocking, "nb", "body2"),
+            ],
+        )
+        .await;
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("orchestrator ok");
+        // Both issues created.
+        assert_eq!(creator.created_count(), 2);
+        // Workpad updated with both created_follow_ups entries.
+        let wp = store.find(parent).await.unwrap().unwrap();
+        let json = crate::workpad::extract_json_block(&wp.body).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let cfu = v["created_follow_ups"].as_array().unwrap();
+        assert_eq!(cfu.len(), 2);
+        assert_eq!(cfu[0]["source_index"], 0);
+        assert_eq!(cfu[0]["kind"], "blocking");
+        assert_eq!(cfu[1]["source_index"], 1);
+        assert_eq!(cfu[1]["kind"], "non_blocking");
+    }
+
+    #[tokio::test]
+    async fn orchestrator_is_idempotent_by_source_index_on_rerun() {
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 86_u64;
+        seed_workpad(
+            &store,
+            parent,
+            vec![evidence(FollowUpKind::NonBlocking, "nb", "body")],
+        )
+        .await;
+        // First run: creates one issue.
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .unwrap();
+        assert_eq!(creator.created_count(), 1);
+        // Second run on the same Workpad: skips because source_index 0
+        // is already recorded.
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .unwrap();
+        assert_eq!(creator.created_count(), 1, "no double-creation");
+    }
+
+    #[tokio::test]
+    async fn orchestrator_no_evidence_is_a_noop_not_an_error() {
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 86_u64;
+        seed_workpad(&store, parent, vec![]).await;
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("no evidence -> no-op");
+        assert_eq!(creator.created_count(), 0);
     }
 }

@@ -489,8 +489,6 @@ async fn upsert_workpad(store: &dyn WorkpadStore, issue: u64, body: &str) -> Res
 }
 
 /// Render + write the Workpad for `state`/`stage`, carrying the reason
-/// code (and human action) when the outcome is not a clean proceed.
-/// Render + write the Workpad for `state`/`stage`, carrying the reason
 /// code (and human action) when the outcome is not a clean proceed,
 /// and the (#86) non-blocking follow-up carry-forward evidence when
 /// the gate proceeded with a non-empty validated set.

@@ -665,7 +665,11 @@ static DEP_HINT_LINE_RE: OnceLock<Regex> = OnceLock::new();
 
 fn dep_hint_line_re() -> &'static Regex {
     DEP_HINT_LINE_RE.get_or_init(|| {
-        Regex::new(r"(?i)^[ \t]*(?:depends-on|blocked-by)[ \t]*:[ \t]*(.+?)[ \t]*$")
+        // `(.*?)` (not `(.+?)`) so the regex still matches a line like
+        // `"Depends-on:"` with NO value after the colon — the function's
+        // `if tokens.is_empty() { return Err(...) }` branch is the
+        // intended path to surface that malformed-empty-value case.
+        Regex::new(r"(?i)^[ \t]*(?:depends-on|blocked-by)[ \t]*:[ \t]*(.*?)[ \t]*$")
             .expect("DEP_HINT_LINE_RE is a valid regex")
     })
 }

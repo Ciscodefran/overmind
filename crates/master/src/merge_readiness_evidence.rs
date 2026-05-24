@@ -169,19 +169,33 @@ pub fn build_merge_readiness_evidence(
         })
         .collect();
 
-    // Risk summary from execute evidence.
-    let risk_summary = execute
+    // (gemini G1) Risk summary from execute evidence — collect ALL
+    // matching lines, not just the first. Agents may emit multiple
+    // risk-notes lines; joining preserves every note for the future
+    // policy evaluator.
+    let risk_lines: Vec<&str> = execute
         .iter()
         .flat_map(|e| e.evidence.iter())
-        .find_map(|line| line.strip_prefix("risk-notes: ").map(|s| s.to_string()))
-        .unwrap_or_else(|| "none reported".to_string());
+        .filter_map(|line| line.strip_prefix("risk-notes: "))
+        .collect();
+    let risk_summary = if risk_lines.is_empty() {
+        "none reported".to_string()
+    } else {
+        risk_lines.join("; ")
+    };
 
-    // Rollback note from execute evidence.
-    let rollback_note = execute
+    // (gemini G2) Rollback note from execute evidence — collect ALL
+    // matching lines (symmetric to risk_summary).
+    let rollback_lines: Vec<&str> = execute
         .iter()
         .flat_map(|e| e.evidence.iter())
-        .find_map(|line| line.strip_prefix("rollback-note: ").map(|s| s.to_string()))
-        .unwrap_or_else(|| "not provided".to_string());
+        .filter_map(|line| line.strip_prefix("rollback-note: "))
+        .collect();
+    let rollback_note = if rollback_lines.is_empty() {
+        "not provided".to_string()
+    } else {
+        rollback_lines.join("; ")
+    };
 
     // (D6) Phase 2 always carries these four missing classes —
     // until #89 ships its policy evaluator, every PR reports
@@ -193,7 +207,10 @@ pub fn build_merge_readiness_evidence(
         "audit_log_target".into(),
     ];
 
-    let status = if !verify_ok {
+    // (gemini G3) Plan D5: NotReady also when execute stage is
+    // missing/absent (not just verify). Aligns the runtime status
+    // with the documented precedence.
+    let status = if !verify_ok || execute.is_none() {
         MergeReadinessStatus::NotReady
     } else if !missing_policy_inputs.is_empty() {
         MergeReadinessStatus::PolicyMissing
@@ -212,7 +229,14 @@ pub fn build_merge_readiness_evidence(
         audit: AuditIdentifiers {
             job_id: job.job_id.clone(),
             attempt_id: job.attempt_id.clone(),
-            branch_name: job.branch_name.clone().unwrap_or_default(),
+            // (gemini G4) Canonical fallback `overmind/issue-{N}`
+            // (mirrors pr_lifecycle's branch-name convention) instead
+            // of an empty string. Keeps the bullets + JSON consistent
+            // with the rest of the master's branch-naming.
+            branch_name: job
+                .branch_name
+                .clone()
+                .unwrap_or_else(|| format!("overmind/issue-{}", job.issue_number)),
             pr_number: job.pr_number.as_ref().and_then(|s| s.parse().ok()),
             workflow_ref: job.workflow_ref.clone(),
             workflow_hash: job.workflow_hash.clone(),
@@ -487,5 +511,69 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(inner).unwrap();
         assert_eq!(v["status"], "policy_missing");
         assert_eq!(v["missing_policy_inputs"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn gemini_g1_build_evidence_joins_multiple_risk_notes_lines() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(
+            StageId::Execute,
+            StageStatus::Success,
+            vec![
+                "risk-notes: schema migration",
+                "risk-notes: needs operator sign-off",
+            ],
+        );
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        // Both notes preserved, joined with "; ".
+        assert_eq!(ev.risk_summary, "schema migration; needs operator sign-off");
+    }
+
+    #[test]
+    fn gemini_g2_build_evidence_joins_multiple_rollback_note_lines() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(
+            StageId::Execute,
+            StageStatus::Success,
+            vec![
+                "rollback-note: git revert HEAD",
+                "rollback-note: restore db backup if migration applied",
+            ],
+        );
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        assert_eq!(
+            ev.rollback_note,
+            "git revert HEAD; restore db backup if migration applied"
+        );
+    }
+
+    #[test]
+    fn gemini_g3_build_evidence_not_ready_when_execute_stage_missing() {
+        // Plan D5: NotReady takes precedence when EXECUTE is absent
+        // (was previously falling through to PolicyMissing).
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), None, Some(&v));
+        assert_eq!(ev.status, MergeReadinessStatus::NotReady);
+    }
+
+    #[test]
+    fn gemini_g4_build_evidence_branch_name_fallback_is_canonical_overmind_issue_n() {
+        // When the JobRow's branch_name is absent, the audit field
+        // gets the canonical `overmind/issue-{N}` form (mirroring
+        // pr_lifecycle's branch-naming), not the empty string.
+        let mut j = job();
+        j.branch_name = None;
+        j.issue_number = 88;
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(StageId::Execute, StageStatus::Success, vec![]);
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        assert_eq!(ev.audit.branch_name, "overmind/issue-88");
     }
 }

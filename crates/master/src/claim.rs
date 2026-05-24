@@ -107,6 +107,7 @@ async fn block_invalid_workflow(
         non_blocking_follow_ups: vec![],
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
+        held_follow_ups: vec![],
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -175,6 +176,7 @@ pub async fn claim_issue(
         non_blocking_follow_ups: vec![],
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
+        held_follow_ups: vec![],
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));

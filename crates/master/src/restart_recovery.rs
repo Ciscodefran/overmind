@@ -427,6 +427,7 @@ mod restart_recovery_tests {
             non_blocking_follow_ups: vec![],
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
+            held_follow_ups: vec![],
         }
     }
 

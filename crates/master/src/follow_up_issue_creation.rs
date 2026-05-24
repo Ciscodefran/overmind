@@ -16,6 +16,35 @@
 //! [`FollowUpEvidence`]: crate::follow_up_validation::FollowUpEvidence
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// (#90) Normalize a follow-up title for the dedup classifier:
+/// trim + lowercase. Used as both the `title_normalized` field on
+/// [`CreatedFollowUp`] and the AC3 "similar title" key.
+pub fn normalize_title(title: &str) -> String {
+    title.trim().to_lowercase()
+}
+
+/// (#90) Compute the dedup content key for a follow-up: the first
+/// 16 hex chars of SHA-256 over `<normalized_title>\n<body>`. The
+/// 16 chars (64 bits) make collision odds vanishing for the scale of
+/// a single parent's follow-up set. Body is hashed verbatim (no
+/// normalization — title is the lossy key, body is exact).
+pub fn sha256_content_key(normalized_title: &str, body: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(normalized_title.as_bytes());
+    h.update(b"\n");
+    h.update(body.as_bytes());
+    let digest = h.finalize();
+    // (gemini G1) Use write! into the existing buffer instead of
+    // allocating a fresh String per byte via format!.
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
 
 /// (#87) The Workpad record of ONE master-created follow-up GitHub
 /// issue. Persisted on the parent Workpad's `WorkpadClaim.created_
@@ -46,6 +75,78 @@ pub struct CreatedFollowUp {
     /// RFC3339-millis timestamp of creation, matching the rest of the
     /// crate's timestamp idiom.
     pub created_at: String,
+    /// (#90) The dedup content key — first 16 hex chars of
+    /// `sha256(title_normalized || "\n" || body)`. Empty on Workpad
+    /// bodies written before #90; the classifier treats empty as "no
+    /// key recorded" and falls back to `source_index` matching.
+    #[serde(default)]
+    pub content_key: String,
+    /// (#90) `title.trim().to_lowercase()` — the secondary dedup
+    /// signal. When `content_key` differs but this matches, the
+    /// classifier holds the new evidence as a possible duplicate.
+    #[serde(default)]
+    pub title_normalized: String,
+}
+
+/// (#90) The Workpad record of ONE follow-up evidence entry that was
+/// classified as "similar but not identical to an existing
+/// `created_follow_ups` entry" and HELD for operator decision instead
+/// of creating a new GitHub issue (AC3 backlog-pollution guard).
+/// Persisted on `WorkpadClaim.held_follow_ups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldFollowUp {
+    /// Index into `follow_up_evidence` this entry was held from.
+    pub source_index: usize,
+    /// Index into `created_follow_ups` whose title matches this entry's
+    /// (but content_key differs). The operator can compare and decide
+    /// whether to manually merge or force a fresh create.
+    pub similar_to_created_index: usize,
+    /// The content_key of THIS evidence entry (so a future
+    /// content-aware tool can show the operator the exact diff).
+    pub content_key: String,
+    /// The normalized title (shared with `created_follow_ups[
+    /// similar_to_created_index].title_normalized`).
+    pub title_normalized: String,
+    /// RFC3339-millis timestamp of the hold decision.
+    pub held_at: String,
+}
+
+/// (#90) The pure classifier's verdict for ONE follow-up evidence
+/// entry, given the parent Workpad's prior `created_follow_ups` and
+/// `held_follow_ups` Vecs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "details", rename_all = "snake_case")]
+pub enum DedupAction {
+    /// Truly distinct — create a new GitHub issue.
+    Create,
+    /// Exact content match against an existing entry — DO NOT create;
+    /// the existing link is reused. `existing_index` is the index into
+    /// `created_follow_ups`.
+    ReuseExisting { existing_index: usize },
+    /// Title matches an existing entry but body differs — HOLD for
+    /// operator attention. `similar_created_index` is the index into
+    /// `created_follow_ups` whose title matched.
+    HoldAsPossibleDuplicate { similar_created_index: usize },
+    /// Legacy / crash-recovery fallback: `source_index` already exists
+    /// in `created_follow_ups` but its `content_key` is empty (a pre-
+    /// #90 Workpad body OR a partial-batch crash where the content
+    /// key was never recorded). Skip the create — the existing entry
+    /// stands as the durable record.
+    SkipBySourceIndex { existing_index: usize },
+}
+
+impl DedupAction {
+    /// Operator-visible wire string of the verdict (drives the CLI
+    /// output line and the docs guard's anchor strings).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DedupAction::Create => "create",
+            DedupAction::ReuseExisting { .. } => "reuse",
+            DedupAction::HoldAsPossibleDuplicate { .. } => "hold",
+            DedupAction::SkipBySourceIndex { .. } => "skip_by_source_index",
+        }
+    }
 }
 
 use anyhow::{Context, Result};
@@ -274,28 +375,34 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// (#87) Async orchestrator that creates GitHub follow-up issues for
-/// every entry in the parent Workpad's `follow_up_evidence` Vec that
-/// is NOT already recorded in `created_follow_ups`. Idempotent by
-/// source-index alignment: on re-run, indices already created are
-/// skipped (true content-based dedup is #90's scope).
+/// (#87 → #90) Async orchestrator that classifies each entry in the
+/// parent Workpad's `follow_up_evidence` Vec against the prior
+/// `created_follow_ups` + `held_follow_ups` Vecs (#90 4-way classifier)
+/// and applies the verdict:
 ///
-/// **D-IMP6 idempotency contract**: source-index alignment is sound
-/// IFF `follow_up_evidence` is write-once per claim lifecycle — the
-/// Plan stage writes it on outcome and never rewrites it. The
-/// dispatch-guard (#51, `reconcile_guard::classify_dispatch`)
-/// enforces this: a `Blocked(BlockingDependencyUnresolved)` outcome
-/// leaves `JobRow.state = blocked`, and the next dispatch is rejected
-/// until an operator transitions the job. A future slice that enables
-/// a Plan-stage replan MUST EITHER content-hash-dedup the existing
-/// `created_follow_ups` against the new evidence OR seed-write
-/// `created_follow_ups: vec![]` on Plan re-entry to invalidate stale
-/// `source_index` references.
+/// - `Create` — shell `gh issue create` via the [`FollowUpIssueCreator`]
+///   seam; push a fresh [`CreatedFollowUp`] with `content_key` +
+///   `title_normalized` populated.
+/// - `ReuseExisting` — no GitHub call; the existing entry stands.
+/// - `HoldAsPossibleDuplicate` — no GitHub call; push a [`HeldFollowUp`]
+///   to `claim.held_follow_ups` (idempotent — re-runs don't re-add the
+///   same source_index).
+/// - `SkipBySourceIndex` — no GitHub call; legacy / partial-crash
+///   fallback (the existing created entry is the durable record).
 ///
-/// **D14 partial-batch durability**: writes back the updated
-/// `created_follow_ups` after EACH successful create so a re-run
-/// continues from the failure point. Errors only on infra failure
-/// (gh down, Workpad missing, etc.).
+/// Per evidence index the orchestrator prints ONE operator-visible line
+/// to stdout tagged with the verdict (#90 D12).
+///
+/// **D-IMP6 idempotency contract** (#87 inherited): the classifier is
+/// pure over `(evidence, prior_created, prior_held)` — re-running on the
+/// SAME Workpad reproduces the SAME verdict per index. The Plan stage
+/// is the only writer of `follow_up_evidence`; the dispatch-guard (#51)
+/// pins that contract.
+///
+/// **D14 partial-batch durability** (#87 inherited): writes back after
+/// EACH Create / Hold so a partial-batch failure on a later index
+/// preserves the work done so far. Errors only on infra failure (gh
+/// down, Workpad missing, etc.).
 pub async fn run_create_follow_up_issues(
     parent_issue: u64,
     creator: &dyn FollowUpIssueCreator,
@@ -312,27 +419,132 @@ pub async fn run_create_follow_up_issues(
         .with_context(|| format!("parsing Workpad JSON for issue {parent_issue}"))?;
     // 2. Iterate evidence in source order. Clone the evidence Vec to
     // detach the iteration borrow from the mutating push below.
-    let evidence = claim.follow_up_evidence.clone();
-    for (i, e) in evidence.iter().enumerate() {
-        if claim.created_follow_ups.iter().any(|c| c.source_index == i) {
-            // D-IMP6: source-index already recorded → already created
-            // on a prior run; skip.
-            continue;
+    let evidence_snapshot = claim.follow_up_evidence.clone();
+    for (i, e) in evidence_snapshot.iter().enumerate() {
+        // (gemini G3) Compute the dedup keys ONCE per evidence entry
+        // and reuse across the Create/Hold branches below. The
+        // classifier still computes its own copy internally for
+        // purity, but the orchestrator no longer triple-recomputes.
+        let title_norm = normalize_title(&e.title);
+        let key = sha256_content_key(&title_norm, &e.body);
+        let action = classify_dedup_action(i, e, &claim.created_follow_ups, &claim.held_follow_ups);
+        match action {
+            DedupAction::Create => {
+                let r = creator.create_issue(parent_issue, e).await?;
+                let issue_number = r.issue_number;
+                claim.created_follow_ups.push(CreatedFollowUp {
+                    source_index: i,
+                    issue_number,
+                    issue_url: r.issue_url,
+                    kind: r.kind,
+                    created_at: now(),
+                    content_key: key.clone(),
+                    title_normalized: title_norm.clone(),
+                });
+                // D14: write back after each successful create.
+                let body = crate::workpad::render_workpad_body(&claim);
+                store.update(parent_issue, &wp.id, &body).await?;
+                // (gemini G2) Use the issue_number from the creator's
+                // return value directly — no need to look up the
+                // just-pushed entry via .last().
+                println!("[create] #{} — {}", issue_number, e.title);
+            }
+            DedupAction::ReuseExisting { existing_index } => {
+                println!(
+                    "[reuse] (#{}) — {}",
+                    claim.created_follow_ups[existing_index].issue_number, e.title
+                );
+            }
+            DedupAction::HoldAsPossibleDuplicate {
+                similar_created_index,
+            } => {
+                // Re-run guard: if THIS source_index is already in
+                // held_follow_ups, do not double-add.
+                let already = claim.held_follow_ups.iter().any(|h| h.source_index == i);
+                if !already {
+                    claim.held_follow_ups.push(HeldFollowUp {
+                        source_index: i,
+                        similar_to_created_index: similar_created_index,
+                        content_key: key.clone(),
+                        title_normalized: title_norm.clone(),
+                        held_at: now(),
+                    });
+                    let body = crate::workpad::render_workpad_body(&claim);
+                    store.update(parent_issue, &wp.id, &body).await?;
+                }
+                println!(
+                    "[hold] (similar to #{}) — {}",
+                    claim.created_follow_ups[similar_created_index].issue_number, e.title
+                );
+            }
+            DedupAction::SkipBySourceIndex { existing_index } => {
+                println!(
+                    "[skip-index] (#{}) — {}",
+                    claim.created_follow_ups[existing_index].issue_number, e.title
+                );
+            }
         }
-        let r = creator.create_issue(parent_issue, e).await?;
-        claim.created_follow_ups.push(CreatedFollowUp {
-            source_index: i,
-            issue_number: r.issue_number,
-            issue_url: r.issue_url,
-            kind: r.kind,
-            created_at: now(),
-        });
-        // 3. D14: write back after EACH success so a partial-batch
-        // failure on a later index preserves the work done so far.
-        let body = crate::workpad::render_workpad_body(&claim);
-        store.update(parent_issue, &wp.id, &body).await?;
     }
     Ok(())
+}
+
+/// (#90) Pure classifier. Given a follow-up evidence entry at index
+/// `i` and the parent Workpad's prior `created_follow_ups` +
+/// `held_follow_ups` Vecs, return the dedup verdict.
+///
+/// Precedence (first-match-wins):
+/// 1. content_key matches an existing created entry → ReuseExisting
+/// 2. title_normalized matches an existing created entry but
+///    content_key differs → HoldAsPossibleDuplicate
+/// 3. This source_index is already in held_follow_ups → restate the
+///    prior Hold (re-runs don't re-add to held).
+/// 4. source_index matches an existing created entry with EMPTY
+///    content_key (legacy or partial-crash) → SkipBySourceIndex
+/// 5. Otherwise → Create
+pub fn classify_dedup_action(
+    source_index: usize,
+    evidence: &crate::follow_up_validation::FollowUpEvidence,
+    prior_created: &[CreatedFollowUp],
+    prior_held: &[HeldFollowUp],
+) -> DedupAction {
+    let title_norm = normalize_title(&evidence.title);
+    let key = sha256_content_key(&title_norm, &evidence.body);
+
+    // Rule 1: exact content_key match → Reuse.
+    if let Some(existing_index) = prior_created
+        .iter()
+        .position(|c| !c.content_key.is_empty() && c.content_key == key)
+    {
+        return DedupAction::ReuseExisting { existing_index };
+    }
+
+    // Rule 2: title match + body diff → Hold.
+    if let Some(similar_created_index) = prior_created.iter().position(|c| {
+        !c.title_normalized.is_empty() && c.title_normalized == title_norm && c.content_key != key
+    }) {
+        return DedupAction::HoldAsPossibleDuplicate {
+            similar_created_index,
+        };
+    }
+
+    // Rule 3: this source_index is already held → restate (no re-hold).
+    if let Some(h) = prior_held.iter().find(|h| h.source_index == source_index) {
+        return DedupAction::HoldAsPossibleDuplicate {
+            similar_created_index: h.similar_to_created_index,
+        };
+    }
+
+    // Rule 4: legacy / partial-crash — content_key empty but
+    // source_index matches an existing created entry.
+    if let Some(existing_index) = prior_created
+        .iter()
+        .position(|c| c.content_key.is_empty() && c.source_index == source_index)
+    {
+        return DedupAction::SkipBySourceIndex { existing_index };
+    }
+
+    // Rule 5: default — Create.
+    DedupAction::Create
 }
 
 #[cfg(test)]
@@ -588,6 +800,7 @@ mod tests {
             non_blocking_follow_ups: vec![],
             follow_up_evidence: evidence,
             created_follow_ups: vec![],
+            held_follow_ups: vec![],
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent_issue, &body).await.unwrap();
@@ -658,5 +871,510 @@ mod tests {
             .await
             .expect("no evidence -> no-op");
         assert_eq!(creator.created_count(), 0);
+    }
+
+    // (#90) — pure classifier + helpers.
+
+    #[test]
+    fn sha256_content_key_is_stable_and_first_16_hex_chars_of_sha256() {
+        let key1 = sha256_content_key("hello world", "body text");
+        assert_eq!(key1.len(), 16);
+        assert_eq!(key1, sha256_content_key("hello world", "body text"));
+        // Different inputs → different keys (vanishing collision odds).
+        assert_ne!(key1, sha256_content_key("hello world", "DIFFERENT body"));
+        assert_ne!(key1, sha256_content_key("DIFFERENT title", "body text"));
+    }
+
+    #[test]
+    fn normalize_title_trims_and_lowercases() {
+        assert_eq!(normalize_title("  Hello World  "), "hello world");
+        assert_eq!(normalize_title("ALREADY-NORM"), "already-norm");
+        assert_eq!(normalize_title(""), "");
+    }
+
+    #[test]
+    fn dedup_action_variants_serialize_snake_case() {
+        let a = DedupAction::Create;
+        let s = serde_json::to_string(&a).unwrap();
+        assert!(s.contains("create"));
+
+        let a = DedupAction::ReuseExisting { existing_index: 2 };
+        let s = serde_json::to_string(&a).unwrap();
+        assert!(s.contains("reuse_existing"));
+        assert!(s.contains("\"existing_index\":2"));
+    }
+
+    #[test]
+    fn held_follow_up_round_trips() {
+        let h = HeldFollowUp {
+            source_index: 3,
+            similar_to_created_index: 1,
+            content_key: "abc1234567890def".into(),
+            title_normalized: "clean up later".into(),
+            held_at: "2026-05-25T00:00:00.000Z".into(),
+        };
+        let s = serde_json::to_string(&h).unwrap();
+        let back: HeldFollowUp = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, h);
+        // deny_unknown_fields rejects extras.
+        let bad = r#"{"source_index":1,"similar_to_created_index":0,"content_key":"x","title_normalized":"y","held_at":"z","sneaky":1}"#;
+        assert!(serde_json::from_str::<HeldFollowUp>(bad).is_err());
+    }
+
+    fn created(idx: usize, title: &str, body: &str, kind: FollowUpKind) -> CreatedFollowUp {
+        CreatedFollowUp {
+            source_index: idx,
+            issue_number: 1000 + idx as u64,
+            issue_url: format!("https://example/issues/{}", 1000 + idx),
+            kind,
+            created_at: "2026-05-25T00:00:00.000Z".into(),
+            content_key: sha256_content_key(&normalize_title(title), body),
+            title_normalized: normalize_title(title),
+        }
+    }
+
+    #[test]
+    fn classify_create_when_nothing_matches() {
+        let e = evidence(FollowUpKind::NonBlocking, "first", "body1");
+        let action = classify_dedup_action(0, &e, &[], &[]);
+        assert_eq!(action, DedupAction::Create);
+    }
+
+    #[test]
+    fn classify_reuse_on_exact_content_key_match() {
+        let e = evidence(FollowUpKind::NonBlocking, "Same Title", "body content");
+        let prior = vec![created(
+            7,
+            "same title",
+            "body content",
+            FollowUpKind::NonBlocking,
+        )];
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(action, DedupAction::ReuseExisting { existing_index: 0 });
+    }
+
+    #[test]
+    fn classify_hold_on_title_match_with_body_diff() {
+        let e = evidence(FollowUpKind::NonBlocking, "Same Title", "DIFFERENT body");
+        let prior = vec![created(
+            7,
+            "Same Title",
+            "original body",
+            FollowUpKind::NonBlocking,
+        )];
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(
+            action,
+            DedupAction::HoldAsPossibleDuplicate {
+                similar_created_index: 0
+            }
+        );
+    }
+
+    #[test]
+    fn classify_skip_by_source_index_when_legacy_no_content_key() {
+        // Legacy CreatedFollowUp from merged-#87 has empty content_key
+        // (deserialized via #[serde(default)]). The source-index check
+        // is the fallback.
+        let e = evidence(FollowUpKind::NonBlocking, "any", "body");
+        let mut prior = vec![created(0, "any", "body", FollowUpKind::NonBlocking)];
+        // Simulate legacy entry: blank out the new fields.
+        prior[0].content_key = String::new();
+        prior[0].title_normalized = String::new();
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(action, DedupAction::SkipBySourceIndex { existing_index: 0 });
+    }
+
+    #[test]
+    fn classify_create_when_held_doesnt_intercept() {
+        // A held follow-up does NOT block a Create on a different evidence
+        // index. (Held only matters when classifying THE SAME index on
+        // re-run.)
+        let e = evidence(FollowUpKind::NonBlocking, "distinct", "body");
+        let held = vec![HeldFollowUp {
+            source_index: 5,
+            similar_to_created_index: 0,
+            content_key: "x".into(),
+            title_normalized: "other".into(),
+            held_at: "now".into(),
+        }];
+        let action = classify_dedup_action(0, &e, &[], &held);
+        assert_eq!(action, DedupAction::Create);
+    }
+
+    #[test]
+    fn classify_skips_already_held_entry_on_rerun_via_held_list() {
+        // If THIS source_index is already in held_follow_ups, treat as
+        // "already classified — do nothing". Re-running the orchestrator
+        // should not RE-classify (and thus not re-add to held).
+        let e = evidence(FollowUpKind::NonBlocking, "duplicate", "body");
+        let prior = vec![created(
+            0,
+            "duplicate",
+            "different body",
+            FollowUpKind::NonBlocking,
+        )];
+        let held = vec![HeldFollowUp {
+            source_index: 1,
+            similar_to_created_index: 0,
+            content_key: "y".into(),
+            title_normalized: "duplicate".into(),
+            held_at: "earlier".into(),
+        }];
+        let action = classify_dedup_action(1, &e, &prior, &held);
+        // Already in held list — the orchestrator's "alreadyClassified"
+        // signal is a Hold with the same similar_to_created_index.
+        assert_eq!(
+            action,
+            DedupAction::HoldAsPossibleDuplicate {
+                similar_created_index: 0
+            }
+        );
+    }
+
+    // (#90 Task 4) Orchestrator tests — drive `run_create_follow_up_issues`
+    // through the 4-way classifier (Create / ReuseExisting /
+    // HoldAsPossibleDuplicate / SkipBySourceIndex).
+
+    async fn read_claim(store: &FakeWorkpadStore, parent: u64) -> crate::workpad::WorkpadClaim {
+        let wp = store.find(parent).await.unwrap().unwrap();
+        let json = crate::workpad::extract_json_block(&wp.body).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn orchestrator_creates_distinct_evidence() {
+        // Two distinct titles, no prior → both Create.
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        seed_workpad(
+            &store,
+            parent,
+            vec![
+                evidence(FollowUpKind::NonBlocking, "first", "b1"),
+                evidence(FollowUpKind::NonBlocking, "second", "b2"),
+            ],
+        )
+        .await;
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok");
+        assert_eq!(creator.created_count(), 2);
+        let claim = read_claim(&store, parent).await;
+        assert_eq!(claim.created_follow_ups.len(), 2);
+        assert!(claim.held_follow_ups.is_empty());
+        // Content key + normalized title populated on Create.
+        assert_eq!(claim.created_follow_ups[0].title_normalized, "first");
+        assert_eq!(claim.created_follow_ups[0].content_key.len(), 16);
+        assert_eq!(claim.created_follow_ups[1].title_normalized, "second");
+    }
+
+    #[tokio::test]
+    async fn orchestrator_reuses_on_exact_match() {
+        // Seed evidence with two entries: index 0 already-created with
+        // matching content_key; index 1 has a brand-new title+body.
+        // Expect: index 0 → Reuse (no new issue); index 1 → Create.
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        let e0 = evidence(FollowUpKind::NonBlocking, "already", "body0");
+        let title_norm = normalize_title(&e0.title);
+        let key = sha256_content_key(&title_norm, &e0.body);
+        // Build a Workpad with a pre-recorded created_follow_ups[0]
+        // matching e0 exactly.
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent}"),
+            attempt_id: format!("job-{parent}-1"),
+            issue_number: parent,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![
+                e0.clone(),
+                evidence(FollowUpKind::NonBlocking, "new", "body-new"),
+            ],
+            created_follow_ups: vec![CreatedFollowUp {
+                source_index: 0,
+                issue_number: 999,
+                issue_url: "https://example/issues/999".into(),
+                kind: FollowUpKind::NonBlocking,
+                created_at: "2026-05-25T00:00:00.000Z".into(),
+                content_key: key.clone(),
+                title_normalized: title_norm.clone(),
+            }],
+            held_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent, &body).await.unwrap();
+
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok");
+        // Only ONE new create for the brand-new "new" entry.
+        assert_eq!(creator.created_count(), 1);
+        let claim = read_claim(&store, parent).await;
+        assert_eq!(claim.created_follow_ups.len(), 2);
+        assert_eq!(claim.created_follow_ups[0].issue_number, 999, "reused");
+        assert_eq!(claim.created_follow_ups[1].source_index, 1);
+        assert!(claim.held_follow_ups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn orchestrator_holds_on_title_match_body_diff() {
+        // Seed with created[0] = title "fix it" body "body-A".
+        // Evidence index 1: title "fix it" body "body-B" → Hold.
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        let e_match_title = evidence(FollowUpKind::NonBlocking, "fix it", "body-A");
+        let tn = normalize_title(&e_match_title.title);
+        let key_a = sha256_content_key(&tn, &e_match_title.body);
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent}"),
+            attempt_id: format!("job-{parent}-1"),
+            issue_number: parent,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![
+                e_match_title.clone(),
+                evidence(FollowUpKind::NonBlocking, "fix it", "body-B"),
+            ],
+            created_follow_ups: vec![CreatedFollowUp {
+                source_index: 0,
+                issue_number: 777,
+                issue_url: "https://example/issues/777".into(),
+                kind: FollowUpKind::NonBlocking,
+                created_at: "2026-05-25T00:00:00.000Z".into(),
+                content_key: key_a,
+                title_normalized: tn,
+            }],
+            held_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent, &body).await.unwrap();
+
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok");
+        // Index 0 → Reuse (no new), index 1 → Hold (no new).
+        assert_eq!(creator.created_count(), 0);
+        let claim = read_claim(&store, parent).await;
+        assert_eq!(claim.created_follow_ups.len(), 1);
+        assert_eq!(claim.held_follow_ups.len(), 1);
+        assert_eq!(claim.held_follow_ups[0].source_index, 1);
+        assert_eq!(claim.held_follow_ups[0].similar_to_created_index, 0);
+        assert_eq!(claim.held_follow_ups[0].title_normalized, "fix it");
+    }
+
+    #[tokio::test]
+    async fn orchestrator_legacy_skip_by_source_index_when_content_key_empty() {
+        // Legacy created entry with EMPTY content_key + same source_index
+        // as evidence[0] → SkipBySourceIndex (no new create).
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        let e0 = evidence(FollowUpKind::NonBlocking, "legacy entry", "body0");
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent}"),
+            attempt_id: format!("job-{parent}-1"),
+            issue_number: parent,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![e0.clone()],
+            created_follow_ups: vec![CreatedFollowUp {
+                source_index: 0,
+                issue_number: 555,
+                issue_url: "https://example/issues/555".into(),
+                kind: FollowUpKind::NonBlocking,
+                created_at: "2026-05-25T00:00:00.000Z".into(),
+                content_key: String::new(),
+                title_normalized: String::new(),
+            }],
+            held_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent, &body).await.unwrap();
+
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok");
+        // Legacy entry stands — no new create.
+        assert_eq!(creator.created_count(), 0);
+        let claim = read_claim(&store, parent).await;
+        assert_eq!(claim.created_follow_ups.len(), 1);
+        assert!(claim.held_follow_ups.is_empty());
+    }
+
+    #[tokio::test]
+    async fn orchestrator_idempotent_rerun_does_not_re_hold() {
+        // Run the Hold scenario twice; the second run must NOT double-
+        // add the same source_index to held_follow_ups.
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        let e0 = evidence(FollowUpKind::NonBlocking, "topic", "body-orig");
+        let tn = normalize_title(&e0.title);
+        let key_orig = sha256_content_key(&tn, &e0.body);
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent}"),
+            attempt_id: format!("job-{parent}-1"),
+            issue_number: parent,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![
+                e0,
+                evidence(FollowUpKind::NonBlocking, "topic", "body-diff"),
+            ],
+            created_follow_ups: vec![CreatedFollowUp {
+                source_index: 0,
+                issue_number: 333,
+                issue_url: "https://example/issues/333".into(),
+                kind: FollowUpKind::NonBlocking,
+                created_at: "2026-05-25T00:00:00.000Z".into(),
+                content_key: key_orig,
+                title_normalized: tn,
+            }],
+            held_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent, &body).await.unwrap();
+
+        // First run: index 1 held.
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok run 1");
+        let claim_after_1 = read_claim(&store, parent).await;
+        assert_eq!(claim_after_1.held_follow_ups.len(), 1);
+        // Second run: same evidence, same held entry — no re-add.
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok run 2");
+        let claim_after_2 = read_claim(&store, parent).await;
+        assert_eq!(
+            claim_after_2.held_follow_ups.len(),
+            1,
+            "no double-hold on re-run"
+        );
+        assert_eq!(creator.created_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_mixed_classification_in_one_run() {
+        // Single run mixes all four verdicts:
+        // - idx 0: brand-new title/body → Create
+        // - idx 1: exact content match of pre-existing created[0] → Reuse
+        // - idx 2: title-match body-diff of pre-existing created[0] → Hold
+        // - idx 3: legacy empty-content_key match by source_index → SkipBySourceIndex
+        let store = FakeWorkpadStore::new();
+        let creator = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let parent = 90_u64;
+        let e_existing = evidence(FollowUpKind::NonBlocking, "common", "body-X");
+        let tn_existing = normalize_title(&e_existing.title);
+        let key_existing = sha256_content_key(&tn_existing, &e_existing.body);
+        let claim = crate::workpad::WorkpadClaim {
+            job_id: format!("job-{parent}"),
+            attempt_id: format!("job-{parent}-1"),
+            issue_number: parent,
+            state: crate::workpad::WorkpadState::Planning,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "plan".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![
+                evidence(FollowUpKind::NonBlocking, "unique-one", "u1"),
+                e_existing.clone(),
+                evidence(FollowUpKind::NonBlocking, "common", "body-Y"),
+                evidence(FollowUpKind::NonBlocking, "legacy-three", "leg3"),
+            ],
+            // Pre-existing created entries:
+            // index 0 = the "common" entry (full content_key) → drives Reuse + Hold.
+            // index 1 = the "legacy" entry at source_index 3 (empty content_key) → drives SkipBySourceIndex.
+            created_follow_ups: vec![
+                CreatedFollowUp {
+                    source_index: 1,
+                    issue_number: 100,
+                    issue_url: "https://example/issues/100".into(),
+                    kind: FollowUpKind::NonBlocking,
+                    created_at: "2026-05-25T00:00:00.000Z".into(),
+                    content_key: key_existing,
+                    title_normalized: tn_existing,
+                },
+                CreatedFollowUp {
+                    source_index: 3,
+                    issue_number: 200,
+                    issue_url: "https://example/issues/200".into(),
+                    kind: FollowUpKind::NonBlocking,
+                    created_at: "2026-05-25T00:00:00.000Z".into(),
+                    content_key: String::new(),
+                    title_normalized: String::new(),
+                },
+            ],
+            held_follow_ups: vec![],
+        };
+        let body = crate::workpad::render_workpad_body(&claim);
+        store.create(parent, &body).await.unwrap();
+
+        run_create_follow_up_issues(parent, &creator, &store)
+            .await
+            .expect("ok");
+        // Only ONE new GitHub issue (the brand-new "unique-one").
+        assert_eq!(creator.created_count(), 1);
+        let claim = read_claim(&store, parent).await;
+        // created_follow_ups: original 2 + 1 new Create = 3.
+        assert_eq!(claim.created_follow_ups.len(), 3);
+        // The newly-created entry tracks source_index 0 + the new fields.
+        let new_entry = claim
+            .created_follow_ups
+            .iter()
+            .find(|c| c.source_index == 0)
+            .expect("brand-new create at source_index 0");
+        assert_eq!(new_entry.title_normalized, "unique-one");
+        assert_eq!(new_entry.content_key.len(), 16);
+        // held_follow_ups: the index-2 title-match body-diff Hold.
+        assert_eq!(claim.held_follow_ups.len(), 1);
+        assert_eq!(claim.held_follow_ups[0].source_index, 2);
+        assert_eq!(claim.held_follow_ups[0].similar_to_created_index, 0);
     }
 }

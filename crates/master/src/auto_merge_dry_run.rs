@@ -101,6 +101,202 @@ pub struct DryRunAudit {
     pub policy_hash: Option<String>,
 }
 
+/// (#89) Pure, observation-only evaluator. Consumes #88's
+/// `MergeReadinessEvidence` + an OPTIONAL `PolicyInputs` and returns
+/// a closed `DryRunVerdict`. Precedence (D6):
+///   1. `policy.is_none()` → `PolicyMissing { classes: all 4 }`.
+///   2. `evidence.status == NotReady` → `NotEligible { reasons: [ValidationFailed] }`.
+///   3. `evidence.status == PolicyMissing` → mirror to `PolicyMissing`
+///      with the typed classes derived from
+///      `evidence.missing_policy_inputs` (unknown strings ignored —
+///      forward-compat).
+///   4. For each `policy.required_checks[i]`: if not in
+///      `evidence.required_checks_observed` → push
+///      `RequiredCheckMissing { check: i.clone() }`.
+///   5. `policy.approval_rules.min_approvals > 0` AND
+///      `evidence.review_approval_placeholder == "not-observed (#89 will populate)"`
+///      → push `ReviewApprovalNotObserved`.
+///   6. `policy.rollback_expectations.require_rollback_note` AND
+///      `evidence.rollback_note == "not provided"` → push
+///      `RollbackPlanIncomplete`.
+///   7. If `reasons` accumulator non-empty → `NotEligible { reasons }`;
+///      else → `Eligible`.
+///
+/// NEVER calls `gh pr merge` / `--auto-merge` / any merge mutation
+/// (AC5). The function is pure: no I/O, no async, no side effects.
+pub fn evaluate_dry_run(
+    evidence: &crate::merge_readiness_evidence::MergeReadinessEvidence,
+    policy: Option<&PolicyInputs>,
+) -> DryRunVerdict {
+    use crate::merge_readiness_evidence::MergeReadinessStatus;
+
+    // D6 Rule 1: no policy → PolicyMissing with all 4 classes.
+    let Some(policy) = policy else {
+        return DryRunVerdict::PolicyMissing {
+            classes: vec![
+                MissingPolicyClass::RequiredChecksList,
+                MissingPolicyClass::ApprovalRules,
+                MissingPolicyClass::RollbackPlan,
+                MissingPolicyClass::AuditLogTarget,
+            ],
+        };
+    };
+
+    // D6 Rule 2: evidence NotReady → NotEligible with ValidationFailed.
+    if evidence.status == MergeReadinessStatus::NotReady {
+        return DryRunVerdict::NotEligible {
+            reasons: vec![NotEligibleReason::ValidationFailed],
+        };
+    }
+
+    // D6 Rule 3: evidence PolicyMissing → mirror to PolicyMissing with
+    // classes derived from evidence.missing_policy_inputs.
+    if evidence.status == MergeReadinessStatus::PolicyMissing {
+        let mut classes = Vec::new();
+        for m in &evidence.missing_policy_inputs {
+            match m.as_str() {
+                "required_checks_list" => classes.push(MissingPolicyClass::RequiredChecksList),
+                "approval_rules" => classes.push(MissingPolicyClass::ApprovalRules),
+                "rollback_plan" => classes.push(MissingPolicyClass::RollbackPlan),
+                "audit_log_target" => classes.push(MissingPolicyClass::AuditLogTarget),
+                _ => {} // unknown class → ignore (forward-compat).
+            }
+        }
+        return DryRunVerdict::PolicyMissing { classes };
+    }
+
+    // D6 Rules 4-6: aggregate typed reasons against the supplied policy.
+    let mut reasons = Vec::new();
+
+    // Rule 4: required-check coverage.
+    for required in &policy.required_checks {
+        if !evidence
+            .required_checks_observed
+            .iter()
+            .any(|c| c == required)
+        {
+            reasons.push(NotEligibleReason::RequiredCheckMissing {
+                check: required.clone(),
+            });
+        }
+    }
+
+    // Rule 5: review/approval placeholder check.
+    if policy.approval_rules.min_approvals > 0
+        && evidence.review_approval_placeholder == "not-observed (#89 will populate)"
+    {
+        reasons.push(NotEligibleReason::ReviewApprovalNotObserved);
+    }
+
+    // Rule 6: rollback plan check.
+    if policy.rollback_expectations.require_rollback_note
+        && evidence.rollback_note == "not provided"
+    {
+        reasons.push(NotEligibleReason::RollbackPlanIncomplete);
+    }
+
+    // D6 Rule 7: aggregate → NotEligible OR Eligible.
+    if reasons.is_empty() {
+        DryRunVerdict::Eligible
+    } else {
+        DryRunVerdict::NotEligible { reasons }
+    }
+}
+
+/// (#89) Deterministic 16-hex-char digest over the canonical JSON of
+/// the supplied `PolicyInputs`. Used by `DryRunAudit.policy_hash` so a
+/// reviewer can confirm two audit records evaluated against the SAME
+/// policy without exposing the policy fields. AC4: the digest carries
+/// NO raw policy strings (no `audit_log_target` value, no
+/// `required_checks` content) — only the hash.
+pub fn policy_hash(policy: &PolicyInputs) -> String {
+    use sha2::{Digest, Sha256};
+    let s = serde_json::to_string(policy).expect("PolicyInputs serializable");
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    let digest = h.finalize();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(out, "{:02x}", b);
+    }
+    out
+}
+
+/// (#89) Render the human-readable bullet form of a `DryRunAudit` —
+/// canonical-ordered, suitable for the Workpad's `## Dry-Run Merge
+/// Audit` section. Emits, in order: `dry-run-verdict`, `evidence-
+/// status`, `evaluator-at`, `policy-provided`, optional `policy-hash`
+/// (when present), and `reasons-or-classes` (when non-empty).
+pub fn render_dry_run_lines(audit: &DryRunAudit) -> Vec<String> {
+    let mut out = Vec::new();
+    out.push(format!("- dry-run-verdict: {}", audit.verdict.as_str()));
+    out.push(format!(
+        "- evidence-status: {}",
+        audit.evidence_status.as_str()
+    ));
+    out.push(format!("- evaluator-at: {}", audit.evaluator_at));
+    out.push(format!(
+        "- policy-provided: {}",
+        if audit.policy_provided {
+            "true"
+        } else {
+            "false"
+        }
+    ));
+    if let Some(h) = &audit.policy_hash {
+        out.push(format!("- policy-hash: {h}"));
+    }
+    let reasons_or_classes = match &audit.verdict {
+        DryRunVerdict::Eligible => String::new(),
+        DryRunVerdict::NotEligible { reasons } => {
+            let mut acc = Vec::new();
+            for r in reasons {
+                acc.push(match r {
+                    NotEligibleReason::ValidationFailed => "validation_failed".to_string(),
+                    NotEligibleReason::RequiredCheckMissing { check } => {
+                        format!("required_check_missing({check})")
+                    }
+                    NotEligibleReason::ReviewApprovalNotObserved => {
+                        "review_approval_not_observed".to_string()
+                    }
+                    NotEligibleReason::RollbackPlanIncomplete => {
+                        "rollback_plan_incomplete".to_string()
+                    }
+                    NotEligibleReason::RiskUnacceptable { detail } => {
+                        format!("risk_unacceptable({detail})")
+                    }
+                });
+            }
+            acc.join(", ")
+        }
+        DryRunVerdict::PolicyMissing { classes } => {
+            let mut acc = Vec::new();
+            for c in classes {
+                acc.push(match c {
+                    MissingPolicyClass::RequiredChecksList => "required_checks_list",
+                    MissingPolicyClass::ApprovalRules => "approval_rules",
+                    MissingPolicyClass::RollbackPlan => "rollback_plan",
+                    MissingPolicyClass::AuditLogTarget => "audit_log_target",
+                });
+            }
+            acc.join(", ")
+        }
+    };
+    if !reasons_or_classes.is_empty() {
+        out.push(format!("- reasons-or-classes: {reasons_or_classes}"));
+    }
+    out
+}
+
+/// (#89) Render the machine-parseable JSON block of a `DryRunAudit`.
+/// Single-line inside the fenced block so a downstream parser can't
+/// latch a false fence (mirrors #88's D11 fence-safety idiom).
+pub fn render_dry_run_json(audit: &DryRunAudit) -> String {
+    let json = serde_json::to_string(audit).expect("DryRunAudit serializable");
+    format!("```json\n{json}\n```")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +344,195 @@ mod tests {
         assert!(!s.contains("policy_hash")); // skip-if-none.
         let back: DryRunAudit = serde_json::from_str(&s).unwrap();
         assert_eq!(back, a);
+    }
+
+    use crate::merge_readiness_evidence::{
+        AuditIdentifiers, MergeReadinessEvidence, MergeReadinessStatus,
+    };
+
+    fn ev(
+        status: MergeReadinessStatus,
+        checks: Vec<&str>,
+        validation: &str,
+        review: &str,
+        rollback: &str,
+        missing: Vec<&str>,
+    ) -> MergeReadinessEvidence {
+        MergeReadinessEvidence {
+            status,
+            required_checks_observed: checks.iter().map(|s| s.to_string()).collect(),
+            validation_status: validation.into(),
+            review_approval_placeholder: review.into(),
+            risk_summary: "none reported".into(),
+            rollback_note: rollback.into(),
+            missing_policy_inputs: missing.iter().map(|s| s.to_string()).collect(),
+            audit: AuditIdentifiers {
+                job_id: "job-89".into(),
+                attempt_id: "job-89-1".into(),
+                branch_name: "overmind/issue-89".into(),
+                pr_number: None,
+                workflow_ref: "ref".into(),
+                workflow_hash: "hash".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn evaluate_returns_policy_missing_when_policy_is_none() {
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            "not-observed (#89 will populate)",
+            "git revert HEAD",
+            vec![],
+        );
+        let v = evaluate_dry_run(&e, None);
+        match v {
+            DryRunVerdict::PolicyMissing { classes } => {
+                assert_eq!(classes.len(), 4);
+                assert!(classes.contains(&MissingPolicyClass::RequiredChecksList));
+                assert!(classes.contains(&MissingPolicyClass::ApprovalRules));
+                assert!(classes.contains(&MissingPolicyClass::RollbackPlan));
+                assert!(classes.contains(&MissingPolicyClass::AuditLogTarget));
+            }
+            other => panic!("expected PolicyMissing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_returns_not_eligible_when_evidence_status_is_not_ready() {
+        let e = ev(
+            MergeReadinessStatus::NotReady,
+            vec![],
+            "verify=failed",
+            "not-observed (#89 will populate)",
+            "not provided",
+            vec![],
+        );
+        let policy = PolicyInputs::for_test();
+        let v = evaluate_dry_run(&e, Some(&policy));
+        match v {
+            DryRunVerdict::NotEligible { reasons } => {
+                assert!(reasons
+                    .iter()
+                    .any(|r| matches!(r, NotEligibleReason::ValidationFailed)));
+            }
+            other => panic!("expected NotEligible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_returns_policy_missing_when_evidence_status_is_policy_missing_with_classes() {
+        let e = ev(
+            MergeReadinessStatus::PolicyMissing,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            "not-observed (#89 will populate)",
+            "git revert HEAD",
+            vec![
+                "required_checks_list",
+                "approval_rules",
+                "rollback_plan",
+                "audit_log_target",
+            ],
+        );
+        let policy = PolicyInputs::for_test();
+        let v = evaluate_dry_run(&e, Some(&policy));
+        match v {
+            DryRunVerdict::PolicyMissing { classes } => {
+                assert_eq!(classes.len(), 4);
+            }
+            other => panic!("expected PolicyMissing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_aggregates_typed_reasons_when_multiple_policy_checks_fail() {
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec![],
+            "verify=success",
+            "not-observed (#89 will populate)",
+            "not provided",
+            vec![],
+        );
+        let policy = PolicyInputs::for_test();
+        let v = evaluate_dry_run(&e, Some(&policy));
+        match v {
+            DryRunVerdict::NotEligible { reasons } => {
+                assert!(reasons.iter().any(|r| matches!(
+                    r,
+                    NotEligibleReason::RequiredCheckMissing { check }
+                        if check == "lint + cargo + cidr"
+                )));
+                assert!(reasons
+                    .iter()
+                    .any(|r| matches!(r, NotEligibleReason::ReviewApprovalNotObserved)));
+                assert!(reasons
+                    .iter()
+                    .any(|r| matches!(r, NotEligibleReason::RollbackPlanIncomplete)));
+            }
+            other => panic!("expected NotEligible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_returns_eligible_only_when_every_check_passes() {
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            // Simulate a future world where review was observed —
+            // override the placeholder string.
+            "review observed: 1 approval from @ci",
+            "git revert HEAD",
+            vec![],
+        );
+        let policy = PolicyInputs::for_test();
+        let v = evaluate_dry_run(&e, Some(&policy));
+        assert_eq!(v, DryRunVerdict::Eligible);
+    }
+
+    #[test]
+    fn render_lines_emits_canonical_order_with_verdict_first() {
+        let audit = DryRunAudit {
+            verdict: DryRunVerdict::PolicyMissing {
+                classes: vec![
+                    MissingPolicyClass::RequiredChecksList,
+                    MissingPolicyClass::ApprovalRules,
+                ],
+            },
+            evidence_status: MergeReadinessStatus::PolicyMissing,
+            evaluator_at: "2026-05-25T00:00:00.000Z".into(),
+            policy_provided: false,
+            policy_hash: None,
+        };
+        let lines = render_dry_run_lines(&audit);
+        let s = lines.join("\n");
+        assert!(s.contains("- dry-run-verdict: policy_missing"));
+        assert!(s.contains("- evidence-status: policy_missing"));
+        assert!(s.contains("- evaluator-at: 2026-05-25T00:00:00.000Z"));
+        assert!(s.contains("- policy-provided: false"));
+        assert!(s.contains("required_checks_list"));
+        assert!(s.contains("approval_rules"));
+    }
+
+    #[test]
+    fn render_json_emits_single_line_fenced_block() {
+        let audit = DryRunAudit {
+            verdict: DryRunVerdict::Eligible,
+            evidence_status: MergeReadinessStatus::Ready,
+            evaluator_at: "2026-05-25T00:00:00.000Z".into(),
+            policy_provided: true,
+            policy_hash: Some("abc1234567890def".into()),
+        };
+        let s = render_dry_run_json(&audit);
+        assert!(s.starts_with("```json\n"));
+        assert!(s.trim_end().ends_with("```"));
+        let inner = s.lines().nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(inner).unwrap();
+        assert_eq!(v["verdict"]["verdict"], "eligible");
+        assert_eq!(v["evidence_status"], "ready");
     }
 }

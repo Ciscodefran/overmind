@@ -65,6 +65,173 @@ Parent: #43 (Phase 2 / Slice 4 PRD). Blocked by: #86 ✅ MERGED (commit `4daf83b
 - **D16 — no migration (state.rs frozen):** all new persistence rides on the Workpad's `WorkpadClaim` JSON. No schema_version bump, no new table, no JobRow change. Phase-2c state substrate stays byte-frozen.
 - **D17 — `FollowUpKind` is reused from `stage.rs`:** the existing closed enum `Blocking | NonBlocking` is already pub. The new `FollowUpEvidence` uses it directly. No new kind enum.
 
+## Adversarial Hardening (applied 2026-05-25 BEFORE Task 1)
+
+Per the [[issue-86-91-workflow]] pipeline, the initial plan was reviewed by an adversarial subagent against the actual checked-out worktree (origin/main 4daf83b — post-#86-merge). The subagent surfaced 3 CRITICAL + 7 IMPORTANT + 5 MINOR defects. Each is fixed below as a typed Decision that supersedes the original. The original commit + this hardening commit are the "plan==code" baseline the implementer reads.
+
+- **D-CR1 — `validate_all_follow_up_requests_with_kind` MUST reuse the evidence returned by `validate_follow_up_request`, not double-extract `depends_on`:** the original Task 1.4 sketch called `let _ = validate_follow_up_request(r)?;` then re-called `extract_dependency_hints(&r.body)` — discarding the first call's `NonBlockingFollowUpEvidence` (which already carries `title`/`labels`/`depends_on`). **Fix:** Task 1.4 body is now:
+  ```rust
+  let evidence = validate_follow_up_request(r).map_err(|e| (i, e))?;
+  out.push(FollowUpEvidence {
+      kind: r.kind,
+      title: evidence.title,
+      body: r.body.clone(),
+      labels: evidence.labels,
+      depends_on: evidence.depends_on,
+      blocks_current_job: r.blocks_current_job,
+  });
+  ```
+  Eliminates duplicate work + drift risk.
+
+- **D-CR2 — `WorkpadClaim` struct-literal sites are 14 total, NOT 13; the plan's File-Structure enumeration uses stale line numbers and misses `plan_gate.rs:1590`:** verified by `grep -rn "WorkpadClaim {" crates/master/{src,tests}/`. The authoritative list (line numbers as of origin/main 4daf83b — implementer MUST re-grep at execution because Task 2 inserts content that shifts subsequent line numbers):
+  1. `crates/master/src/claim.rs:85` (block_invalid_workflow)
+  2. `crates/master/src/claim.rs:160` (claim_issue)
+  3. `crates/master/src/pending_attach.rs:941` (sample_claim test helper)
+  4. `crates/master/src/plan_gate.rs:515` (write_workpad — Task 3.3 rewrites the signature here AND the literal)
+  5. **`crates/master/src/plan_gate.rs:1590`** (a SECOND literal — NOT in original plan; needs the additive two lines, NO signature change)
+  6. `crates/master/src/pr_lifecycle.rs:401` (write_pr_workpad)
+  7. `crates/master/src/reconcile_guard.rs:983` (pr_opened_claim test helper)
+  8. `crates/master/src/reconcile_guard.rs:1149` (inline; original plan said "1162" — drift)
+  9. `crates/master/src/restart_recovery.rs:414` (test helper)
+  10. `crates/master/src/workpad.rs:486` (claim() test helper — Task 2.6 updates)
+  11. `crates/master/tests/dispatch_lifecycle.rs:1006`
+  12. `crates/master/tests/pending_attach_lifecycle.rs:122`
+  13. `crates/master/tests/recovery_smoke.rs:115`
+  14. `crates/master/tests/restart_recovery_lifecycle.rs:48`
+  
+  The original plan also referenced `crates/master/tests/follow_up_request_validation.rs` as a 14th site — that was wrong (file uses an `Fx` builder, not an inline `WorkpadClaim { ... }` literal). Dropped.
+  
+  Each site adds EXACTLY two lines `follow_up_evidence: vec![],` and `created_follow_ups: vec![],` at the end of the struct-literal init. Verified by `cargo build --workspace` clean post-edit.
+
+- **D-CR3 — Task 6.5 CLI integration is clap v4 derive, NOT clap v2 builder:** verified at `crates/master/src/main.rs:4-30` (uses `#[derive(Parser)]` + `#[derive(Subcommand)] enum Commands { ... }`). **Fix:** Task 6.5 is rewritten below. The new CLI verb becomes a new variant on the `Commands` enum:
+  ```rust
+  /// Issue #87: read the parent Workpad's follow_up_evidence and create
+  /// linked GitHub follow-up issues for any not already in created_follow_ups.
+  CreateFollowUpIssues {
+      #[arg(value_name = "issue-number")]
+      issue_number: u64,
+      #[arg(long, value_name = "PATH", default_value = ".")]
+      repo_path: std::path::PathBuf,
+  },
+  ```
+  And the dispatch arm in `main()`:
+  ```rust
+  Commands::CreateFollowUpIssues { issue_number, repo_path } => {
+      run_create_follow_up_issues_cli(issue_number, &repo_path).await?;
+  }
+  ```
+  (Read the surrounding `Commands` enum variants in `main.rs` to confirm field names + types; e.g., `ClaimIssue` has `issue_number: u64` and `repo_path: PathBuf` per the same idiom.)
+
+- **D-IMP4 — D5/Task 5.3 contradiction on `--repo` vs `current_dir`: keep `--repo <slug>`, drop the "no `--repo`" claim:** original D5 said "no `--repo` flag — `gh` infers from cwd" while Task 5.3 code passed `--repo <slug>`. **Fix:** D5 is rewritten: "`gh issue create --repo <slug>` is the SOLE mutation; the slug is resolved once via `gh repo view` in `GhFollowUpIssueCreator::from_repo_path` (matching the `GhWorkpadStore::from_repo_path` precedent) and stored on the struct. `current_dir` is set during the slug-resolution step ONLY; `gh issue create` runs without `current_dir` (the explicit `--repo` flag is sufficient and is robust against the CLI being invoked from any working directory). Failure → propagate `anyhow::bail!` with the gh stderr."
+
+- **D-IMP5 — `extract_acceptance_criteria` accepts uppercase `[X]` and asterisk-bullet variants:** original predicate only matched `- [ ]` / `- [x]`. **Fix:** Task 5.3's `extract_acceptance_criteria` is updated:
+  ```rust
+  fn extract_acceptance_criteria(body: &str) -> Vec<String> {
+      let mut out = Vec::new();
+      for line in body.lines() {
+          let trimmed = line.trim_start();
+          let is_checklist = trimmed.starts_with("- [ ]")
+              || trimmed.starts_with("- [x]")
+              || trimmed.starts_with("- [X]")
+              || trimmed.starts_with("* [ ]")
+              || trimmed.starts_with("* [x]")
+              || trimmed.starts_with("* [X]");
+          if is_checklist {
+              out.push(line.to_string());
+          }
+      }
+      out
+  }
+  ```
+  Task 5.4 gains ONE additional test `extract_acceptance_criteria_accepts_uppercase_X_and_asterisk_bullets`:
+  ```rust
+  #[test]
+  fn extract_acceptance_criteria_accepts_uppercase_X_and_asterisk_bullets() {
+      let body = "prose\n- [X] caps\n* [ ] star\n* [x] star-done\n* [X] STAR CAPS";
+      let ac = extract_acceptance_criteria(body);
+      assert_eq!(ac, vec![
+          "- [X] caps".to_string(),
+          "* [ ] star".to_string(),
+          "* [x] star-done".to_string(),
+          "* [X] STAR CAPS".to_string(),
+      ]);
+  }
+  ```
+
+- **D-IMP6 — document idempotency invariant in D4:** D4 is extended: "Idempotency is sound IFF the Plan stage runs at most once per claim lifecycle. The dispatch-guard #51 (`reconcile_guard.rs::classify_dispatch`) guarantees this — a `Blocked(BlockingDependencyUnresolved)` outcome leaves the durable `JobRow.state = blocked`, and the next dispatch is rejected until an operator transitions the job. If a future slice (#90 dedup or beyond) enables a Plan-stage replan, that slice MUST EITHER content-hash-dedup the existing `created_follow_ups` against the new evidence OR seed-write `created_follow_ups: vec![]` on Plan re-entry to invalidate stale `source_index` references."
+
+- **D-IMP7 — document `CreatedFollowUp.kind` mirror invariant in D3:** D3 is extended: "**INVARIANT**: `CreatedFollowUp.kind == follow_up_evidence[source_index].kind`. The two are written atomically by `run_create_follow_up_issues` from the same evidence entry; the field is mirrored for `render_workpad_body` convenience (avoids cross-reference on every render). A future slice that reorders or rewrites `follow_up_evidence` MUST also update the mirror or drop the linkage. Verified by `ac3_workpad_records_kind_and_references`."
+
+- **D-IMP8 — Task 3.3's `write_workpad` body sketch is expanded to show all 13 existing fields + 2 new:** the original sketch elided the existing fields with `// ... existing fields unchanged ...`. **Fix:** the implementer reads the current `write_workpad` (around `plan_gate.rs:515-533`) and the rewritten body shows the FULL field list explicitly:
+  ```rust
+  let claim = WorkpadClaim {
+      job_id: job.job_id.clone(),
+      attempt_id: job.attempt_id.clone(),
+      issue_number: job.issue_number as u64,
+      state,
+      workflow_ref: job.workflow_ref.clone(),
+      workflow_hash: job.workflow_hash.clone(),
+      account: job.account.clone(),
+      lane: job.lane.clone(),
+      stage: stage.to_string(),
+      updated_at: now(),
+      last_heartbeat_at: job.last_heartbeat_at.clone(),
+      blocked: reason.map(|(code, offending, action)| BlockedInfo {
+          reason: code.to_string(),
+          offending,
+          human_action: action,
+      }),
+      non_blocking_follow_ups,
+      follow_up_evidence,    // NEW (#87)
+      created_follow_ups,    // NEW (#87)
+  };
+  ```
+  No existing field is removed or renamed.
+
+- **D-IMP9 — body fence-injection is accepted risk; documented in D7:** D7 is extended: "The created issue's `body` interpolates `evidence.body` verbatim — markdown fences or section headers in the agent's body propagate to the issue. The #86 validation contract (non-empty body) is the only sanitization; deeper escaping is deferred (out of scope for #87). Agents emitting confusing markdown are responsible for the output. #90 may layer content-aware escaping if the operator-facing rendering becomes noisy."
+
+- **D-IMP10 — `gh issue create --body-file <tmp>` instead of `--body <string>`:** the workpad.rs `write_body_tmp` pattern (lines ~329-335) IS the established idiom for embedding bodies via `gh`. **Fix:** Task 5.3's `GhFollowUpIssueCreator::create_issue` rewritten to use `tempfile::NamedTempFile` + `--body-file <path>`:
+  ```rust
+  use std::io::Write as _;
+  // ... inside spawn_blocking ...
+  let mut tmp = tempfile::NamedTempFile::new().context("follow-up body tempfile")?;
+  tmp.write_all(body.as_bytes()).context("write follow-up body")?;
+  tmp.flush().context("flush follow-up body")?;
+  let mut args: Vec<String> = vec![
+      "issue".into(),
+      "create".into(),
+      "--repo".into(),
+      repo.clone(),
+      "--title".into(),
+      title,
+      "--body-file".into(),
+      tmp.path().display().to_string(),
+  ];
+  for lbl in &labels {
+      args.push("--label".into());
+      args.push(lbl.clone());
+  }
+  let out = std::process::Command::new("gh")
+      .args(&args)
+      .output()
+      .with_context(|| format!("spawning gh issue create on {repo}"))?;
+  // ... existing stdout parsing ...
+  // tmp drops here (after gh exits) — the file is unlinked cleanly.
+  ```
+  The tempfile lives until end-of-scope (`drop`), so the path is valid through the `gh` exec. Matches the `write_body_tmp` precedent.
+
+- **D-MIN11 — Task 5.3 references `gh pr create` in `pr_lifecycle.rs` as the structural model:** the existing `pr_lifecycle.rs` `gh pr create` invocation is the closest analog (spawn_blocking, `--title`/`--body-file`, stdout-URL parsing). Add a 1-line cross-reference comment to `GhFollowUpIssueCreator::create_issue`: `// Mirrors the pr_lifecycle::gh pr create pattern (spawn_blocking + --body-file + stdout URL parse).`
+
+- **D-MIN15 — docs guard strengthens position assertion: `fic < ddg`:** Task 8.1's guard is extended to also check the new term appears BEFORE `**Duplicate-Dispatch Guard**:`:
+  ```rust
+  let ddg = s.find("**Duplicate-Dispatch Guard**:")
+      .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+  assert!(
+      fic < ddg,
+      "'Follow-up Issue Creation' must appear BEFORE 'Duplicate-Dispatch Guard' (fic={fic}, ddg={ddg})"
+  );
+  ```
+
 ## File Structure
 
 **New files:**

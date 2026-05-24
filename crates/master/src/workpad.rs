@@ -831,6 +831,28 @@ mod workpad_tests {
     }
 
     #[test]
+    fn workpad_body_summary_singular_clause_when_exactly_one_follow_up() {
+        // Pluralization branch coverage: n=1 emits `follow-up` (no `s`).
+        let mut c = claim();
+        c.state = WorkpadState::Planning;
+        c.non_blocking_follow_ups =
+            vec![crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "only".into(),
+                labels: vec![],
+                depends_on: vec![],
+            }];
+        let body = render_workpad_body(&c);
+        assert!(
+            body.contains("1 non-blocking follow-up recorded"),
+            "singular form (no trailing 's') for n=1: {body}"
+        );
+        assert!(
+            !body.contains("1 non-blocking follow-ups recorded"),
+            "plural form must not appear for n=1: {body}"
+        );
+    }
+
+    #[test]
     fn workpad_body_summary_unchanged_when_evidence_empty() {
         // Backward compatibility: when the field is empty, the existing
         // summary format is byte-identical to merged-#71-#77 behavior.

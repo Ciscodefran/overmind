@@ -4751,10 +4751,11 @@ mod orchestration_tests {
     }
 
     #[tokio::test]
-    async fn proceed_with_mixed_follow_ups_records_only_non_blocking() {
+    async fn proceed_with_multiple_non_blocking_follow_ups_records_all_in_source_order() {
         // A blocking follow-up triggers Rule 2 → Blocked, not Proceed,
-        // so this test forces Proceed by sending TWO non-blocking
-        // entries and verifies BOTH carry forward, in source order.
+        // so the carry-forward "only-non-blocking" subset is observable
+        // only when every entry is non-blocking. Two non-blocking
+        // entries; verify BOTH carry forward in source order.
         let fx = fixture().await;
         let mut o = injected(StageStatus::Success, None);
         o.follow_up_requests.push(crate::stage::FollowUpRequest {

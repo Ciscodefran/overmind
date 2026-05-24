@@ -268,8 +268,7 @@ fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
 
 #[test]
 fn context_defines_follow_up_issue_creation_after_follow_up_request_validation() {
-    let s = std::fs::read_to_string("../../CONTEXT.md")
-        .expect("CONTEXT.md must be readable");
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
     let fic = s
         .find("**Follow-up Issue Creation**:")
         .expect("CONTEXT.md must define 'Follow-up Issue Creation'");
@@ -280,7 +279,8 @@ fn context_defines_follow_up_issue_creation_after_follow_up_request_validation()
         fic > prior,
         "'Follow-up Issue Creation' must appear AFTER 'Follow-up Request Validation'"
     );
-    let ddg = s.find("**Duplicate-Dispatch Guard**:")
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
         .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
     assert!(
         fic < ddg,

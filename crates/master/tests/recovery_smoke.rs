@@ -128,6 +128,7 @@ fn seed_claim(issue: u64) -> WorkpadClaim {
         non_blocking_follow_ups: vec![],
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
+        held_follow_ups: vec![],
     }
 }
 

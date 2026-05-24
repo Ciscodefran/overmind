@@ -104,6 +104,13 @@ pub struct WorkpadClaim {
     /// on re-run (source-index idempotency). Empty + skip-if-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created_follow_ups: Vec<crate::follow_up_issue_creation::CreatedFollowUp>,
+    /// (#90) The Workpad record of follow-up evidence entries that the
+    /// dedup classifier held for operator attention (similar to an
+    /// existing `created_follow_ups` entry but with a different body).
+    /// Populated by `run_create_follow_up_issues`. Default empty +
+    /// skip-if-empty for byte-stable older bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_follow_ups: Vec<crate::follow_up_issue_creation::HeldFollowUp>,
 }
 
 fn ser_state<S: serde::Serializer>(s: &WorkpadState, ser: S) -> Result<S::Ok, S::Error> {
@@ -544,6 +551,7 @@ mod workpad_tests {
             non_blocking_follow_ups: vec![],
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
+            held_follow_ups: vec![],
         }
     }
 
@@ -1079,5 +1087,30 @@ mod workpad_tests {
         let c = claim();
         let body = render_workpad_body(&c);
         assert!(!body.contains("## Created Follow-Ups"));
+    }
+
+    #[test]
+    fn workpad_claim_round_trips_with_held_follow_ups() {
+        let mut c = claim();
+        c.held_follow_ups = vec![crate::follow_up_issue_creation::HeldFollowUp {
+            source_index: 2,
+            similar_to_created_index: 0,
+            content_key: "abc123def4567890".into(),
+            title_normalized: "clean up later".into(),
+            held_at: "2026-05-25T00:00:00.000Z".into(),
+        }];
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(s.contains("held_follow_ups"));
+        let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.held_follow_ups.len(), 1);
+        assert_eq!(back.held_follow_ups[0].source_index, 2);
+    }
+
+    #[test]
+    fn workpad_claim_empty_held_follow_ups_omits_key_on_serialize() {
+        let c = claim();
+        assert!(c.held_follow_ups.is_empty());
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(!s.contains("held_follow_ups"));
     }
 }

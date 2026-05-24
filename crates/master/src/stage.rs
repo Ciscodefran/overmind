@@ -70,6 +70,13 @@ pub enum ReasonCode {
     ActiveOvermindPrExists,
     // failed set (#46-introduced)
     InvalidStageOutput,
+    // failed set (#86-introduced) — a follow-up request failed the
+    // semantic contract enforced by `follow_up_validation`. The typed
+    // sub-reason (empty_title / empty_body / unsafe_label /
+    // malformed_dependency_hint / unknown_kind) is carried in the
+    // Stage Output's `error.message` so operators see the specific
+    // problem without losing the gate-level typed code.
+    InvalidFollowUpRequest,
 }
 
 impl ReasonCode {
@@ -89,7 +96,9 @@ impl ReasonCode {
             | ReasonCode::RepoPolicyDenied
             | ReasonCode::IssueNoLongerReadyForAgent
             | ReasonCode::ActiveOvermindPrExists => ReasonKind::Blocked,
-            ReasonCode::InvalidStageOutput => ReasonKind::Failed,
+            ReasonCode::InvalidStageOutput | ReasonCode::InvalidFollowUpRequest => {
+                ReasonKind::Failed
+            }
         }
     }
 
@@ -112,6 +121,7 @@ impl ReasonCode {
             ReasonCode::IssueNoLongerReadyForAgent => "issue_no_longer_ready_for_agent",
             ReasonCode::ActiveOvermindPrExists => "active_overmind_pr_exists",
             ReasonCode::InvalidStageOutput => "invalid_stage_output",
+            ReasonCode::InvalidFollowUpRequest => "invalid_follow_up_request",
         }
     }
 }
@@ -304,6 +314,20 @@ mod stage_tests {
         assert_eq!(
             ReasonCode::InvalidStageOutput.as_str(),
             INVALID_STAGE_OUTPUT
+        );
+        // #86 added the typed code for malformed follow-up requests
+        // (failed family, wire `invalid_follow_up_request`).
+        assert_eq!(
+            serde_json::to_value(ReasonCode::InvalidFollowUpRequest).unwrap(),
+            serde_json::json!("invalid_follow_up_request")
+        );
+        assert_eq!(
+            ReasonCode::InvalidFollowUpRequest.kind(),
+            ReasonKind::Failed
+        );
+        assert_eq!(
+            ReasonCode::InvalidFollowUpRequest.as_str(),
+            "invalid_follow_up_request"
         );
     }
 

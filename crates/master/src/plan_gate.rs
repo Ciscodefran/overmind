@@ -17,6 +17,8 @@ use crate::stage::{
     parse_stage_output, ReasonCode, ReasonKind, StageError, StageId, StageOutput, StageStatus,
 };
 
+use crate::follow_up_validation::validate_all_follow_up_requests;
+
 /// The Plan Gate decision. Derived ONLY from the Stage Output's
 /// `status` + Reason Code (and the blocking-follow-up override) and the
 /// stage id `plan` — never from the runner provider, never from prose.
@@ -116,11 +118,20 @@ pub fn gate_stage(expected: StageId, o: &StageOutput) -> GateOutcome {
     }
 }
 
-/// The Plan Gate: `gate_stage` specialized to the `plan` stage. A thin
-/// behaviour-preserving wrapper — every existing #46 `gate_tests` and
-/// `run_plan_stage` call site is byte-for-byte identical in behaviour
-/// (D1). The Plan stage's only decision authority.
+/// The Plan-stage Gate. Wraps the shared `gate_stage` body with a
+/// (#86) pre-validation pass over `follow_up_requests` so a malformed
+/// follow-up is rejected as `Failed(invalid_follow_up_request)` BEFORE
+/// the shared body's existing Rule 2 (blocking-follow-up override)
+/// fires. The validator runs ONLY in the Plan Gate — `gate_execute`
+/// and `gate_verify` delegate to the same shared `gate_stage` body
+/// unchanged. The pure gate is the decision authority; the typed
+/// sub-reason wire string is re-derived in `run_plan_stage` for the
+/// `BlockedInfo.offending` text (the pure gate returns a single closed
+/// code).
 pub fn gate_plan(o: &StageOutput) -> GateOutcome {
+    if validate_all_follow_up_requests(&o.follow_up_requests).is_err() {
+        return GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest);
+    }
     gate_stage(StageId::Plan, o)
 }
 
@@ -621,12 +632,26 @@ pub async fn run_plan_stage(
     // `offending` carries the real diagnostic — the runner's
     // `error.message` (which includes the fallback sentinel hint when
     // the artifact was absent/unparseable), NOT the opaque summary.
+    // When the outcome is Failed(InvalidFollowUpRequest), the
+    // validation sub-reason is re-derived (the pure gate doesn't carry
+    // it) and prefixed onto the offending text so operators see the
+    // specific contract violation in the Workpad.
     let reason = outcome.reason().map(|code| {
-        let offending = output
+        let mut offending = output
             .error
             .as_ref()
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
+        if outcome == GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest) {
+            if let Err((idx, rej)) = crate::follow_up_validation::validate_all_follow_up_requests(
+                &output.follow_up_requests,
+            ) {
+                offending = format!(
+                    "follow_up_requests[{idx}] invalid ({}): {offending}",
+                    rej.as_str()
+                );
+            }
+        }
         (code, offending, human_action(&outcome, "plan"))
     });
     write_workpad(store, &job, wp_state, "plan", reason).await?;
@@ -2555,6 +2580,140 @@ mod gate_tests {
             gate_plan(&o),
             GateOutcome::Failed(ReasonCode::InvalidStageOutput)
         );
+    }
+
+    #[test]
+    fn malformed_follow_up_request_yields_failed_invalid_follow_up_request() {
+        let mut o = out(StageStatus::Success, None);
+        // An empty title — the first validator check (title) fires.
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "  ".into(),
+            body: "fine".into(),
+            labels: vec![],
+            blocks_current_job: false,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest)
+        );
+    }
+
+    #[test]
+    fn unsafe_label_yields_failed_invalid_follow_up_request() {
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "ok".into(),
+            body: "ok".into(),
+            labels: vec!["-bad".into()],
+            blocks_current_job: false,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest)
+        );
+    }
+
+    #[test]
+    fn malformed_dep_hint_yields_failed_invalid_follow_up_request() {
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "ok".into(),
+            body: "fine\nDepends-on: #notanumber".into(),
+            labels: vec![],
+            blocks_current_job: false,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest)
+        );
+    }
+
+    #[test]
+    fn well_formed_blocking_follow_up_still_blocks_after_validation_layer() {
+        // A blocking follow-up that PASSES validation should still be
+        // caught by the existing Rule 2 → Blocked(blocking_dependency_
+        // unresolved). The validator does not pre-empt Rule 2 on
+        // well-formed input.
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "ship #99 first".into(),
+            body: "We need #99 to land.\nDepends-on: #99".into(),
+            labels: vec!["dependency".into()],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+    }
+
+    #[test]
+    fn well_formed_non_blocking_follow_up_does_not_change_proceed() {
+        // A non-blocking, fully valid follow-up on a Success stage
+        // output must still Proceed. The carry-forward to Workpad is
+        // handled in run_plan_stage (orchestration), not by the pure
+        // gate function.
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "clean up later".into(),
+            body: "free-form body".into(),
+            labels: vec!["tech-debt".into()],
+            blocks_current_job: false,
+        });
+        assert_eq!(gate_plan(&o), GateOutcome::Proceed);
+    }
+
+    #[test]
+    fn malformed_follow_up_takes_precedence_over_blocking_classification() {
+        // A blocking follow-up with a malformed body is REJECTED (the
+        // contract is the contract) — the gate does NOT silently
+        // accept a blocker that fails validation. This is a fail-closed
+        // invariant: validation runs BEFORE Rule 2.
+        let mut o = out(StageStatus::Success, None);
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::Blocking,
+            title: "".into(), // empty title
+            body: "ok".into(),
+            labels: vec![],
+            blocks_current_job: true,
+        });
+        assert_eq!(
+            gate_plan(&o),
+            GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest)
+        );
+    }
+
+    #[test]
+    fn validator_does_not_run_for_execute_or_verify_gate() {
+        // D-CR1 / D-MIN15 regression pin: the validator is wired into
+        // `gate_plan` ONLY. `gate_execute` and `gate_verify` delegate
+        // to the unchanged `gate_stage` body. An Execute Stage Output
+        // with a follow-up carrying an unsafe label is NOT rejected as
+        // `InvalidFollowUpRequest`; it is processed by `gate_stage`'s
+        // existing Rule 2 / status logic. Here we pick a payload where
+        // the unsafe label SHOULD have rejected if the validator ran:
+        // a non-blocking follow-up with `labels: ["-bad"]` and Success
+        // status. The expected outcome from the UNVALIDATED gate is
+        // `Proceed` (Rule 2 not triggered because kind is NonBlocking
+        // and blocks_current_job is false).
+        let mut o = out(StageStatus::Success, None);
+        o.stage = StageId::Execute;
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "ok".into(),
+            body: "ok".into(),
+            labels: vec!["-bad".into()],
+            blocks_current_job: false,
+        });
+        // If the validator had run, this would be
+        // Failed(InvalidFollowUpRequest). With the validator scoped to
+        // gate_plan only, gate_execute returns Proceed.
+        assert_eq!(gate_execute(&o), GateOutcome::Proceed);
     }
 
     #[test]

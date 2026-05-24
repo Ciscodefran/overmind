@@ -993,6 +993,7 @@ mod reconcile_guard_tests {
             updated_at: "2026-05-19T00:00:00.000Z".into(),
             last_heartbeat_at: None,
             blocked: None,
+            non_blocking_follow_ups: vec![],
         }
     }
 
@@ -1158,6 +1159,7 @@ mod reconcile_guard_tests {
                 updated_at: NOW_72.into(),
                 last_heartbeat_at: None,
                 blocked: None,
+                non_blocking_follow_ups: vec![],
             }),
         )
         .await

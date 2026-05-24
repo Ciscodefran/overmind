@@ -424,6 +424,7 @@ mod restart_recovery_tests {
             updated_at: NOW73.into(),
             last_heartbeat_at: None,
             blocked: None,
+            non_blocking_follow_ups: vec![],
         }
     }
 

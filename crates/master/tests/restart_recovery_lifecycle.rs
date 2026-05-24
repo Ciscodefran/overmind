@@ -58,6 +58,7 @@ fn wp_claim(issue: u64, job: &str, state: WorkpadState) -> WorkpadClaim {
         updated_at: NOW.to_string(),
         last_heartbeat_at: None,
         blocked: None,
+        non_blocking_follow_ups: vec![],
     }
 }
 

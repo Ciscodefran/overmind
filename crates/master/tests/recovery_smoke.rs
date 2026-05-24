@@ -125,6 +125,7 @@ fn seed_claim(issue: u64) -> WorkpadClaim {
         updated_at: "2026-05-20T00:00:00.000Z".into(),
         last_heartbeat_at: None,
         blocked: None,
+        non_blocking_follow_ups: vec![],
     }
 }
 

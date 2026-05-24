@@ -36,9 +36,12 @@ pub fn sha256_content_key(normalized_title: &str, body: &str) -> String {
     h.update(b"\n");
     h.update(body.as_bytes());
     let digest = h.finalize();
+    // (gemini G1) Use write! into the existing buffer instead of
+    // allocating a fresh String per byte via format!.
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(16);
     for b in &digest[..8] {
-        out.push_str(&format!("{:02x}", b));
+        let _ = write!(out, "{:02x}", b);
     }
     out
 }
@@ -418,26 +421,33 @@ pub async fn run_create_follow_up_issues(
     // detach the iteration borrow from the mutating push below.
     let evidence_snapshot = claim.follow_up_evidence.clone();
     for (i, e) in evidence_snapshot.iter().enumerate() {
+        // (gemini G3) Compute the dedup keys ONCE per evidence entry
+        // and reuse across the Create/Hold branches below. The
+        // classifier still computes its own copy internally for
+        // purity, but the orchestrator no longer triple-recomputes.
+        let title_norm = normalize_title(&e.title);
+        let key = sha256_content_key(&title_norm, &e.body);
         let action = classify_dedup_action(i, e, &claim.created_follow_ups, &claim.held_follow_ups);
         match action {
             DedupAction::Create => {
                 let r = creator.create_issue(parent_issue, e).await?;
-                let title_norm = normalize_title(&e.title);
-                let key = sha256_content_key(&title_norm, &e.body);
+                let issue_number = r.issue_number;
                 claim.created_follow_ups.push(CreatedFollowUp {
                     source_index: i,
-                    issue_number: r.issue_number,
+                    issue_number,
                     issue_url: r.issue_url,
                     kind: r.kind,
                     created_at: now(),
-                    content_key: key,
-                    title_normalized: title_norm,
+                    content_key: key.clone(),
+                    title_normalized: title_norm.clone(),
                 });
                 // D14: write back after each successful create.
                 let body = crate::workpad::render_workpad_body(&claim);
                 store.update(parent_issue, &wp.id, &body).await?;
-                let last = claim.created_follow_ups.last().expect("just-pushed entry");
-                println!("[create] #{} — {}", last.issue_number, e.title);
+                // (gemini G2) Use the issue_number from the creator's
+                // return value directly — no need to look up the
+                // just-pushed entry via .last().
+                println!("[create] #{} — {}", issue_number, e.title);
             }
             DedupAction::ReuseExisting { existing_index } => {
                 println!(
@@ -452,13 +462,11 @@ pub async fn run_create_follow_up_issues(
                 // held_follow_ups, do not double-add.
                 let already = claim.held_follow_ups.iter().any(|h| h.source_index == i);
                 if !already {
-                    let title_norm = normalize_title(&e.title);
-                    let key = sha256_content_key(&title_norm, &e.body);
                     claim.held_follow_ups.push(HeldFollowUp {
                         source_index: i,
                         similar_to_created_index: similar_created_index,
-                        content_key: key,
-                        title_normalized: title_norm,
+                        content_key: key.clone(),
+                        title_normalized: title_norm.clone(),
                         held_at: now(),
                     });
                     let body = crate::workpad::render_workpad_body(&claim);

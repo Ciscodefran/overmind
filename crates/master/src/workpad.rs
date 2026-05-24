@@ -163,22 +163,28 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
     // AC2 running value; behavior-preserving for every current static
     // human_action (none contain newlines).
     let summary = summary.replace('\n', " ");
-    // (#86) When the gate proceeded AND non-blocking follow-ups were
-    // recorded, append a single human-readable clause to the (already
-    // flattened) summary. The clause is purely cosmetic — the
-    // canonical JSON block (below, serialized via
-    // `serde_json::to_string(c)`) carries the structured evidence
-    // that #87 consumes. The clause contains no `\n` (a hyphen + space
-    // + count + " non-blocking follow-up(s) recorded"), so the
+    // (#86) When non-blocking follow-ups are recorded, append a single
+    // human-readable clause to the (already flattened) summary. The
+    // clause is purely cosmetic — the canonical JSON block (below,
+    // serialized via `serde_json::to_string(c)`) carries the structured
+    // evidence that #87 consumes. The clause contains no `\n` (a hyphen
+    // + space + count + " non-blocking follow-up(s) recorded"), so the
     // existing D4 fence-safety guarantee is preserved.
-    let summary = if c.state == WorkpadState::Planning && !c.non_blocking_follow_ups.is_empty() {
+    //
+    // (gemini G3) The clause renders whenever the field is non-empty,
+    // not just on `Planning`. Paired with the gemini-G1 carry-forward
+    // preservation across stage transitions, this keeps the human
+    // summary in sync with the durable carry-forward through the
+    // Executing/Verifying/Pending/Blocked/PrOpened/Failed states — the
+    // operator-visible count never disappears mid-lifecycle.
+    let summary = if c.non_blocking_follow_ups.is_empty() {
+        summary
+    } else {
         let n = c.non_blocking_follow_ups.len();
         format!(
             "{summary} — {n} non-blocking follow-up{} recorded",
             if n == 1 { "" } else { "s" }
         )
-    } else {
-        summary
     };
     // AC2 (#51) Workpad Liveness Exposure: a deterministic, e2e- and
     // unit-greppable status block exposing the five AC2 items WHEN THE
@@ -850,6 +856,48 @@ mod workpad_tests {
             !body.contains("1 non-blocking follow-ups recorded"),
             "plural form must not appear for n=1: {body}"
         );
+    }
+
+    #[test]
+    fn gemini_g3_workpad_body_summary_renders_count_clause_for_non_planning_active_states() {
+        // (gemini G3) The carry-forward count clause must remain
+        // visible across every state that legitimately carries
+        // non-blocking follow-ups — not just `Planning`. Paired with
+        // the gemini-G1 preservation across stage transitions, this
+        // keeps the operator-visible count in sync with the durable
+        // carry-forward through Executing, Verifying, PrOpened,
+        // Pending, Blocked, Failed.
+        let mut c = claim();
+        c.non_blocking_follow_ups = vec![
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "x".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "y".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+        ];
+        // Spot-check each state that the carry-forward can be observed
+        // in. The clause renders regardless of state when the Vec is
+        // populated; the JSON block also carries the structured field.
+        for state in [
+            WorkpadState::Executing,
+            WorkpadState::Verifying,
+            WorkpadState::PrOpened,
+            WorkpadState::Pending,
+            WorkpadState::Blocked,
+            WorkpadState::Failed,
+        ] {
+            c.state = state;
+            let body = render_workpad_body(&c);
+            assert!(
+                body.contains("2 non-blocking follow-ups recorded"),
+                "state {state:?}: clause present even when not Planning: {body}"
+            );
+        }
     }
 
     #[test]

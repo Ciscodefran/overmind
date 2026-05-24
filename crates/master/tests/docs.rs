@@ -267,6 +267,55 @@ fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
 }
 
 #[test]
+fn context_defines_merge_readiness_evidence_after_follow_up_dedup_guard() {
+    // (#88) Position guard: the new "Merge Readiness Evidence" term must
+    // sit AFTER the (#90) "Follow-up Dedup Guard" term and BEFORE the
+    // merged "Duplicate-Dispatch Guard" term in CONTEXT.md.
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let mre = s
+        .find("**Merge Readiness Evidence**:")
+        .expect("CONTEXT.md must define 'Merge Readiness Evidence'");
+    let prior = s
+        .find("**Follow-up Dedup Guard**:")
+        .expect("CONTEXT.md must define 'Follow-up Dedup Guard'");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        mre > prior,
+        "'Merge Readiness Evidence' must appear AFTER 'Follow-up Dedup Guard' \
+         (mre={mre}, prior={prior})"
+    );
+    assert!(
+        mre < ddg,
+        "'Merge Readiness Evidence' must appear BEFORE 'Duplicate-Dispatch Guard' \
+         (mre={mre}, ddg={ddg})"
+    );
+    let term_section = &s[mre..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("Merge Readiness Evidence term must include an `_Avoid_:` clause");
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid_offset})"
+    );
+    let body = &term_section[..avoid_offset];
+    // Four anchor strings — the closed-enum type name + the three
+    // wire status verbs operators see in the rendered bullets/JSON.
+    for needle in [
+        "MergeReadinessStatus",
+        "policy_missing",
+        "not_ready",
+        "ready",
+    ] {
+        assert!(
+            body.contains(needle),
+            "Merge Readiness Evidence term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+
+#[test]
 fn context_defines_follow_up_dedup_guard_after_follow_up_issue_creation() {
     // (#90) Position guard: the new "Follow-up Dedup Guard" term must
     // sit AFTER the (#87) "Follow-up Issue Creation" term and BEFORE

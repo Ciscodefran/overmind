@@ -267,6 +267,45 @@ fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
 }
 
 #[test]
+fn context_defines_follow_up_dedup_guard_after_follow_up_issue_creation() {
+    // (#90) Position guard: the new "Follow-up Dedup Guard" term must
+    // sit AFTER the (#87) "Follow-up Issue Creation" term and BEFORE
+    // the merged "Duplicate-Dispatch Guard" term in CONTEXT.md.
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let fic = s
+        .find("**Follow-up Issue Creation**:")
+        .expect("CONTEXT.md must define 'Follow-up Issue Creation'");
+    let dedup = s
+        .find("**Follow-up Dedup Guard**:")
+        .expect("CONTEXT.md must define 'Follow-up Dedup Guard'");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        fic < dedup && dedup < ddg,
+        "'Follow-up Dedup Guard' must appear AFTER 'Follow-up Issue Creation' \
+         and BEFORE 'Duplicate-Dispatch Guard' (fic={fic}, dedup={dedup}, ddg={ddg})"
+    );
+    let term_section = &s[dedup..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("Follow-up Dedup Guard term must include an `_Avoid_:` clause");
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid_offset})"
+    );
+    let body = &term_section[..avoid_offset];
+    // Four anchor strings — the closed-enum classifier name + the
+    // three wire output verbs operators see on stdout.
+    for needle in ["DedupAction", "create", "reuse", "hold"] {
+        assert!(
+            body.contains(needle),
+            "Follow-up Dedup Guard term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+
+#[test]
 fn context_defines_follow_up_issue_creation_after_follow_up_request_validation() {
     let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
     let fic = s

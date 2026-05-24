@@ -500,18 +500,38 @@ async fn upsert_workpad(store: &dyn WorkpadStore, issue: u64, body: &str) -> Res
 ///   write (Execute/Verify lifecycle, PR lifecycle) uses this so the
 ///   evidence remains durable across the job lifecycle — #87 will read
 ///   it from the eventual Workpad regardless of which stage last wrote.
+#[allow(clippy::too_many_arguments)]
 async fn write_workpad(
     store: &dyn WorkpadStore,
     job: &crate::state::JobRow,
     state: WorkpadState,
     stage: &str,
     reason: Option<(&str, String, String)>,
+    // (#86) gemini-G1 preservation semantics:
+    // - Some(v) — SET; Plan Gate outcome write uses this.
+    // - None    — PRESERVE prior; Execute/Verify writes use this.
     non_blocking_follow_ups: Option<Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>>,
+    // (#87) Same semantics for the richer carry-forward.
+    follow_up_evidence: Option<Vec<crate::follow_up_validation::FollowUpEvidence>>,
+    // (#87) Same semantics for the created-follow-ups record.
+    created_follow_ups: Option<Vec<crate::follow_up_issue_creation::CreatedFollowUp>>,
 ) -> Result<()> {
-    let non_blocking_follow_ups = match non_blocking_follow_ups {
-        Some(v) => v,
-        None => preserved_non_blocking_follow_ups(store, job.issue_number as u64).await?,
+    // (gemini G2) Collapse what was three sequential `store.find +
+    // parse` round-trips (one per preservation helper) into ONE read
+    // when ANY arg is `None`. The typical Execute/Verify lifecycle
+    // write passes `None, None, None` (preserve all three) — that
+    // path now runs exactly ONE `store.find` instead of three.
+    let need_read = non_blocking_follow_ups.is_none()
+        || follow_up_evidence.is_none()
+        || created_follow_ups.is_none();
+    let prior = if need_read {
+        preserved_carry_forwards(store, job.issue_number as u64).await?
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
     };
+    let non_blocking_follow_ups = non_blocking_follow_ups.unwrap_or(prior.0);
+    let follow_up_evidence = follow_up_evidence.unwrap_or(prior.1);
+    let created_follow_ups = created_follow_ups.unwrap_or(prior.2);
     let claim = WorkpadClaim {
         job_id: job.job_id.clone(),
         attempt_id: job.attempt_id.clone(),
@@ -530,6 +550,8 @@ async fn write_workpad(
             human_action: action,
         }),
         non_blocking_follow_ups,
+        follow_up_evidence,
+        created_follow_ups,
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -537,26 +559,40 @@ async fn write_workpad(
     Ok(())
 }
 
-/// (#86 gemini G1 fix) Read the current Workpad for `issue` and return
-/// its `non_blocking_follow_ups` field. Returns `vec![]` when no
-/// Workpad exists or the JSON block can't be parsed (e.g., a
-/// pre-#86 body without the field). Used by `write_workpad` when
-/// the caller passes `None` for the carry-forward arg — i.e., every
-/// non-Plan-Gate write must NOT clobber the durable evidence #87 will
-/// consume.
-async fn preserved_non_blocking_follow_ups(
+/// (gemini G2 collapse — replaces the three former `preserved_*`
+/// helpers from #86 G1 + #87.) Read the parent Workpad ONCE and return
+/// the three carry-forward Vecs as a single triple
+/// `(non_blocking_follow_ups, follow_up_evidence, created_follow_ups)`.
+/// The Execute/Verify/PR-Lifecycle lifecycle pattern passes `None` for
+/// all three preservation args; this helper turns that into a SINGLE
+/// `store.find + parse` round-trip instead of three.
+///
+/// Returns `(vec![], vec![], vec![])` when no Workpad exists or the
+/// JSON block can't be parsed (e.g., a pre-#86 / pre-#87 body without
+/// the fields). Preserves the #86 G1 fail-soft semantics — a missing
+/// or malformed Workpad is NOT an error; the slice writes a fresh
+/// claim instead.
+async fn preserved_carry_forwards(
     store: &dyn WorkpadStore,
     issue: u64,
-) -> Result<Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>> {
+) -> Result<(
+    Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>,
+    Vec<crate::follow_up_validation::FollowUpEvidence>,
+    Vec<crate::follow_up_issue_creation::CreatedFollowUp>,
+)> {
     let Some(wp) = store.find(issue).await? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     let Some(json) = crate::workpad::extract_json_block(&wp.body) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     };
     match serde_json::from_str::<WorkpadClaim>(&json) {
-        Ok(claim) => Ok(claim.non_blocking_follow_ups),
-        Err(_) => Ok(Vec::new()),
+        Ok(claim) => Ok((
+            claim.non_blocking_follow_ups,
+            claim.follow_up_evidence,
+            claim.created_follow_ups,
+        )),
+        Err(_) => Ok((Vec::new(), Vec::new(), Vec::new())),
     }
 }
 
@@ -658,7 +694,9 @@ pub async fn run_plan_stage(
         WorkpadState::Planning,
         "plan",
         None,
-        Some(vec![]),
+        Some(vec![]), // non_blocking (seed empty)
+        Some(vec![]), // follow_up_evidence (seed empty)
+        Some(vec![]), // created_follow_ups (seed empty)
     )
     .await?;
 
@@ -729,13 +767,41 @@ pub async fn run_plan_stage(
         (GateOutcome::Proceed, Ok(v)) => v.clone(),
         _ => Vec::new(),
     };
+    // (#87) Richer carry-forward: validate ALL follow-up requests (both
+    // kinds) via the parallel helper. Populated on Proceed AND on
+    // Blocked(BlockingDependencyUnresolved) so the master can create
+    // GitHub issues for BOTH kinds; empty on every other outcome.
+    let follow_up_validation_with_kind =
+        crate::follow_up_validation::validate_all_follow_up_requests_with_kind(
+            &output.follow_up_requests,
+        );
+    let follow_up_evidence_vec = match (&outcome, &follow_up_validation_with_kind) {
+        (GateOutcome::Proceed, Ok(v)) => v.clone(),
+        (GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved), Ok(v)) => v.clone(),
+        _ => Vec::new(),
+    };
     // (gemini G1) Plan-stage outcome write: explicitly SET the carry-
     // forward to `non_blocking` (the validated subset on Proceed,
     // empty on any non-Proceed). This is the only write in the entire
     // job lifecycle that writes the carry-forward; every subsequent
     // Execute/Verify/PR-Lifecycle write passes None to PRESERVE this
     // value.
-    write_workpad(store, &job, wp_state, "plan", reason, Some(non_blocking)).await?;
+    // (#87) follow_up_evidence is SET in parallel with `non_blocking` —
+    // the richer view covers BOTH kinds on Proceed AND on
+    // Blocked(BlockingDependencyUnresolved). created_follow_ups is
+    // always PRESERVE here — only the create-follow-up-issues CLI verb
+    // (Task 6) writes it.
+    write_workpad(
+        store,
+        &job,
+        wp_state,
+        "plan",
+        reason,
+        Some(non_blocking),
+        Some(follow_up_evidence_vec),
+        None,
+    )
+    .await?;
 
     Ok(outcome)
 }
@@ -856,7 +922,17 @@ pub async fn run_execute_stage(
     // tells write_workpad to read the prior Workpad and reuse its
     // value). Otherwise the carry-forward would be silently wiped here
     // and #87 would never see it.
-    write_workpad(store, &job, WorkpadState::Executing, "execute", None, None).await?;
+    write_workpad(
+        store,
+        &job,
+        WorkpadState::Executing,
+        "execute",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
 
     // 4. Run the execute stage via the provider-agnostic runner. For a
     //    shell stage the command writes the pr drafts + execute.json;
@@ -894,7 +970,7 @@ pub async fn run_execute_stage(
     });
     // (gemini G1) Execute-stage outcome write also PRESERVES the
     // Plan-stage carry-forward via `None`.
-    write_workpad(store, &job, wp_state, "execute", reason, None).await?;
+    write_workpad(store, &job, wp_state, "execute", reason, None, None, None).await?;
 
     Ok(outcome)
 }
@@ -1009,7 +1085,17 @@ pub async fn run_verify_stage(
         .await
         .context("advancing job to verifying")?;
     // (gemini G1) Verify-stage pre-write PRESERVES the carry-forward.
-    write_workpad(store, &job, WorkpadState::Verifying, "verify", None, None).await?;
+    write_workpad(
+        store,
+        &job,
+        WorkpadState::Verifying,
+        "verify",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
 
     // 4. Run the verify stage via the provider-agnostic runner. For a
     //    shell stage the command writes verify.json; for an agent runner
@@ -1093,7 +1179,7 @@ pub async fn run_verify_stage(
         })
     };
     // (gemini G1) Verify-stage outcome write PRESERVES the carry-forward.
-    write_workpad(store, &job, wp_state, "verify", reason, None).await?;
+    write_workpad(store, &job, wp_state, "verify", reason, None, None, None).await?;
 
     Ok(outcome)
 }
@@ -1605,6 +1691,8 @@ pub(crate) async fn write_master_pending_workpad(
             human_action: crate::token_classifier::bounded_master_detail(human_action),
         }),
         non_blocking_follow_ups: vec![],
+        follow_up_evidence: vec![],
+        created_follow_ups: vec![],
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -4969,6 +5057,8 @@ mod orchestration_tests {
             "execute",
             None,
             None,
+            None,
+            None,
         )
         .await
         .expect("write_workpad preservation path");
@@ -4987,6 +5077,142 @@ mod orchestration_tests {
             after["non_blocking_follow_ups"][0]["depends_on"],
             serde_json::json!(["#42"]),
             "dep-hint preserved: {after}"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // Issue #87 — richer follow_up_evidence carry-forward orchestration
+    // -------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn proceed_with_mixed_follow_ups_populates_follow_up_evidence_with_both_kinds() {
+        let fx = fixture().await;
+        let mut o = injected(StageStatus::Success, None);
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::NonBlocking,
+            title: "nb1".into(),
+            body: "body1".into(),
+            labels: vec![],
+            blocks_current_job: false,
+        });
+        // A second non-blocking — gate still Proceeds.
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::NonBlocking,
+            title: "nb2".into(),
+            body: "body2\nDepends-on: #42".into(),
+            labels: vec!["nb".into()],
+            blocks_current_job: false,
+        });
+        let runner = FakeStageRunner::new(o);
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Proceed);
+        let v = workpad_json(&fx).await;
+        // #87: follow_up_evidence has BOTH entries.
+        let evid = v["follow_up_evidence"].as_array().unwrap();
+        assert_eq!(evid.len(), 2);
+        assert_eq!(evid[0]["kind"], "non_blocking");
+        assert_eq!(evid[0]["title"], "nb1");
+        assert_eq!(evid[1]["title"], "nb2");
+        assert_eq!(evid[1]["depends_on"], serde_json::json!(["#42"]));
+        // #86 non_blocking_follow_ups (narrow subset) also populated.
+        let nb = v["non_blocking_follow_ups"].as_array().unwrap();
+        assert_eq!(nb.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn blocking_follow_up_populates_follow_up_evidence_even_though_non_blocking_subset_is_empty(
+    ) {
+        let fx = fixture().await;
+        let mut o = injected(StageStatus::Success, None);
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::Blocking,
+            title: "ship #99 first".into(),
+            body: "Required.\nDepends-on: #99".into(),
+            labels: vec!["dep".into()],
+            blocks_current_job: true,
+        });
+        let runner = FakeStageRunner::new(o);
+        let g = run(&fx, &runner).await;
+        assert_eq!(
+            g,
+            GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved)
+        );
+        let v = workpad_json(&fx).await;
+        // #87: blocking follow-up IS carried forward in follow_up_evidence.
+        let evid = v["follow_up_evidence"].as_array().unwrap();
+        assert_eq!(evid.len(), 1, "blocking follow-up captured for #87");
+        assert_eq!(evid[0]["kind"], "blocking");
+        assert_eq!(evid[0]["title"], "ship #99 first");
+        assert_eq!(evid[0]["body"], "Required.\nDepends-on: #99");
+        assert_eq!(evid[0]["depends_on"], serde_json::json!(["#99"]));
+        // #86 non_blocking_follow_ups stays empty (the field's contract
+        // is the non-blocking subset, and there are none here).
+        assert!(v.get("non_blocking_follow_ups").is_none(), "skip-if-empty");
+    }
+
+    // (gemini G2 — preservation triple-read collapse) Regression pin:
+    // a write_workpad call with all THREE preservation args = None
+    // PRESERVES every carry-forward from the prior Workpad in a SINGLE
+    // store.find read (the collapse). Drives the contract end-to-end:
+    // 1) Plan stage writes a Workpad with follow_up_evidence (Some) +
+    //    non_blocking_follow_ups (Some) + created_follow_ups (None →
+    //    preserved-empty since no prior). 2) Simulate an Execute write
+    //    (None, None, None — the lifecycle pattern). 3) Assert all
+    //    three carry-forward fields preserved from step 1.
+    #[tokio::test]
+    async fn gemini_g2_triple_preservation_collapse_preserves_all_carry_forwards() {
+        let fx = fixture().await;
+        let mut o = injected(StageStatus::Success, None);
+        o.follow_up_requests.push(crate::stage::FollowUpRequest {
+            kind: crate::stage::FollowUpKind::NonBlocking,
+            title: "nb".into(),
+            body: "body\nDepends-on: #42".into(),
+            labels: vec!["tech-debt".into()],
+            blocks_current_job: false,
+        });
+        let runner = FakeStageRunner::new(o);
+        let g = run(&fx, &runner).await;
+        assert_eq!(g, GateOutcome::Proceed);
+        // After Plan: both follow_up_evidence + non_blocking_follow_ups
+        // are populated with the 1 NonBlocking entry.
+        let before = workpad_json(&fx).await;
+        assert_eq!(before["follow_up_evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            before["non_blocking_follow_ups"].as_array().unwrap().len(),
+            1
+        );
+        // Simulate the Execute lifecycle write — all three None.
+        let row = fx.state.find_job_by_issue(46).await.unwrap().unwrap();
+        super::write_workpad(
+            &fx.store,
+            &row,
+            WorkpadState::Executing,
+            "execute",
+            None,
+            None, // preserve non_blocking
+            None, // preserve follow_up_evidence
+            None, // preserve created_follow_ups
+        )
+        .await
+        .expect("preservation collapse path");
+        let after = workpad_json(&fx).await;
+        assert_eq!(after["state"], "executing", "state transitioned");
+        // All three carry-forwards preserved.
+        assert_eq!(
+            after["follow_up_evidence"].as_array().unwrap().len(),
+            1,
+            "follow_up_evidence preserved: {after}"
+        );
+        assert_eq!(
+            after["non_blocking_follow_ups"].as_array().unwrap().len(),
+            1,
+            "non_blocking_follow_ups preserved: {after}"
+        );
+        // created_follow_ups was empty before; empty + skip_if_empty
+        // means the key stays omitted after preservation.
+        assert!(
+            after.get("created_follow_ups").is_none(),
+            "empty created_follow_ups stays omitted: {after}"
         );
     }
 }

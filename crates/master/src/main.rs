@@ -205,6 +205,16 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Issue #87: read the parent Workpad's follow_up_evidence and create
+    /// linked GitHub follow-up issues for any not already in created_follow_ups.
+    /// Idempotent by source-index alignment; writes back the Workpad
+    /// after each successful create (partial-batch durability).
+    CreateFollowUpIssues {
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Sync the operator-owned account inventory (config desired state)
     /// into the durable account snapshot (Phase 2b #59). Idempotent.
     SyncAccounts,
@@ -409,6 +419,10 @@ fn main() -> ExitCode {
             issue_number,
             repo_path,
         }) => run_open_pr_issue(&cli.config, issue_number, &repo_path),
+        Some(Commands::CreateFollowUpIssues {
+            issue_number,
+            repo_path,
+        }) => run_create_follow_up_issues_cli(issue_number, &repo_path),
         Some(Commands::SyncAccounts) => run_sync_accounts(&cli.config),
         Some(Commands::CooldownClear { account }) => run_cooldown_clear(&cli.config, &account),
         Some(Commands::SelectAccount { issue, stage }) => {
@@ -1930,6 +1944,68 @@ fn run_claim_issue(
                 let _ = writeln!(
                     io::stderr(),
                     "error: claim-issue infrastructure failure: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+/// Issue #87: read the parent Workpad's `follow_up_evidence` and create
+/// linked GitHub follow-up issues for any entries not already in
+/// `created_follow_ups`. Idempotent by source-index; writes back the
+/// Workpad after each successful create (partial-batch durability).
+/// The orchestrator + creator + workpad-store are all built before the
+/// runtime — `gh` is shelled synchronously up-front so no blocking
+/// subprocess sits on the current-thread runtime, matching the
+/// `run_claim_issue` / `run_plan_issue` idiom.
+fn run_create_follow_up_issues_cli(issue_number: u64, repo_path: &std::path::Path) -> ExitCode {
+    init_tracing();
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    let creator =
+        match overmind::follow_up_issue_creation::GhFollowUpIssueCreator::from_repo_path(repo_path)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: resolving GitHub repo for follow-up creator: {e:#}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        match overmind::follow_up_issue_creation::run_create_follow_up_issues(
+            issue_number,
+            &creator,
+            &store,
+        )
+        .await
+        {
+            Ok(()) => {
+                println!("create-follow-up-issues: ok issue={issue_number}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "create-follow-up-issues failed for issue {issue_number}: {e:#}"
                 );
                 ExitCode::from(1)
             }

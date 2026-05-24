@@ -265,3 +265,38 @@ fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
         "term body must cross-reference pr_lifecycle (D-IMP6 cross-link)"
     );
 }
+
+#[test]
+fn context_defines_follow_up_issue_creation_after_follow_up_request_validation() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let fic = s
+        .find("**Follow-up Issue Creation**:")
+        .expect("CONTEXT.md must define 'Follow-up Issue Creation'");
+    let prior = s
+        .find("**Follow-up Request Validation**:")
+        .expect("CONTEXT.md must define 'Follow-up Request Validation'");
+    assert!(
+        fic > prior,
+        "'Follow-up Issue Creation' must appear AFTER 'Follow-up Request Validation'"
+    );
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        fic < ddg,
+        "'Follow-up Issue Creation' must appear BEFORE 'Duplicate-Dispatch Guard' (fic={fic}, ddg={ddg})"
+    );
+    let term_section = &s[fic..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("term must include `_Avoid_:` clause");
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid_offset})"
+    );
+    let body = &term_section[..avoid_offset];
+    assert!(body.contains("FollowUpIssueCreator"));
+    assert!(body.contains("created_follow_ups"));
+    assert!(body.contains("gh issue create"));
+    assert!(body.contains("source_index"));
+}

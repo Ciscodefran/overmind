@@ -994,6 +994,8 @@ mod reconcile_guard_tests {
             last_heartbeat_at: None,
             blocked: None,
             non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![],
+            created_follow_ups: vec![],
         }
     }
 
@@ -1160,6 +1162,8 @@ mod reconcile_guard_tests {
                 last_heartbeat_at: None,
                 blocked: None,
                 non_blocking_follow_ups: vec![],
+                follow_up_evidence: vec![],
+                created_follow_ups: vec![],
             }),
         )
         .await

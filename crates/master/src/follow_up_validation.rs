@@ -123,6 +123,30 @@ pub struct NonBlockingFollowUpEvidence {
     pub depends_on: Vec<String>,
 }
 
+/// (#87) Richer carry-forward record for ONE validated follow-up
+/// request — captures the `kind` discriminant AND the original body
+/// text (the existing [`NonBlockingFollowUpEvidence`] dropped both for
+/// #86's narrower scope). The master's follow-up-issue creator
+/// ([`crate::follow_up_issue_creation`]) consumes this from durable
+/// Workpad state to render the created GitHub issue title/body/labels
+/// and select the kind-driven dependency rendering.
+///
+/// `serde(deny_unknown_fields)` ensures forward-compat parsing fails
+/// loud on stray keys. The struct mirrors the locked
+/// [`crate::stage::FollowUpRequest`] shape except for the dropped
+/// invalid-source data (every entry is post-validation, so every field
+/// is canonical).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUpEvidence {
+    pub kind: crate::stage::FollowUpKind,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub blocks_current_job: bool,
+}
+
 /// Reject a title that is empty or whitespace-only after trimming.
 /// The original `title` string is preserved on success — the trim is
 /// used only for the emptiness check.
@@ -199,6 +223,38 @@ pub fn validate_all_follow_up_requests(
         if r.kind == FollowUpKind::NonBlocking && !r.blocks_current_job {
             out.push(validated);
         }
+    }
+    Ok(out)
+}
+
+/// (#87) Like [`validate_all_follow_up_requests`] but returns the
+/// richer [`FollowUpEvidence`] view for EVERY entry (both blocking and
+/// non-blocking). Same first-match-wins precedence per entry; same
+/// `Err((index, FollowUpRejection))` short-circuit. The Plan Gate
+/// (`run_plan_stage`) calls BOTH this and the original helper in
+/// parallel — the original drives the #86 narrower `non_blocking_
+/// follow_ups` carry-forward; this drives the #87 richer
+/// `follow_up_evidence` carry-forward.
+///
+/// Implementation (LOCKED, D-CR1): reuses the
+/// [`NonBlockingFollowUpEvidence`] returned by
+/// [`validate_follow_up_request`] for its already-validated `title`,
+/// `labels`, and `depends_on` — no double-extraction of the dependency
+/// hints, no drift risk between the two views.
+pub fn validate_all_follow_up_requests_with_kind(
+    reqs: &[FollowUpRequest],
+) -> Result<Vec<FollowUpEvidence>, (usize, FollowUpRejection)> {
+    let mut out: Vec<FollowUpEvidence> = Vec::new();
+    for (i, r) in reqs.iter().enumerate() {
+        let evidence = validate_follow_up_request(r).map_err(|e| (i, e))?;
+        out.push(FollowUpEvidence {
+            kind: r.kind,
+            title: evidence.title,
+            body: r.body.clone(),
+            labels: evidence.labels,
+            depends_on: evidence.depends_on,
+            blocks_current_job: r.blocks_current_job,
+        });
     }
     Ok(out)
 }
@@ -608,6 +664,77 @@ mod tests {
         assert_eq!(
             validate_all_follow_up_requests(&bad),
             Err((1, FollowUpRejection::EmptyTitle))
+        );
+    }
+
+    #[test]
+    fn follow_up_evidence_round_trips_through_json() {
+        let e = FollowUpEvidence {
+            kind: FollowUpKind::Blocking,
+            title: "ship #99".into(),
+            body: "Required dependency.\nDepends-on: #99".into(),
+            labels: vec!["dependency".into()],
+            depends_on: vec!["#99".into()],
+            blocks_current_job: true,
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        let back: FollowUpEvidence = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, e);
+
+        // deny_unknown_fields rejects extra keys.
+        let bad = r#"{"kind":"blocking","title":"x","body":"y","labels":[],"depends_on":[],"blocks_current_job":false,"sneaky":1}"#;
+        let err = serde_json::from_str::<FollowUpEvidence>(bad).expect_err("extra");
+        assert!(err.to_string().contains("sneaky"));
+    }
+
+    #[test]
+    fn validate_all_follow_up_requests_with_kind_returns_both_kinds_in_source_order() {
+        let reqs = vec![
+            req(
+                FollowUpKind::NonBlocking,
+                "nb1",
+                "body1\nDepends-on: #1",
+                vec![],
+                false,
+            ),
+            req(FollowUpKind::Blocking, "b1", "body2", vec!["dep"], true),
+            req(FollowUpKind::NonBlocking, "nb2", "body3", vec!["nb"], false),
+        ];
+        let v = validate_all_follow_up_requests_with_kind(&reqs).expect("ok");
+        assert_eq!(v.len(), 3, "every kind carries forward");
+        assert_eq!(v[0].kind, FollowUpKind::NonBlocking);
+        assert_eq!(v[0].title, "nb1");
+        assert_eq!(v[0].body, "body1\nDepends-on: #1");
+        assert_eq!(v[0].depends_on, vec!["#1"]);
+        assert_eq!(v[1].kind, FollowUpKind::Blocking);
+        assert!(v[1].blocks_current_job);
+        assert_eq!(v[1].labels, vec!["dep"]);
+        assert_eq!(v[2].kind, FollowUpKind::NonBlocking);
+
+        // First rejection short-circuits and returns (index, kind).
+        let bad = vec![
+            req(FollowUpKind::Blocking, "ok", "body", vec![], true),
+            req(FollowUpKind::NonBlocking, "", "body", vec![], false),
+        ];
+        assert_eq!(
+            validate_all_follow_up_requests_with_kind(&bad),
+            Err((1, FollowUpRejection::EmptyTitle))
+        );
+    }
+
+    #[test]
+    fn validate_all_with_kind_runs_same_first_match_wins_precedence_per_entry() {
+        // Title → body → labels → dep hints, per request.
+        let r = req(
+            FollowUpKind::Blocking,
+            "  ",         // empty title
+            "fine body",  // OK
+            vec!["-bad"], // would be unsafe_label
+            true,
+        );
+        assert_eq!(
+            validate_all_follow_up_requests_with_kind(std::slice::from_ref(&r)),
+            Err((0, FollowUpRejection::EmptyTitle))
         );
     }
 }

@@ -276,6 +276,29 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
             ));
         }
     }
+    // (#90) Held follow-up entries, rendered BELOW the (#87) Created
+    // section (or below the canonical JSON block when none were
+    // created). Purely cosmetic — the JSON block's `held_follow_ups`
+    // Vec IS the machine source of truth. Section omitted when no
+    // entries were held. The `similar to #NNN` reference makes the
+    // operator-attention semantic explicit: "compare this held entry
+    // against that already-created issue and decide." Falls back to
+    // `(unknown)` if the similar index is out of range, so the section
+    // is never mis-formatted.
+    if !c.held_follow_ups.is_empty() {
+        body.push_str("\n## Held Follow-Ups\n");
+        for h in &c.held_follow_ups {
+            let similar = c
+                .created_follow_ups
+                .get(h.similar_to_created_index)
+                .map(|cr| format!("#{}", cr.issue_number))
+                .unwrap_or_else(|| "(unknown)".to_string());
+            body.push_str(&format!(
+                "- (similar to {similar}) — {} (content_key: {})\n",
+                h.title_normalized, h.content_key
+            ));
+        }
+    }
     body
 }
 
@@ -1112,5 +1135,64 @@ mod workpad_tests {
         assert!(c.held_follow_ups.is_empty());
         let s = serde_json::to_string(&c).unwrap();
         assert!(!s.contains("held_follow_ups"));
+    }
+
+    #[test]
+    fn workpad_body_renders_held_follow_ups_section_when_populated() {
+        // (#90) The `## Held Follow-Ups` section appears below the
+        // (#87) `## Created Follow-Ups` section when the dedup
+        // classifier held one or more evidence entries for operator
+        // attention. Each line names the similar `#NNN` issue plus the
+        // held entry's normalized title and content_key, so the
+        // operator can compare and decide.
+        let mut c = claim();
+        c.created_follow_ups = vec![crate::follow_up_issue_creation::CreatedFollowUp {
+            source_index: 0,
+            issue_number: 200,
+            issue_url: "https://github.com/Ciscodefran/overmind/issues/200".into(),
+            kind: crate::stage::FollowUpKind::NonBlocking,
+            created_at: "2026-05-25T00:00:00Z".into(),
+            content_key: "0123456789abcdef".into(),
+            title_normalized: "clean up later".into(),
+        }];
+        c.follow_up_evidence = vec![crate::follow_up_validation::FollowUpEvidence {
+            kind: crate::stage::FollowUpKind::NonBlocking,
+            title: "Clean up later".into(),
+            body: "body".into(),
+            labels: vec![],
+            depends_on: vec![],
+            blocks_current_job: false,
+        }];
+        c.held_follow_ups = vec![crate::follow_up_issue_creation::HeldFollowUp {
+            source_index: 1,
+            similar_to_created_index: 0,
+            content_key: "fedcba9876543210".into(),
+            title_normalized: "clean up later".into(),
+            held_at: "2026-05-25T00:00:01.000Z".into(),
+        }];
+        let body = render_workpad_body(&c);
+        assert!(
+            body.contains("## Held Follow-Ups"),
+            "section heading present: {body}"
+        );
+        assert!(
+            body.contains("- (similar to #200) — clean up later (content_key: fedcba9876543210)"),
+            "held entry line present with similar #, normalized title and content_key: {body}"
+        );
+        // The (#87) Created section still renders too.
+        assert!(body.contains("## Created Follow-Ups"));
+    }
+
+    #[test]
+    fn workpad_body_omits_held_follow_ups_section_when_empty() {
+        // (#90) No `## Held Follow-Ups` header when the Vec is empty
+        // — byte-stable with merged-#87 Workpad bodies.
+        let c = claim();
+        assert!(c.held_follow_ups.is_empty());
+        let body = render_workpad_body(&c);
+        assert!(
+            !body.contains("## Held Follow-Ups"),
+            "no held section when empty: {body}"
+        );
     }
 }

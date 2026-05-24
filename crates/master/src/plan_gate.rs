@@ -643,9 +643,7 @@ pub async fn run_plan_stage(
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
         if outcome == GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest) {
-            if let Err((idx, rej)) = crate::follow_up_validation::validate_all_follow_up_requests(
-                &output.follow_up_requests,
-            ) {
+            if let Err((idx, rej)) = validate_all_follow_up_requests(&output.follow_up_requests) {
                 offending = format!(
                     "follow_up_requests[{idx}] invalid ({}): {offending}",
                     rej.as_str()
@@ -2714,6 +2712,13 @@ mod gate_tests {
         // Failed(InvalidFollowUpRequest). With the validator scoped to
         // gate_plan only, gate_execute returns Proceed.
         assert_eq!(gate_execute(&o), GateOutcome::Proceed);
+        // Same payload re-pointed at the Verify stage must also Proceed —
+        // the test name promises BOTH gates, and `gate_verify` shares the
+        // unchanged `gate_stage` body via the same wrapper-only pattern
+        // as `gate_execute`. (code-quality review item 4.)
+        let mut v = o.clone();
+        v.stage = StageId::Verify;
+        assert_eq!(gate_verify(&v), GateOutcome::Proceed);
     }
 
     #[test]

@@ -439,6 +439,7 @@ async fn write_pr_workpad(
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
         held_follow_ups: vec![],
+        dry_run_audit: None,
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));

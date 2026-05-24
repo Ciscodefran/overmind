@@ -136,6 +136,7 @@ fn wpclaim(issue: u64, state: WorkpadState) -> WorkpadClaim {
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
         held_follow_ups: vec![],
+        dry_run_audit: None,
     }
 }
 

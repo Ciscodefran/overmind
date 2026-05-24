@@ -111,6 +111,15 @@ pub struct WorkpadClaim {
     /// skip-if-empty for byte-stable older bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_follow_ups: Vec<crate::follow_up_issue_creation::HeldFollowUp>,
+    /// (#89) The most-recent Auto-merge Dry-Run audit record (see
+    /// `auto_merge_dry_run::DryRunAudit`) — written by the master's
+    /// `dry-run-merge` CLI verb (Task 4). Observation-only: the
+    /// presence of an `Eligible` audit here NEVER triggers a merge;
+    /// Phase 2 remains maintainer-owned. Default `None` +
+    /// skip-if-none keeps merged-#71-#77/#88 Workpad bodies
+    /// byte-stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_audit: Option<crate::auto_merge_dry_run::DryRunAudit>,
 }
 
 fn ser_state<S: serde::Serializer>(s: &WorkpadState, ser: S) -> Result<S::Ok, S::Error> {
@@ -575,6 +584,7 @@ mod workpad_tests {
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         }
     }
 

@@ -88,6 +88,14 @@ pub struct PrBodyInputs<'a> {
     pub representative_path: String,
     /// `now()` (RFC3339) so time-to-PR = created_at → now is pure.
     pub now_rfc3339: String,
+    /// (#88) Merge-readiness evidence — computed by
+    /// `merge_readiness_evidence::build_merge_readiness_evidence` from
+    /// the same JobRow + Stage Outputs already pre-read above. Drives
+    /// the trailing bullets + fenced JSON block in the "## Overmind
+    /// Evidence" section. Required-on-construction (D10); tests use
+    /// `MergeReadinessEvidence::for_test()` for fixtures that don't
+    /// care.
+    pub merge_readiness: crate::merge_readiness_evidence::MergeReadinessEvidence,
 }
 
 /// Classify a slice of `FollowUpRequest`s: `true` if ANY is blocking
@@ -301,6 +309,18 @@ pub fn compose_pr_body(i: &PrBodyInputs) -> String {
             .branch_name
             .clone()
             .unwrap_or_else(|| format!("overmind/issue-{}", i.issue.number))
+    );
+
+    // (#88) Merge-readiness evidence — bullets + fenced JSON block,
+    // appended INSIDE the existing "## Overmind Evidence" section so
+    // the frozen 8-section structure is preserved (D1).
+    for line in crate::merge_readiness_evidence::render_merge_readiness_lines(&i.merge_readiness) {
+        let _ = writeln!(b, "{line}");
+    }
+    let _ = writeln!(
+        b,
+        "{}",
+        crate::merge_readiness_evidence::render_merge_readiness_json(&i.merge_readiness)
     );
 
     b
@@ -725,6 +745,16 @@ pub async fn open_pr(
                 .map(|l| l.to_string())
         })
         .unwrap_or_else(|| format!("Issue {issue_number}"));
+    // (#88) Merge-readiness evidence — computed from the same JobRow
+    // + Stage Outputs we already pre-read. Pure, no extra I/O. Drives
+    // the trailing bullets + fenced JSON block in the existing
+    // "## Overmind Evidence" section.
+    let merge_readiness = crate::merge_readiness_evidence::build_merge_readiness_evidence(
+        &job,
+        plan.as_ref(),
+        execute.as_ref(),
+        verify.as_ref(),
+    );
     let body = compose_pr_body(&PrBodyInputs {
         issue: IssueMeta {
             number: issue_number,
@@ -741,6 +771,7 @@ pub async fn open_pr(
         reason_code: "none".to_string(),
         representative_path,
         now_rfc3339: now(),
+        merge_readiness,
     });
     let body_file = tempfile::Builder::new()
         .prefix("overmind-pr-body-")
@@ -897,6 +928,7 @@ mod pr_lifecycle_tests {
             reason_code: "none".into(),
             representative_path: "OVERMIND_E2E=1 bash scripts/test/slice50_e2e.sh".into(),
             now_rfc3339: "2026-05-17T00:12:30Z".into(),
+            merge_readiness: crate::merge_readiness_evidence::MergeReadinessEvidence::for_test(),
         }
     }
 

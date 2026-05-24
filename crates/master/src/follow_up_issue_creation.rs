@@ -47,3 +47,385 @@ pub struct CreatedFollowUp {
     /// crate's timestamp idiom.
     pub created_at: String,
 }
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+
+/// (#87) The result of one successful follow-up issue creation. The
+/// orchestrator threads this into the parent Workpad's
+/// `created_follow_ups: Vec<CreatedFollowUp>` field (after composing
+/// the source_index).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedFollowUpResult {
+    pub issue_number: u64,
+    pub issue_url: String,
+    pub kind: crate::stage::FollowUpKind,
+}
+
+/// (#87) The provider-agnostic seam for creating a follow-up GitHub
+/// issue from a validated [`FollowUpEvidence`]. Production:
+/// [`GhFollowUpIssueCreator`] shells `gh issue create`. Tests:
+/// [`FakeFollowUpIssueCreator`] is in-memory.
+///
+/// [`FollowUpEvidence`]: crate::follow_up_validation::FollowUpEvidence
+#[async_trait]
+pub trait FollowUpIssueCreator: Send + Sync {
+    /// Create a new GitHub issue from `evidence` linked to
+    /// `parent_issue`. Returns the new issue's number + URL. Errors
+    /// only on genuine infra failure (gh down, auth missing, network
+    /// timeout); a 4xx from gh is propagated as Err.
+    async fn create_issue(
+        &self,
+        parent_issue: u64,
+        evidence: &crate::follow_up_validation::FollowUpEvidence,
+    ) -> Result<CreatedFollowUpResult>;
+}
+
+/// (#87) Production creator: shells `gh issue create` against the
+/// repo the master is operating in. The repo slug is resolved once
+/// via `gh repo view` in [`Self::from_repo_path`] (mirroring
+/// `workpad::GhWorkpadStore::from_repo_path`) and stored on the
+/// struct; every subsequent `gh issue create` call passes
+/// `--repo <slug>` explicitly so the binary is robust against the CLI
+/// being invoked from any working directory.
+pub struct GhFollowUpIssueCreator {
+    repo: String,
+}
+
+impl GhFollowUpIssueCreator {
+    /// Resolve the repo slug once from `gh repo view` and store it.
+    /// `current_dir` is set during the slug-resolution step ONLY;
+    /// later `gh issue create` calls rely on the explicit `--repo`
+    /// flag.
+    pub fn from_repo_path(repo_path: &std::path::Path) -> Result<Self> {
+        let out = std::process::Command::new("gh")
+            .args([
+                "repo",
+                "view",
+                "--json",
+                "nameWithOwner",
+                "-q",
+                ".nameWithOwner",
+            ])
+            .current_dir(repo_path)
+            .output()
+            .context("running `gh repo view` (is gh installed and authenticated?)")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "`gh repo view` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let repo = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if repo.is_empty() {
+            anyhow::bail!("`gh repo view` returned an empty repo slug");
+        }
+        Ok(Self { repo })
+    }
+
+    /// Construct directly from a known slug (test/CLI convenience).
+    pub fn for_repo(repo: impl Into<String>) -> Self {
+        Self { repo: repo.into() }
+    }
+}
+
+#[async_trait]
+impl FollowUpIssueCreator for GhFollowUpIssueCreator {
+    async fn create_issue(
+        &self,
+        parent_issue: u64,
+        evidence: &crate::follow_up_validation::FollowUpEvidence,
+    ) -> Result<CreatedFollowUpResult> {
+        let repo = self.repo.clone();
+        let kind = evidence.kind;
+        let title = render_issue_title(evidence);
+        let body = render_issue_body(parent_issue, evidence);
+        let labels = evidence.labels.clone();
+        // Mirrors the pr_lifecycle::gh pr create pattern (spawn_blocking + --body-file + stdout URL parse).
+        tokio::task::spawn_blocking(move || -> Result<CreatedFollowUpResult> {
+            use std::io::Write as _;
+            // D-IMP10: embed the body via `--body-file <tmp>` (matches
+            // the `workpad::GhWorkpadStore::write_body_tmp` precedent).
+            // The tempfile lives until end-of-scope (after gh exits)
+            // so the path is valid through the exec.
+            let mut tmp = tempfile::NamedTempFile::new().context("follow-up body tempfile")?;
+            tmp.write_all(body.as_bytes())
+                .context("write follow-up body")?;
+            tmp.flush().context("flush follow-up body")?;
+            let mut args: Vec<String> = vec![
+                "issue".into(),
+                "create".into(),
+                "--repo".into(),
+                repo.clone(),
+                "--title".into(),
+                title,
+                "--body-file".into(),
+                tmp.path().display().to_string(),
+            ];
+            for lbl in &labels {
+                args.push("--label".into());
+                args.push(lbl.clone());
+            }
+            let out = std::process::Command::new("gh")
+                .args(&args)
+                .output()
+                .with_context(|| format!("spawning gh issue create on {repo}"))?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "gh issue create failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            // gh issue create prints the new issue URL to stdout on
+            // success; the trailing /N is the new issue number.
+            let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let issue_number: u64 = url
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .with_context(|| format!("could not parse issue number from gh stdout: {url}"))?;
+            // tmp drops here (after gh exits) — the file is unlinked cleanly.
+            Ok(CreatedFollowUpResult {
+                issue_number,
+                issue_url: url,
+                kind,
+            })
+        })
+        .await
+        .context("spawn_blocking gh issue create")?
+    }
+}
+
+/// (#87) Pure: render the title for the created GitHub follow-up
+/// issue. Prefixed with "Follow-up: " so operators can filter on it.
+pub fn render_issue_title(evidence: &crate::follow_up_validation::FollowUpEvidence) -> String {
+    format!("Follow-up: {}", evidence.title)
+}
+
+/// (#87) Pure: render the body for the created GitHub follow-up
+/// issue. Sections in this fixed order: `## Parent`, `## What to
+/// build`, `## Acceptance criteria`, `## Blocked by` (last is omitted
+/// when `depends_on` is empty). The "What to build" section carries
+/// the original `body` verbatim (D-IMP9: markdown fences or section
+/// headers in the agent's body propagate to the issue; the #86
+/// validation contract is the only sanitization). The "Acceptance
+/// criteria" section extracts `- [ ]` / `- [x]` checklist items from
+/// the body, or emits a placeholder when none are present.
+pub fn render_issue_body(
+    parent_issue: u64,
+    evidence: &crate::follow_up_validation::FollowUpEvidence,
+) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("## Parent\n- #{parent_issue}\n\n"));
+    s.push_str(&format!("## What to build\n{}\n\n", evidence.body));
+    s.push_str("## Acceptance criteria\n");
+    let ac = extract_acceptance_criteria(&evidence.body);
+    if ac.is_empty() {
+        s.push_str("- [ ] Define acceptance criteria for this follow-up.\n");
+    } else {
+        for line in ac {
+            s.push_str(&line);
+            s.push('\n');
+        }
+    }
+    if !evidence.depends_on.is_empty() {
+        s.push_str("\n## Blocked by\n");
+        for dep in &evidence.depends_on {
+            s.push_str(&format!("- {}\n", dep));
+        }
+    }
+    s
+}
+
+/// (#87) Pure: extract markdown checklist items from the source body.
+/// Accepts SIX prefixes — `- [ ]`, `- [x]`, `- [X]`, `* [ ]`,
+/// `* [x]`, `* [X]` — to match the diverse checklist styles agents
+/// emit (uppercase `X` for completed items + asterisk bullets are
+/// both common). Returns lines verbatim (with original leading
+/// whitespace and checkbox text). Used by [`render_issue_body`] to
+/// pass AC bullets through to the created issue.
+fn extract_acceptance_criteria(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        let is_checklist = trimmed.starts_with("- [ ]")
+            || trimmed.starts_with("- [x]")
+            || trimmed.starts_with("- [X]")
+            || trimmed.starts_with("* [ ]")
+            || trimmed.starts_with("* [x]")
+            || trimmed.starts_with("* [X]");
+        if is_checklist {
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub struct FakeFollowUpIssueCreator {
+    repo: String,
+    next_id: std::sync::atomic::AtomicU64,
+    issued: std::sync::Mutex<Vec<(u64, String)>>, // (parent_issue, body)
+}
+
+#[cfg(test)]
+impl FakeFollowUpIssueCreator {
+    pub fn new(repo: String) -> Self {
+        Self {
+            repo,
+            next_id: std::sync::atomic::AtomicU64::new(1000),
+            issued: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+    pub fn created_count(&self) -> usize {
+        self.issued.lock().unwrap().len()
+    }
+    pub fn body_at(&self, idx: usize) -> String {
+        self.issued.lock().unwrap()[idx].1.clone()
+    }
+}
+
+#[cfg(test)]
+#[async_trait]
+impl FollowUpIssueCreator for FakeFollowUpIssueCreator {
+    async fn create_issue(
+        &self,
+        parent_issue: u64,
+        evidence: &crate::follow_up_validation::FollowUpEvidence,
+    ) -> Result<CreatedFollowUpResult> {
+        let n = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let body = render_issue_body(parent_issue, evidence);
+        self.issued.lock().unwrap().push((parent_issue, body));
+        Ok(CreatedFollowUpResult {
+            issue_number: n,
+            issue_url: format!("https://github.com/{}/issues/{}", self.repo, n),
+            kind: evidence.kind,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::follow_up_validation::FollowUpEvidence;
+    use crate::stage::FollowUpKind;
+
+    fn evidence(kind: FollowUpKind, title: &str, body: &str) -> FollowUpEvidence {
+        FollowUpEvidence {
+            kind,
+            title: title.into(),
+            body: body.into(),
+            labels: vec!["tech-debt".into()],
+            depends_on: vec!["#42".into()],
+            blocks_current_job: kind == FollowUpKind::Blocking,
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_creator_returns_a_synthetic_issue_number_and_url_per_call() {
+        let f = FakeFollowUpIssueCreator::new("Ciscodefran/overmind".into());
+        let e = evidence(
+            FollowUpKind::NonBlocking,
+            "clean up later",
+            "Free-form body",
+        );
+        let r = f.create_issue(86, &e).await.expect("ok");
+        // Synthetic but deterministic: the fake assigns issue numbers
+        // sequentially starting at 1000.
+        assert_eq!(r.issue_number, 1000);
+        assert_eq!(
+            r.issue_url,
+            "https://github.com/Ciscodefran/overmind/issues/1000"
+        );
+        assert_eq!(r.kind, FollowUpKind::NonBlocking);
+        // A second call increments.
+        let r2 = f
+            .create_issue(86, &evidence(FollowUpKind::Blocking, "blocker", "b"))
+            .await
+            .expect("ok");
+        assert_eq!(r2.issue_number, 1001);
+        assert_eq!(r2.kind, FollowUpKind::Blocking);
+        // The fake records the per-issue body so tests can assert on it.
+        assert_eq!(f.created_count(), 2);
+        let body0 = f.body_at(0);
+        assert!(body0.contains("## Parent"));
+        assert!(body0.contains("## What to build"));
+        assert!(body0.contains("Free-form body"));
+    }
+
+    #[test]
+    fn render_issue_title_prefixes_with_follow_up() {
+        let e = evidence(FollowUpKind::NonBlocking, "Migrate config", "body");
+        assert_eq!(render_issue_title(&e), "Follow-up: Migrate config");
+    }
+
+    #[test]
+    fn render_issue_body_includes_parent_what_ac_blocked_by_when_dep_present() {
+        let e = FollowUpEvidence {
+            kind: FollowUpKind::Blocking,
+            title: "x".into(),
+            body: "Body text.\n\n- [ ] First AC\n- [x] Done AC\n".into(),
+            labels: vec![],
+            depends_on: vec!["#42".into(), "owner/repo#7".into()],
+            blocks_current_job: true,
+        };
+        let s = render_issue_body(86, &e);
+        assert!(s.contains("## Parent\n- #86"));
+        assert!(s.contains("## What to build\nBody text."));
+        assert!(s.contains("## Acceptance criteria\n- [ ] First AC\n- [x] Done AC\n"));
+        assert!(s.contains("## Blocked by\n- #42\n- owner/repo#7\n"));
+    }
+
+    #[test]
+    fn render_issue_body_omits_blocked_by_when_dep_empty() {
+        let e = FollowUpEvidence {
+            kind: FollowUpKind::NonBlocking,
+            title: "x".into(),
+            body: "body".into(),
+            labels: vec![],
+            depends_on: vec![],
+            blocks_current_job: false,
+        };
+        let s = render_issue_body(86, &e);
+        assert!(!s.contains("## Blocked by"));
+    }
+
+    #[test]
+    fn render_issue_body_emits_placeholder_ac_when_no_checklist_in_body() {
+        let e = FollowUpEvidence {
+            kind: FollowUpKind::NonBlocking,
+            title: "x".into(),
+            body: "Just freeform prose with no checkboxes.".into(),
+            labels: vec![],
+            depends_on: vec![],
+            blocks_current_job: false,
+        };
+        let s = render_issue_body(86, &e);
+        assert!(s.contains("- [ ] Define acceptance criteria for this follow-up."));
+    }
+
+    #[test]
+    fn extract_acceptance_criteria_returns_only_checklist_lines() {
+        let body = "prose\n- [ ] one\nmiddle\n- [x] two\nend";
+        let ac = extract_acceptance_criteria(body);
+        assert_eq!(ac, vec!["- [ ] one".to_string(), "- [x] two".to_string()]);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn extract_acceptance_criteria_accepts_uppercase_X_and_asterisk_bullets() {
+        let body = "prose\n- [X] caps\n* [ ] star\n* [x] star-done\n* [X] STAR CAPS";
+        let ac = extract_acceptance_criteria(body);
+        assert_eq!(
+            ac,
+            vec![
+                "- [X] caps".to_string(),
+                "* [ ] star".to_string(),
+                "* [x] star-done".to_string(),
+                "* [X] STAR CAPS".to_string(),
+            ]
+        );
+    }
+}

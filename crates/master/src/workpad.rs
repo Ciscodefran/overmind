@@ -89,6 +89,21 @@ pub struct WorkpadClaim {
     /// + skip-if-empty keeps merged-#71-#77 Workpad bodies byte-stable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_blocking_follow_ups: Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>,
+    /// (#87) Richer carry-forward for both blocking and non-blocking
+    /// follow-up requests parsed off the Plan stage output. Populated
+    /// by `run_plan_stage` in parallel with `non_blocking_follow_ups`
+    /// (#86 backward-compat). Read by the follow-up-issue creator
+    /// (#87 CLI verb `create-follow-up-issues`) to render and
+    /// `gh issue create` the child GitHub issues. Empty + skip-if-empty
+    /// keeps merged-#86 Workpad bodies byte-stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_up_evidence: Vec<crate::follow_up_validation::FollowUpEvidence>,
+    /// (#87) The master's record of follow-up GitHub issues already
+    /// created from this Workpad's `follow_up_evidence`. The orchestrator
+    /// uses `source_index` alignment to skip already-created entries
+    /// on re-run (source-index idempotency). Empty + skip-if-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_follow_ups: Vec<crate::follow_up_issue_creation::CreatedFollowUp>,
 }
 
 fn ser_state<S: serde::Serializer>(s: &WorkpadState, ser: S) -> Result<S::Ok, S::Error> {
@@ -497,6 +512,8 @@ mod workpad_tests {
             last_heartbeat_at: None,
             blocked: None,
             non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![],
+            created_follow_ups: vec![],
         }
     }
 
@@ -933,5 +950,45 @@ mod workpad_tests {
         // And the canonical JSON block parses round-trip without the key.
         let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
         assert!(back.non_blocking_follow_ups.is_empty());
+    }
+
+    #[test]
+    fn workpad_claim_round_trips_with_follow_up_evidence_and_created_follow_ups_fields() {
+        let mut c = claim();
+        c.follow_up_evidence = vec![crate::follow_up_validation::FollowUpEvidence {
+            kind: crate::stage::FollowUpKind::Blocking,
+            title: "ship #99".into(),
+            body: "Body.\nDepends-on: #99".into(),
+            labels: vec!["dep".into()],
+            depends_on: vec!["#99".into()],
+            blocks_current_job: true,
+        }];
+        c.created_follow_ups = vec![crate::follow_up_issue_creation::CreatedFollowUp {
+            source_index: 0,
+            issue_number: 100,
+            issue_url: "https://github.com/owner/repo/issues/100".into(),
+            kind: crate::stage::FollowUpKind::Blocking,
+            created_at: "2026-05-25T00:00:00Z".into(),
+        }];
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(s.contains("follow_up_evidence"));
+        assert!(s.contains("created_follow_ups"));
+        let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.follow_up_evidence.len(), 1);
+        assert_eq!(back.follow_up_evidence[0].title, "ship #99");
+        assert_eq!(back.created_follow_ups.len(), 1);
+        assert_eq!(back.created_follow_ups[0].issue_number, 100);
+    }
+
+    #[test]
+    fn workpad_claim_empty_follow_up_evidence_and_created_follow_ups_are_omitted_on_serialize() {
+        // skip_serializing_if = "Vec::is_empty" — byte-stable with
+        // merged #86 Workpad bodies (which carry neither field).
+        let c = claim();
+        assert!(c.follow_up_evidence.is_empty());
+        assert!(c.created_follow_ups.is_empty());
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(!s.contains("follow_up_evidence"));
+        assert!(!s.contains("created_follow_ups"));
     }
 }

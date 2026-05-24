@@ -239,7 +239,37 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
         continue_waiting_for(c.state),
         human_intervention_for(c.state),
     );
-    format!("{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n")
+    let mut body =
+        format!("{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n");
+    // (#87 D13) Created follow-up issue list, rendered BELOW the
+    // canonical JSON block. Purely cosmetic; the JSON block IS the
+    // machine source of truth. Section omitted when no issues created.
+    // Fence-safe (D4 of #51): `extract_json_block` latches the FIRST
+    // `\n```` after `\`\`\`json\n`, which is the closing fence above —
+    // this section appends AFTER that closing fence, so it cannot
+    // interfere. Title lookup is by `source_index` into
+    // `follow_up_evidence`; on missing/desync the literal
+    // `(title unavailable)` is rendered so the section is never
+    // mis-formatted.
+    if !c.created_follow_ups.is_empty() {
+        body.push_str("\n## Created Follow-Ups\n");
+        for created in &c.created_follow_ups {
+            let title = c
+                .follow_up_evidence
+                .get(created.source_index)
+                .map(|e| e.title.as_str())
+                .unwrap_or("(title unavailable)");
+            let kind = match created.kind {
+                crate::stage::FollowUpKind::Blocking => "blocking",
+                crate::stage::FollowUpKind::NonBlocking => "non_blocking",
+            };
+            body.push_str(&format!(
+                "- [{kind}] #{} — {title} ({})\n",
+                created.issue_number, created.issue_url
+            ));
+        }
+    }
+    body
 }
 
 /// Extract the contents of the first fenced ```json block (test/parsing
@@ -990,5 +1020,58 @@ mod workpad_tests {
         let s = serde_json::to_string(&c).unwrap();
         assert!(!s.contains("follow_up_evidence"));
         assert!(!s.contains("created_follow_ups"));
+    }
+
+    #[test]
+    fn workpad_body_renders_created_follow_ups_section_when_populated() {
+        let mut c = claim();
+        c.created_follow_ups = vec![
+            crate::follow_up_issue_creation::CreatedFollowUp {
+                source_index: 0,
+                issue_number: 100,
+                issue_url: "https://github.com/Ciscodefran/overmind/issues/100".into(),
+                kind: crate::stage::FollowUpKind::Blocking,
+                created_at: "2026-05-25T00:00:00Z".into(),
+            },
+            crate::follow_up_issue_creation::CreatedFollowUp {
+                source_index: 1,
+                issue_number: 101,
+                issue_url: "https://github.com/Ciscodefran/overmind/issues/101".into(),
+                kind: crate::stage::FollowUpKind::NonBlocking,
+                created_at: "2026-05-25T00:00:01Z".into(),
+            },
+        ];
+        // Populate follow_up_evidence with matching entries so the
+        // titles are renderable.
+        c.follow_up_evidence = vec![
+            crate::follow_up_validation::FollowUpEvidence {
+                kind: crate::stage::FollowUpKind::Blocking,
+                title: "ship #99 first".into(),
+                body: "body".into(),
+                labels: vec![],
+                depends_on: vec![],
+                blocks_current_job: true,
+            },
+            crate::follow_up_validation::FollowUpEvidence {
+                kind: crate::stage::FollowUpKind::NonBlocking,
+                title: "clean up later".into(),
+                body: "body".into(),
+                labels: vec![],
+                depends_on: vec![],
+                blocks_current_job: false,
+            },
+        ];
+        let body = render_workpad_body(&c);
+        assert!(body.contains("## Created Follow-Ups"));
+        assert!(body.contains("- [blocking] #100 — ship #99 first"));
+        assert!(body.contains("- [non_blocking] #101 — clean up later"));
+        assert!(body.contains("https://github.com/Ciscodefran/overmind/issues/100"));
+    }
+
+    #[test]
+    fn workpad_body_omits_created_follow_ups_section_when_empty() {
+        let c = claim();
+        let body = render_workpad_body(&c);
+        assert!(!body.contains("## Created Follow-Ups"));
     }
 }

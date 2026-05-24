@@ -215,6 +215,27 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Issue #89: run the OBSERVATION-ONLY auto-merge dry-run for the
+    /// parent issue. Reads the parent JobRow + the three Stage Outputs
+    /// already pre-written by `plan-issue`/`execute-issue`/`verify-issue`
+    /// from `<stage_output_path>/<stage>.json`, derives the
+    /// `MergeReadinessEvidence` via the pure #88 builder, evaluates the
+    /// `DryRunVerdict` via the pure #89 evaluator against
+    /// operator-supplied `PolicyInputs` (or `None` → `policy_missing`
+    /// verdict), writes a `DryRunAudit` to the parent Workpad, and
+    /// prints the rendered lines + JSON to stdout. Never calls a merge
+    /// mutation (AC5: this is a dry-run by contract).
+    DryRunMerge {
+        #[arg(value_name = "issue-number")]
+        issue_number: u64,
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+        /// Optional path to a JSON file with `PolicyInputs`. Absent →
+        /// the evaluator returns `policy_missing` (the default Phase-2
+        /// path).
+        #[arg(long, value_name = "PATH")]
+        policy_config: Option<std::path::PathBuf>,
+    },
     /// Sync the operator-owned account inventory (config desired state)
     /// into the durable account snapshot (Phase 2b #59). Idempotent.
     SyncAccounts,
@@ -423,6 +444,16 @@ fn main() -> ExitCode {
             issue_number,
             repo_path,
         }) => run_create_follow_up_issues_cli(issue_number, &repo_path),
+        Some(Commands::DryRunMerge {
+            issue_number,
+            repo_path,
+            policy_config,
+        }) => run_dry_run_merge_cli(
+            &cli.config,
+            issue_number,
+            &repo_path,
+            policy_config.as_deref(),
+        ),
         Some(Commands::SyncAccounts) => run_sync_accounts(&cli.config),
         Some(Commands::CooldownClear { account }) => run_cooldown_clear(&cli.config, &account),
         Some(Commands::SelectAccount { issue, stage }) => {
@@ -2006,6 +2037,153 @@ fn run_create_follow_up_issues_cli(issue_number: u64, repo_path: &std::path::Pat
                 let _ = writeln!(
                     io::stderr(),
                     "create-follow-up-issues failed for issue {issue_number}: {e:#}"
+                );
+                ExitCode::from(1)
+            }
+        }
+    })
+}
+
+/// (#89) Handler for `overmind dry-run-merge <issue>`. Reads the
+/// parent JobRow + the three Stage Output JSON files from
+/// `<worktree_path>/<stage_output_path>/<stage>.json`, derives the
+/// `MergeReadinessEvidence` via the #88 builder, loads
+/// `PolicyInputs` from `--policy-config` if supplied, runs the pure
+/// #89 evaluator via `run_dry_run_merge`, then prints the rendered
+/// lines and JSON block to stdout. Exit 0 on a clean evaluator pass
+/// (an observation-only verdict is NOT a non-zero exit — operators
+/// inspect the audit and decide). Exit 2 on missing preconditions
+/// or bad config (no claimed job, missing lane worktree, bad policy
+/// JSON). Exit 1 on infrastructure errors.
+fn run_dry_run_merge_cli(
+    config_path: &std::path::Path,
+    issue_number: u64,
+    repo_path: &std::path::Path,
+    policy_config: Option<&std::path::Path>,
+) -> ExitCode {
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    init_tracing();
+    let store = match overmind::workpad::GhWorkpadStore::from_repo_path(repo_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "error: resolving GitHub repo: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    // Optional PolicyInputs: absent → None → policy_missing verdict.
+    // Present-but-unreadable / present-but-invalid → operator error
+    // (exit 2). We do this BEFORE opening the DB so a misspelled flag
+    // never burns DB resources.
+    let policy: Option<overmind::auto_merge_dry_run::PolicyInputs> = match policy_config {
+        None => None,
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(t) => match serde_json::from_str::<overmind::auto_merge_dry_run::PolicyInputs>(&t) {
+                Ok(pi) => Some(pi),
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "error: --policy-config {p:?} is not valid PolicyInputs JSON: {e}"
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: reading --policy-config {p:?}: {e}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async move {
+        let state = match overmind::state::StateStore::open(&cfg.master.database_url).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: opening state DB: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        let job = match state.find_job_by_issue(issue_number as i64).await {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no claimed job; run `claim-issue {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "error: looking up claimed job: {e:#}");
+                return ExitCode::from(1);
+            }
+        };
+        // Stage Outputs live under <worktree>/<stage_output_path>/<stage>.json.
+        // The lane writes `stage_output_path` once the worktree is up; absent
+        // → no Stage Outputs available yet → operator error (exit 2).
+        let worktree = match job.worktree_path.as_deref() {
+            Some(p) if std::path::Path::new(p).is_dir() => std::path::PathBuf::from(p),
+            _ => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: issue {issue_number} has no lane worktree; run `run-lane {issue_number}` first"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let stage_root = match job.stage_output_path.as_deref() {
+            Some(p) => p,
+            None => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: no Stage Outputs available — run plan-issue first"
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let read_stage = |id: &str| -> Option<overmind::stage::StageOutput> {
+            let path = worktree.join(stage_root).join(format!("{id}.json"));
+            let txt = std::fs::read_to_string(&path).ok()?;
+            overmind::stage::parse_stage_output(&txt).ok()
+        };
+        let plan = read_stage("plan");
+        let execute = read_stage("execute");
+        let verify = read_stage("verify");
+        let evidence = overmind::merge_readiness_evidence::build_merge_readiness_evidence(
+            &job, plan.as_ref(), execute.as_ref(), verify.as_ref(),
+        );
+        match overmind::auto_merge_dry_run::run_dry_run_merge(
+            issue_number,
+            &evidence,
+            policy.as_ref(),
+            &store,
+        )
+        .await
+        {
+            Ok(audit) => {
+                for line in overmind::auto_merge_dry_run::render_dry_run_lines(&audit) {
+                    println!("{line}");
+                }
+                println!("{}", overmind::auto_merge_dry_run::render_dry_run_json(&audit));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "dry-run-merge failed for issue {issue_number}: {e:#}"
                 );
                 ExitCode::from(1)
             }

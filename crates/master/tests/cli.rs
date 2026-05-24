@@ -222,6 +222,31 @@ fn help_mentions_submit_test_job() {
 }
 
 #[test]
+fn dry_run_merge_help_mentions_policy_config_flag() {
+    // (#89) The new observation-only CLI verb `dry-run-merge` must be
+    // discoverable via `--help`, and its subcommand help must surface
+    // the optional `--policy-config` flag — absent → policy_missing
+    // verdict (the typical Phase-2 path).
+    let top = Command::new(bin()).arg("--help").output().unwrap();
+    assert!(top.status.success());
+    let top_out = String::from_utf8(top.stdout).unwrap();
+    assert!(
+        top_out.contains("dry-run-merge"),
+        "--help should list dry-run-merge, got: {top_out:?}"
+    );
+    let sub = Command::new(bin())
+        .args(["dry-run-merge", "--help"])
+        .output()
+        .unwrap();
+    assert!(sub.status.success());
+    let sub_out = String::from_utf8(sub.stdout).unwrap();
+    assert!(
+        sub_out.contains("--policy-config"),
+        "dry-run-merge --help should list --policy-config, got: {sub_out:?}"
+    );
+}
+
+#[test]
 fn config_show_prints_yaml_and_exits_0() {
     // Slice 7 (D21/D46): pre-Slice-7 `status` dumped the parsed config as
     // YAML; that behaviour was moved to `config show`. `status` itself now

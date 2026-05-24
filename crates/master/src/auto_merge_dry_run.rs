@@ -297,6 +297,56 @@ pub fn render_dry_run_json(audit: &DryRunAudit) -> String {
     format!("```json\n{json}\n```")
 }
 
+/// (#89) Now: RFC3339-millis UTC. Single source of truth for the
+/// audit timestamp so the orchestrator can be unit-tested without
+/// reaching for `chrono` directly.
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// (#89) Async orchestrator: compute the verdict, build the
+/// `DryRunAudit`, read the parent's existing `WorkpadClaim` from the
+/// `WorkpadStore`, write the audit into `claim.dry_run_audit`,
+/// re-render the body via `render_workpad_body`, and persist via
+/// `WorkpadStore::update`. Returns the audit for the CLI to print.
+///
+/// PURE ORCHESTRATOR: no gh I/O (the CLI handler does the gh I/O
+/// around it — it reads the JobRow + Stage Outputs, builds the
+/// evidence, and prints the rendered audit to stdout). The single
+/// side effect is the `WorkpadStore::update` call.
+///
+/// AC5 invariant: this function NEVER triggers a merge — it writes
+/// an OBSERVATION to the Workpad. An `Eligible` audit on the
+/// Workpad does NOT cause the master to call any merge mutation
+/// anywhere.
+pub async fn run_dry_run_merge(
+    parent_issue: u64,
+    evidence: &crate::merge_readiness_evidence::MergeReadinessEvidence,
+    policy: Option<&PolicyInputs>,
+    store: &dyn crate::workpad::WorkpadStore,
+) -> anyhow::Result<DryRunAudit> {
+    use anyhow::Context;
+    let verdict = evaluate_dry_run(evidence, policy);
+    let audit = DryRunAudit {
+        verdict,
+        evidence_status: evidence.status,
+        evaluator_at: now(),
+        policy_provided: policy.is_some(),
+        policy_hash: policy.map(policy_hash),
+    };
+    let wp = store
+        .find(parent_issue)
+        .await?
+        .with_context(|| format!("no Workpad for parent issue {parent_issue}"))?;
+    let json = crate::workpad::extract_json_block(&wp.body).context("Workpad has no JSON block")?;
+    let mut claim: crate::workpad::WorkpadClaim =
+        serde_json::from_str(&json).context("Workpad JSON block does not parse as WorkpadClaim")?;
+    claim.dry_run_audit = Some(audit.clone());
+    let body = crate::workpad::render_workpad_body(&claim);
+    store.update(parent_issue, &wp.id, &body).await?;
+    Ok(audit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +584,126 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(inner).unwrap();
         assert_eq!(v["verdict"]["verdict"], "eligible");
         assert_eq!(v["evidence_status"], "ready");
+    }
+
+    // Orchestrator tests (Task 4): seed a `FakeWorkpadStore` with a real
+    // rendered Workpad body, run `run_dry_run_merge`, and assert the
+    // audit lands on `claim.dry_run_audit`.
+    use crate::workpad::{
+        render_workpad_body, FakeWorkpadStore, WorkpadClaim, WorkpadState, WorkpadStore,
+    };
+
+    fn seed_claim() -> WorkpadClaim {
+        WorkpadClaim {
+            job_id: "job-89".into(),
+            attempt_id: "job-89-1".into(),
+            issue_number: 89,
+            state: WorkpadState::PrOpened,
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeef".into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "open_pr".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            last_heartbeat_at: None,
+            blocked: None,
+            non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![],
+            created_follow_ups: vec![],
+            held_follow_ups: vec![],
+            dry_run_audit: None,
+        }
+    }
+
+    async fn seed_store(issue: u64) -> FakeWorkpadStore {
+        let store = FakeWorkpadStore::new();
+        let body = render_workpad_body(&seed_claim());
+        store.create(issue, &body).await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn orchestrator_writes_audit_to_workpad_and_returns_it() {
+        let store = seed_store(89).await;
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            "review observed: 1 approval from @ci",
+            "git revert HEAD",
+            vec![],
+        );
+        let policy = PolicyInputs::for_test();
+        let audit = run_dry_run_merge(89, &e, Some(&policy), &store)
+            .await
+            .expect("orchestrator runs");
+        assert_eq!(audit.verdict, DryRunVerdict::Eligible);
+        assert!(audit.policy_provided);
+        assert!(audit.policy_hash.is_some());
+        // The persisted Workpad body now carries the audit on the
+        // canonical JSON block (the source of truth).
+        let wp = store.find(89).await.unwrap().expect("workpad present");
+        let json = crate::workpad::extract_json_block(&wp.body).unwrap();
+        let claim: WorkpadClaim = serde_json::from_str(&json).unwrap();
+        let persisted = claim.dry_run_audit.expect("audit on workpad");
+        assert_eq!(persisted, audit);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_with_no_policy_produces_policy_missing_audit() {
+        let store = seed_store(89).await;
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            "review observed: 1 approval from @ci",
+            "git revert HEAD",
+            vec![],
+        );
+        let audit = run_dry_run_merge(89, &e, None, &store).await.unwrap();
+        match audit.verdict.clone() {
+            DryRunVerdict::PolicyMissing { classes } => assert_eq!(classes.len(), 4),
+            other => panic!("expected PolicyMissing, got {other:?}"),
+        }
+        assert!(!audit.policy_provided);
+        assert!(audit.policy_hash.is_none());
+        // Verdict persists on the Workpad.
+        let wp = store.find(89).await.unwrap().unwrap();
+        let json = crate::workpad::extract_json_block(&wp.body).unwrap();
+        let claim: WorkpadClaim = serde_json::from_str(&json).unwrap();
+        assert_eq!(claim.dry_run_audit.unwrap().verdict, audit.verdict);
+    }
+
+    #[tokio::test]
+    async fn orchestrator_rerun_overwrites_prior_audit() {
+        let store = seed_store(89).await;
+        // First run: PolicyMissing (no policy passed).
+        let e = ev(
+            MergeReadinessStatus::Ready,
+            vec!["lint + cargo + cidr"],
+            "verify=success",
+            "review observed: 1 approval from @ci",
+            "git revert HEAD",
+            vec![],
+        );
+        let first = run_dry_run_merge(89, &e, None, &store).await.unwrap();
+        assert!(matches!(first.verdict, DryRunVerdict::PolicyMissing { .. }));
+        // Second run with full policy + ready evidence: Eligible. The
+        // orchestrator must OVERWRITE the prior audit (idempotent rerun
+        // — the latest evaluation wins).
+        let policy = PolicyInputs::for_test();
+        let second = run_dry_run_merge(89, &e, Some(&policy), &store)
+            .await
+            .unwrap();
+        assert_eq!(second.verdict, DryRunVerdict::Eligible);
+        // The persisted audit IS the second one (not the first).
+        let wp = store.find(89).await.unwrap().unwrap();
+        let json = crate::workpad::extract_json_block(&wp.body).unwrap();
+        let claim: WorkpadClaim = serde_json::from_str(&json).unwrap();
+        let persisted = claim.dry_run_audit.unwrap();
+        assert_eq!(persisted.verdict, DryRunVerdict::Eligible);
+        assert_eq!(persisted, second);
+        // The `WorkpadStore` exactly-one invariant still holds.
+        assert_eq!(store.comment_count(89), 1);
     }
 }

@@ -500,17 +500,33 @@ async fn upsert_workpad(store: &dyn WorkpadStore, issue: u64, body: &str) -> Res
 ///   write (Execute/Verify lifecycle, PR lifecycle) uses this so the
 ///   evidence remains durable across the job lifecycle — #87 will read
 ///   it from the eventual Workpad regardless of which stage last wrote.
+#[allow(clippy::too_many_arguments)]
 async fn write_workpad(
     store: &dyn WorkpadStore,
     job: &crate::state::JobRow,
     state: WorkpadState,
     stage: &str,
     reason: Option<(&str, String, String)>,
+    // (#86) gemini-G1 preservation semantics:
+    // - Some(v) — SET; Plan Gate outcome write uses this.
+    // - None    — PRESERVE prior; Execute/Verify writes use this.
     non_blocking_follow_ups: Option<Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>>,
+    // (#87) Same semantics for the richer carry-forward.
+    follow_up_evidence: Option<Vec<crate::follow_up_validation::FollowUpEvidence>>,
+    // (#87) Same semantics for the created-follow-ups record.
+    created_follow_ups: Option<Vec<crate::follow_up_issue_creation::CreatedFollowUp>>,
 ) -> Result<()> {
     let non_blocking_follow_ups = match non_blocking_follow_ups {
         Some(v) => v,
         None => preserved_non_blocking_follow_ups(store, job.issue_number as u64).await?,
+    };
+    let follow_up_evidence = match follow_up_evidence {
+        Some(v) => v,
+        None => preserved_follow_up_evidence(store, job.issue_number as u64).await?,
+    };
+    let created_follow_ups = match created_follow_ups {
+        Some(v) => v,
+        None => preserved_created_follow_ups(store, job.issue_number as u64).await?,
     };
     let claim = WorkpadClaim {
         job_id: job.job_id.clone(),
@@ -530,6 +546,8 @@ async fn write_workpad(
             human_action: action,
         }),
         non_blocking_follow_ups,
+        follow_up_evidence,
+        created_follow_ups,
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -556,6 +574,52 @@ async fn preserved_non_blocking_follow_ups(
     };
     match serde_json::from_str::<WorkpadClaim>(&json) {
         Ok(claim) => Ok(claim.non_blocking_follow_ups),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// (#87 mirror of #86 G1) Read the current Workpad for `issue` and
+/// return its `follow_up_evidence` field. Returns `vec![]` when no
+/// Workpad exists or the JSON block can't be parsed (e.g., a pre-#87
+/// body without the field). Used by `write_workpad` when the caller
+/// passes `None` for `follow_up_evidence` — i.e., every non-Plan-Gate
+/// write must NOT clobber the durable evidence the create-follow-up-
+/// issues CLI verb (Task 6) consumes.
+async fn preserved_follow_up_evidence(
+    store: &dyn WorkpadStore,
+    issue: u64,
+) -> Result<Vec<crate::follow_up_validation::FollowUpEvidence>> {
+    let Some(wp) = store.find(issue).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(json) = crate::workpad::extract_json_block(&wp.body) else {
+        return Ok(Vec::new());
+    };
+    match serde_json::from_str::<WorkpadClaim>(&json) {
+        Ok(claim) => Ok(claim.follow_up_evidence),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// (#87 mirror of #86 G1) Read the current Workpad for `issue` and
+/// return its `created_follow_ups` field. Returns `vec![]` when no
+/// Workpad exists or the JSON block can't be parsed. Used by
+/// `write_workpad` when the caller passes `None` for
+/// `created_follow_ups` — only the create-follow-up-issues CLI verb
+/// (Task 6) SETs this Vec; every other write must PRESERVE so
+/// idempotency-by-source-index alignment holds.
+async fn preserved_created_follow_ups(
+    store: &dyn WorkpadStore,
+    issue: u64,
+) -> Result<Vec<crate::follow_up_issue_creation::CreatedFollowUp>> {
+    let Some(wp) = store.find(issue).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(json) = crate::workpad::extract_json_block(&wp.body) else {
+        return Ok(Vec::new());
+    };
+    match serde_json::from_str::<WorkpadClaim>(&json) {
+        Ok(claim) => Ok(claim.created_follow_ups),
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -658,7 +722,9 @@ pub async fn run_plan_stage(
         WorkpadState::Planning,
         "plan",
         None,
-        Some(vec![]),
+        Some(vec![]),  // non_blocking (seed empty)
+        Some(vec![]),  // follow_up_evidence (seed empty)
+        Some(vec![]),  // created_follow_ups (seed empty)
     )
     .await?;
 
@@ -735,7 +801,11 @@ pub async fn run_plan_stage(
     // job lifecycle that writes the carry-forward; every subsequent
     // Execute/Verify/PR-Lifecycle write passes None to PRESERVE this
     // value.
-    write_workpad(store, &job, wp_state, "plan", reason, Some(non_blocking)).await?;
+    // (#87) follow_up_evidence stays `None` (PRESERVE) at Task 3; Task 4
+    // replaces it with `Some(follow_up_evidence_vec)` computed alongside
+    // `non_blocking`. created_follow_ups is always PRESERVE here — only
+    // the create-follow-up-issues CLI verb (Task 6) writes it.
+    write_workpad(store, &job, wp_state, "plan", reason, Some(non_blocking), None, None).await?;
 
     Ok(outcome)
 }
@@ -856,7 +926,7 @@ pub async fn run_execute_stage(
     // tells write_workpad to read the prior Workpad and reuse its
     // value). Otherwise the carry-forward would be silently wiped here
     // and #87 would never see it.
-    write_workpad(store, &job, WorkpadState::Executing, "execute", None, None).await?;
+    write_workpad(store, &job, WorkpadState::Executing, "execute", None, None, None, None).await?;
 
     // 4. Run the execute stage via the provider-agnostic runner. For a
     //    shell stage the command writes the pr drafts + execute.json;
@@ -894,7 +964,7 @@ pub async fn run_execute_stage(
     });
     // (gemini G1) Execute-stage outcome write also PRESERVES the
     // Plan-stage carry-forward via `None`.
-    write_workpad(store, &job, wp_state, "execute", reason, None).await?;
+    write_workpad(store, &job, wp_state, "execute", reason, None, None, None).await?;
 
     Ok(outcome)
 }
@@ -1009,7 +1079,7 @@ pub async fn run_verify_stage(
         .await
         .context("advancing job to verifying")?;
     // (gemini G1) Verify-stage pre-write PRESERVES the carry-forward.
-    write_workpad(store, &job, WorkpadState::Verifying, "verify", None, None).await?;
+    write_workpad(store, &job, WorkpadState::Verifying, "verify", None, None, None, None).await?;
 
     // 4. Run the verify stage via the provider-agnostic runner. For a
     //    shell stage the command writes verify.json; for an agent runner
@@ -1093,7 +1163,7 @@ pub async fn run_verify_stage(
         })
     };
     // (gemini G1) Verify-stage outcome write PRESERVES the carry-forward.
-    write_workpad(store, &job, wp_state, "verify", reason, None).await?;
+    write_workpad(store, &job, wp_state, "verify", reason, None, None, None).await?;
 
     Ok(outcome)
 }
@@ -1605,6 +1675,8 @@ pub(crate) async fn write_master_pending_workpad(
             human_action: crate::token_classifier::bounded_master_detail(human_action),
         }),
         non_blocking_follow_ups: vec![],
+        follow_up_evidence: vec![],
+        created_follow_ups: vec![],
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -4967,6 +5039,8 @@ mod orchestration_tests {
             &row,
             WorkpadState::Executing,
             "execute",
+            None,
+            None,
             None,
             None,
         )

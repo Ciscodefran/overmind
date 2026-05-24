@@ -1017,6 +1017,8 @@ async fn dispatch_once_reconciled_consults_workpad_and_bounded_gh() {
             last_heartbeat_at: None,
             blocked: None,
             non_blocking_follow_ups: vec![],
+            follow_up_evidence: vec![],
+            created_follow_ups: vec![],
         }),
     )
     .await

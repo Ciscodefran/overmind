@@ -121,6 +121,155 @@ impl MergeReadinessEvidence {
     }
 }
 
+/// (#88) Pure builder. Composes the structured evidence from the
+/// JobRow + the three Stage Outputs already pre-read by `open_pr`.
+/// All-pure: no gh calls, no state.rs reads, no file I/O.
+///
+/// Status derivation (first-match-wins):
+/// 1. Verify stage absent OR status != Success → `NotReady`.
+/// 2. `missing_policy_inputs.is_empty() == false` → `PolicyMissing`
+///    (D6: Phase 2 always carries 4 missing classes → always
+///    PolicyMissing in practice).
+/// 3. Otherwise → `Ready`.
+pub fn build_merge_readiness_evidence(
+    job: &crate::state::JobRow,
+    _plan: Option<&crate::stage::StageOutput>,
+    execute: Option<&crate::stage::StageOutput>,
+    verify: Option<&crate::stage::StageOutput>,
+) -> MergeReadinessEvidence {
+    // Validation status from verify outcome.
+    let (validation_status, verify_ok) = match verify {
+        None => ("verify=missing".to_string(), false),
+        Some(v) => {
+            let s = match v.status {
+                crate::stage::StageStatus::Success => "success",
+                crate::stage::StageStatus::Pending => "pending",
+                crate::stage::StageStatus::Blocked => "blocked",
+                crate::stage::StageStatus::Failed => "failed",
+            };
+            (
+                format!("verify={s}"),
+                v.status == crate::stage::StageStatus::Success,
+            )
+        }
+    };
+
+    // Required checks: scan verify evidence for "check-passed: " /
+    // "required-check: " prefixes; strip the prefix.
+    let required_checks_observed: Vec<String> = verify
+        .iter()
+        .flat_map(|v| v.evidence.iter())
+        .filter_map(|line| {
+            for prefix in ["check-passed: ", "required-check: "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    return Some(rest.to_string());
+                }
+            }
+            None
+        })
+        .collect();
+
+    // Risk summary from execute evidence.
+    let risk_summary = execute
+        .iter()
+        .flat_map(|e| e.evidence.iter())
+        .find_map(|line| line.strip_prefix("risk-notes: ").map(|s| s.to_string()))
+        .unwrap_or_else(|| "none reported".to_string());
+
+    // Rollback note from execute evidence.
+    let rollback_note = execute
+        .iter()
+        .flat_map(|e| e.evidence.iter())
+        .find_map(|line| line.strip_prefix("rollback-note: ").map(|s| s.to_string()))
+        .unwrap_or_else(|| "not provided".to_string());
+
+    // (D6) Phase 2 always carries these four missing classes —
+    // until #89 ships its policy evaluator, every PR reports
+    // PolicyMissing.
+    let missing_policy_inputs: Vec<String> = vec![
+        "required_checks_list".into(),
+        "approval_rules".into(),
+        "rollback_plan".into(),
+        "audit_log_target".into(),
+    ];
+
+    let status = if !verify_ok {
+        MergeReadinessStatus::NotReady
+    } else if !missing_policy_inputs.is_empty() {
+        MergeReadinessStatus::PolicyMissing
+    } else {
+        MergeReadinessStatus::Ready
+    };
+
+    MergeReadinessEvidence {
+        status,
+        required_checks_observed,
+        validation_status,
+        review_approval_placeholder: "not-observed (#89 will populate)".into(),
+        risk_summary,
+        rollback_note,
+        missing_policy_inputs,
+        audit: AuditIdentifiers {
+            job_id: job.job_id.clone(),
+            attempt_id: job.attempt_id.clone(),
+            branch_name: job.branch_name.clone().unwrap_or_default(),
+            pr_number: job.pr_number.as_ref().and_then(|s| s.parse().ok()),
+            workflow_ref: job.workflow_ref.clone(),
+            workflow_hash: job.workflow_hash.clone(),
+        },
+    }
+}
+
+/// (#88) Render the human-readable bullet form of the evidence —
+/// 8 lines, in canonical order, suitable for appending into the
+/// existing "## Overmind Evidence" PR-body section.
+pub fn render_merge_readiness_lines(ev: &MergeReadinessEvidence) -> Vec<String> {
+    let mut out = Vec::with_capacity(8);
+    out.push(format!("- merge-readiness: {}", ev.status.as_str()));
+    let checks = if ev.required_checks_observed.is_empty() {
+        "(none observed)".to_string()
+    } else {
+        ev.required_checks_observed.join(", ")
+    };
+    out.push(format!("- required-checks-observed: {checks}"));
+    out.push(format!("- validation-status: {}", ev.validation_status));
+    out.push(format!(
+        "- review-approval: {}",
+        ev.review_approval_placeholder
+    ));
+    out.push(format!("- risk: {}", ev.risk_summary));
+    out.push(format!("- rollback-note: {}", ev.rollback_note));
+    let missing = if ev.missing_policy_inputs.is_empty() {
+        "(none)".to_string()
+    } else {
+        ev.missing_policy_inputs.join(", ")
+    };
+    out.push(format!("- missing-policy-inputs: {missing}"));
+    let pr = ev
+        .audit
+        .pr_number
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "(none)".to_string());
+    out.push(format!(
+        "- audit: job_id={} attempt={} branch={} pr={} workflow={}@{}",
+        ev.audit.job_id,
+        ev.audit.attempt_id,
+        ev.audit.branch_name,
+        pr,
+        ev.audit.workflow_ref,
+        ev.audit.workflow_hash
+    ));
+    out
+}
+
+/// (#88) Render the machine-parseable JSON block carrying the full
+/// structured evidence. Single-line inside the fenced block so a
+/// downstream parser can't latch a false fence (D11 fence-safety).
+pub fn render_merge_readiness_json(ev: &MergeReadinessEvidence) -> String {
+    let json = serde_json::to_string(ev).expect("MergeReadinessEvidence is always serializable");
+    format!("```json\n{json}\n```")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +341,151 @@ mod tests {
             .missing_policy_inputs
             .iter()
             .any(|m| m == "audit_log_target"));
+    }
+
+    use crate::stage::{StageId, StageOutput, StageStatus};
+    use crate::state::JobRow;
+
+    fn job() -> JobRow {
+        JobRow {
+            job_id: "job-88".into(),
+            attempt_id: "job-88-1".into(),
+            issue_number: 88,
+            state: "reviewable".into(),
+            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
+            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+                .into(),
+            account: "acct-1".into(),
+            lane: "lane-0".into(),
+            stage: "verify".into(),
+            workpad_comment_id: "1001".into(),
+            created_at: "2026-05-25T00:00:00Z".into(),
+            updated_at: "2026-05-25T00:00:00Z".into(),
+            worktree_path: None,
+            container_id: None,
+            stage_output_path: None,
+            branch_name: Some("overmind/issue-88".into()),
+            pr_number: None,
+            pr_url: None,
+            last_heartbeat_at: None,
+        }
+    }
+
+    fn stage(stage_id: StageId, status: StageStatus, evidence: Vec<&str>) -> StageOutput {
+        StageOutput {
+            stage: stage_id,
+            status,
+            summary: "s".into(),
+            evidence: evidence.iter().map(|s| s.to_string()).collect(),
+            next_action: "n".into(),
+            follow_up_requests: vec![],
+            workpad_update: serde_json::json!({}),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn build_evidence_policy_missing_is_default_for_phase_2() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(StageId::Execute, StageStatus::Success, vec![]);
+        let v = stage(
+            StageId::Verify,
+            StageStatus::Success,
+            vec!["check-passed: lint + cargo + cidr"],
+        );
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        // (D6) Phase 2 always reports the 4 missing policy classes.
+        assert_eq!(ev.status, MergeReadinessStatus::PolicyMissing);
+        assert_eq!(ev.missing_policy_inputs.len(), 4);
+        // Verify-stage check observations passed through.
+        assert_eq!(
+            ev.required_checks_observed,
+            vec!["lint + cargo + cidr".to_string()]
+        );
+        // Validation status mirrors verify outcome.
+        assert_eq!(ev.validation_status, "verify=success");
+    }
+
+    #[test]
+    fn build_evidence_not_ready_when_verify_failed() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(StageId::Execute, StageStatus::Success, vec![]);
+        let v = stage(StageId::Verify, StageStatus::Failed, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        // NotReady wins over PolicyMissing on validation failure
+        // (operator must fix validation before evaluator considers policy).
+        assert_eq!(ev.status, MergeReadinessStatus::NotReady);
+        assert_eq!(ev.validation_status, "verify=failed");
+    }
+
+    #[test]
+    fn build_evidence_not_ready_when_verify_absent() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(StageId::Execute, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), None);
+        assert_eq!(ev.status, MergeReadinessStatus::NotReady);
+        assert_eq!(ev.validation_status, "verify=missing");
+    }
+
+    #[test]
+    fn build_evidence_risk_and_rollback_pulled_from_execute_evidence_lines() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(
+            StageId::Execute,
+            StageStatus::Success,
+            vec![
+                "risk-notes: low risk — pure refactor",
+                "rollback-note: git revert HEAD",
+            ],
+        );
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        assert_eq!(ev.risk_summary, "low risk — pure refactor");
+        assert_eq!(ev.rollback_note, "git revert HEAD");
+    }
+
+    #[test]
+    fn build_evidence_audit_carries_branch_and_workflow_refs_from_jobrow() {
+        let j = job();
+        let p = stage(StageId::Plan, StageStatus::Success, vec![]);
+        let e = stage(StageId::Execute, StageStatus::Success, vec![]);
+        let v = stage(StageId::Verify, StageStatus::Success, vec![]);
+        let ev = build_merge_readiness_evidence(&j, Some(&p), Some(&e), Some(&v));
+        assert_eq!(ev.audit.job_id, "job-88");
+        assert_eq!(ev.audit.branch_name, "overmind/issue-88");
+        assert_eq!(ev.audit.workflow_ref, "OVERMIND_WORKFLOW.md@deadbee");
+        assert_eq!(ev.audit.pr_number, None);
+    }
+
+    #[test]
+    fn render_lines_emits_bullet_form_in_canonical_order() {
+        let ev = MergeReadinessEvidence::for_test();
+        let lines = render_merge_readiness_lines(&ev);
+        let s = lines.join("\n");
+        assert!(s.contains("- merge-readiness: policy_missing"));
+        assert!(s.contains("- required-checks-observed:"));
+        assert!(s.contains("- validation-status:"));
+        assert!(s.contains("- review-approval: not-observed (#89 will populate)"));
+        assert!(s.contains("- risk:"));
+        assert!(s.contains("- rollback-note:"));
+        assert!(s.contains("- missing-policy-inputs:"));
+        assert!(s.contains("- audit: job_id=job-test"));
+    }
+
+    #[test]
+    fn render_json_emits_single_line_fenced_block_with_full_struct() {
+        let ev = MergeReadinessEvidence::for_test();
+        let s = render_merge_readiness_json(&ev);
+        assert!(s.starts_with("```json\n"));
+        assert!(s.trim_end().ends_with("```"));
+        // Single-line JSON inside (D11 fence-safety).
+        let inner = s.lines().nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(inner).unwrap();
+        assert_eq!(v["status"], "policy_missing");
+        assert_eq!(v["missing_policy_inputs"].as_array().unwrap().len(), 4);
     }
 }

@@ -16,6 +16,32 @@
 //! [`FollowUpEvidence`]: crate::follow_up_validation::FollowUpEvidence
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// (#90) Normalize a follow-up title for the dedup classifier:
+/// trim + lowercase. Used as both the `title_normalized` field on
+/// [`CreatedFollowUp`] and the AC3 "similar title" key.
+pub fn normalize_title(title: &str) -> String {
+    title.trim().to_lowercase()
+}
+
+/// (#90) Compute the dedup content key for a follow-up: the first
+/// 16 hex chars of SHA-256 over `<normalized_title>\n<body>`. The
+/// 16 chars (64 bits) make collision odds vanishing for the scale of
+/// a single parent's follow-up set. Body is hashed verbatim (no
+/// normalization — title is the lossy key, body is exact).
+pub fn sha256_content_key(normalized_title: &str, body: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(normalized_title.as_bytes());
+    h.update(b"\n");
+    h.update(body.as_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
 
 /// (#87) The Workpad record of ONE master-created follow-up GitHub
 /// issue. Persisted on the parent Workpad's `WorkpadClaim.created_
@@ -46,6 +72,78 @@ pub struct CreatedFollowUp {
     /// RFC3339-millis timestamp of creation, matching the rest of the
     /// crate's timestamp idiom.
     pub created_at: String,
+    /// (#90) The dedup content key — first 16 hex chars of
+    /// `sha256(title_normalized || "\n" || body)`. Empty on Workpad
+    /// bodies written before #90; the classifier treats empty as "no
+    /// key recorded" and falls back to `source_index` matching.
+    #[serde(default)]
+    pub content_key: String,
+    /// (#90) `title.trim().to_lowercase()` — the secondary dedup
+    /// signal. When `content_key` differs but this matches, the
+    /// classifier holds the new evidence as a possible duplicate.
+    #[serde(default)]
+    pub title_normalized: String,
+}
+
+/// (#90) The Workpad record of ONE follow-up evidence entry that was
+/// classified as "similar but not identical to an existing
+/// `created_follow_ups` entry" and HELD for operator decision instead
+/// of creating a new GitHub issue (AC3 backlog-pollution guard).
+/// Persisted on `WorkpadClaim.held_follow_ups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldFollowUp {
+    /// Index into `follow_up_evidence` this entry was held from.
+    pub source_index: usize,
+    /// Index into `created_follow_ups` whose title matches this entry's
+    /// (but content_key differs). The operator can compare and decide
+    /// whether to manually merge or force a fresh create.
+    pub similar_to_created_index: usize,
+    /// The content_key of THIS evidence entry (so a future
+    /// content-aware tool can show the operator the exact diff).
+    pub content_key: String,
+    /// The normalized title (shared with `created_follow_ups[
+    /// similar_to_created_index].title_normalized`).
+    pub title_normalized: String,
+    /// RFC3339-millis timestamp of the hold decision.
+    pub held_at: String,
+}
+
+/// (#90) The pure classifier's verdict for ONE follow-up evidence
+/// entry, given the parent Workpad's prior `created_follow_ups` and
+/// `held_follow_ups` Vecs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "details", rename_all = "snake_case")]
+pub enum DedupAction {
+    /// Truly distinct — create a new GitHub issue.
+    Create,
+    /// Exact content match against an existing entry — DO NOT create;
+    /// the existing link is reused. `existing_index` is the index into
+    /// `created_follow_ups`.
+    ReuseExisting { existing_index: usize },
+    /// Title matches an existing entry but body differs — HOLD for
+    /// operator attention. `similar_created_index` is the index into
+    /// `created_follow_ups` whose title matched.
+    HoldAsPossibleDuplicate { similar_created_index: usize },
+    /// Legacy / crash-recovery fallback: `source_index` already exists
+    /// in `created_follow_ups` but its `content_key` is empty (a pre-
+    /// #90 Workpad body OR a partial-batch crash where the content
+    /// key was never recorded). Skip the create — the existing entry
+    /// stands as the durable record.
+    SkipBySourceIndex { existing_index: usize },
+}
+
+impl DedupAction {
+    /// Operator-visible wire string of the verdict (drives the CLI
+    /// output line and the docs guard's anchor strings).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DedupAction::Create => "create",
+            DedupAction::ReuseExisting { .. } => "reuse",
+            DedupAction::HoldAsPossibleDuplicate { .. } => "hold",
+            DedupAction::SkipBySourceIndex { .. } => "skip_by_source_index",
+        }
+    }
 }
 
 use anyhow::{Context, Result};
@@ -320,12 +418,16 @@ pub async fn run_create_follow_up_issues(
             continue;
         }
         let r = creator.create_issue(parent_issue, e).await?;
+        let title_norm = normalize_title(&e.title);
+        let key = sha256_content_key(&title_norm, &e.body);
         claim.created_follow_ups.push(CreatedFollowUp {
             source_index: i,
             issue_number: r.issue_number,
             issue_url: r.issue_url,
             kind: r.kind,
             created_at: now(),
+            content_key: key,
+            title_normalized: title_norm,
         });
         // 3. D14: write back after EACH success so a partial-batch
         // failure on a later index preserves the work done so far.
@@ -333,6 +435,65 @@ pub async fn run_create_follow_up_issues(
         store.update(parent_issue, &wp.id, &body).await?;
     }
     Ok(())
+}
+
+/// (#90) Pure classifier. Given a follow-up evidence entry at index
+/// `i` and the parent Workpad's prior `created_follow_ups` +
+/// `held_follow_ups` Vecs, return the dedup verdict.
+///
+/// Precedence (first-match-wins):
+/// 1. content_key matches an existing created entry → ReuseExisting
+/// 2. title_normalized matches an existing created entry but
+///    content_key differs → HoldAsPossibleDuplicate
+/// 3. This source_index is already in held_follow_ups → restate the
+///    prior Hold (re-runs don't re-add to held).
+/// 4. source_index matches an existing created entry with EMPTY
+///    content_key (legacy or partial-crash) → SkipBySourceIndex
+/// 5. Otherwise → Create
+pub fn classify_dedup_action(
+    source_index: usize,
+    evidence: &crate::follow_up_validation::FollowUpEvidence,
+    prior_created: &[CreatedFollowUp],
+    prior_held: &[HeldFollowUp],
+) -> DedupAction {
+    let title_norm = normalize_title(&evidence.title);
+    let key = sha256_content_key(&title_norm, &evidence.body);
+
+    // Rule 1: exact content_key match → Reuse.
+    if let Some(existing_index) = prior_created
+        .iter()
+        .position(|c| !c.content_key.is_empty() && c.content_key == key)
+    {
+        return DedupAction::ReuseExisting { existing_index };
+    }
+
+    // Rule 2: title match + body diff → Hold.
+    if let Some(similar_created_index) = prior_created.iter().position(|c| {
+        !c.title_normalized.is_empty() && c.title_normalized == title_norm && c.content_key != key
+    }) {
+        return DedupAction::HoldAsPossibleDuplicate {
+            similar_created_index,
+        };
+    }
+
+    // Rule 3: this source_index is already held → restate (no re-hold).
+    if let Some(h) = prior_held.iter().find(|h| h.source_index == source_index) {
+        return DedupAction::HoldAsPossibleDuplicate {
+            similar_created_index: h.similar_to_created_index,
+        };
+    }
+
+    // Rule 4: legacy / partial-crash — content_key empty but
+    // source_index matches an existing created entry.
+    if let Some(existing_index) = prior_created
+        .iter()
+        .position(|c| c.content_key.is_empty() && c.source_index == source_index)
+    {
+        return DedupAction::SkipBySourceIndex { existing_index };
+    }
+
+    // Rule 5: default — Create.
+    DedupAction::Create
 }
 
 #[cfg(test)]
@@ -658,5 +819,164 @@ mod tests {
             .await
             .expect("no evidence -> no-op");
         assert_eq!(creator.created_count(), 0);
+    }
+
+    // (#90) — pure classifier + helpers.
+
+    #[test]
+    fn sha256_content_key_is_stable_and_first_16_hex_chars_of_sha256() {
+        let key1 = sha256_content_key("hello world", "body text");
+        assert_eq!(key1.len(), 16);
+        assert_eq!(key1, sha256_content_key("hello world", "body text"));
+        // Different inputs → different keys (vanishing collision odds).
+        assert_ne!(key1, sha256_content_key("hello world", "DIFFERENT body"));
+        assert_ne!(key1, sha256_content_key("DIFFERENT title", "body text"));
+    }
+
+    #[test]
+    fn normalize_title_trims_and_lowercases() {
+        assert_eq!(normalize_title("  Hello World  "), "hello world");
+        assert_eq!(normalize_title("ALREADY-NORM"), "already-norm");
+        assert_eq!(normalize_title(""), "");
+    }
+
+    #[test]
+    fn dedup_action_variants_serialize_snake_case() {
+        let a = DedupAction::Create;
+        let s = serde_json::to_string(&a).unwrap();
+        assert!(s.contains("create"));
+
+        let a = DedupAction::ReuseExisting { existing_index: 2 };
+        let s = serde_json::to_string(&a).unwrap();
+        assert!(s.contains("reuse_existing"));
+        assert!(s.contains("\"existing_index\":2"));
+    }
+
+    #[test]
+    fn held_follow_up_round_trips() {
+        let h = HeldFollowUp {
+            source_index: 3,
+            similar_to_created_index: 1,
+            content_key: "abc1234567890def".into(),
+            title_normalized: "clean up later".into(),
+            held_at: "2026-05-25T00:00:00.000Z".into(),
+        };
+        let s = serde_json::to_string(&h).unwrap();
+        let back: HeldFollowUp = serde_json::from_str(&s).unwrap();
+        assert_eq!(back, h);
+        // deny_unknown_fields rejects extras.
+        let bad = r#"{"source_index":1,"similar_to_created_index":0,"content_key":"x","title_normalized":"y","held_at":"z","sneaky":1}"#;
+        assert!(serde_json::from_str::<HeldFollowUp>(bad).is_err());
+    }
+
+    fn created(idx: usize, title: &str, body: &str, kind: FollowUpKind) -> CreatedFollowUp {
+        CreatedFollowUp {
+            source_index: idx,
+            issue_number: 1000 + idx as u64,
+            issue_url: format!("https://example/issues/{}", 1000 + idx),
+            kind,
+            created_at: "2026-05-25T00:00:00.000Z".into(),
+            content_key: sha256_content_key(&normalize_title(title), body),
+            title_normalized: normalize_title(title),
+        }
+    }
+
+    #[test]
+    fn classify_create_when_nothing_matches() {
+        let e = evidence(FollowUpKind::NonBlocking, "first", "body1");
+        let action = classify_dedup_action(0, &e, &[], &[]);
+        assert_eq!(action, DedupAction::Create);
+    }
+
+    #[test]
+    fn classify_reuse_on_exact_content_key_match() {
+        let e = evidence(FollowUpKind::NonBlocking, "Same Title", "body content");
+        let prior = vec![created(
+            7,
+            "same title",
+            "body content",
+            FollowUpKind::NonBlocking,
+        )];
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(action, DedupAction::ReuseExisting { existing_index: 0 });
+    }
+
+    #[test]
+    fn classify_hold_on_title_match_with_body_diff() {
+        let e = evidence(FollowUpKind::NonBlocking, "Same Title", "DIFFERENT body");
+        let prior = vec![created(
+            7,
+            "Same Title",
+            "original body",
+            FollowUpKind::NonBlocking,
+        )];
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(
+            action,
+            DedupAction::HoldAsPossibleDuplicate {
+                similar_created_index: 0
+            }
+        );
+    }
+
+    #[test]
+    fn classify_skip_by_source_index_when_legacy_no_content_key() {
+        // Legacy CreatedFollowUp from merged-#87 has empty content_key
+        // (deserialized via #[serde(default)]). The source-index check
+        // is the fallback.
+        let e = evidence(FollowUpKind::NonBlocking, "any", "body");
+        let mut prior = vec![created(0, "any", "body", FollowUpKind::NonBlocking)];
+        // Simulate legacy entry: blank out the new fields.
+        prior[0].content_key = String::new();
+        prior[0].title_normalized = String::new();
+        let action = classify_dedup_action(0, &e, &prior, &[]);
+        assert_eq!(action, DedupAction::SkipBySourceIndex { existing_index: 0 });
+    }
+
+    #[test]
+    fn classify_create_when_held_doesnt_intercept() {
+        // A held follow-up does NOT block a Create on a different evidence
+        // index. (Held only matters when classifying THE SAME index on
+        // re-run.)
+        let e = evidence(FollowUpKind::NonBlocking, "distinct", "body");
+        let held = vec![HeldFollowUp {
+            source_index: 5,
+            similar_to_created_index: 0,
+            content_key: "x".into(),
+            title_normalized: "other".into(),
+            held_at: "now".into(),
+        }];
+        let action = classify_dedup_action(0, &e, &[], &held);
+        assert_eq!(action, DedupAction::Create);
+    }
+
+    #[test]
+    fn classify_skips_already_held_entry_on_rerun_via_held_list() {
+        // If THIS source_index is already in held_follow_ups, treat as
+        // "already classified — do nothing". Re-running the orchestrator
+        // should not RE-classify (and thus not re-add to held).
+        let e = evidence(FollowUpKind::NonBlocking, "duplicate", "body");
+        let prior = vec![created(
+            0,
+            "duplicate",
+            "different body",
+            FollowUpKind::NonBlocking,
+        )];
+        let held = vec![HeldFollowUp {
+            source_index: 1,
+            similar_to_created_index: 0,
+            content_key: "y".into(),
+            title_normalized: "duplicate".into(),
+            held_at: "earlier".into(),
+        }];
+        let action = classify_dedup_action(1, &e, &prior, &held);
+        // Already in held list — the orchestrator's "alreadyClassified"
+        // signal is a Hold with the same similar_to_created_index.
+        assert_eq!(
+            action,
+            DedupAction::HoldAsPossibleDuplicate {
+                similar_created_index: 0
+            }
+        );
     }
 }

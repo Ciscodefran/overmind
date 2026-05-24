@@ -999,6 +999,8 @@ mod workpad_tests {
             issue_url: "https://github.com/owner/repo/issues/100".into(),
             kind: crate::stage::FollowUpKind::Blocking,
             created_at: "2026-05-25T00:00:00Z".into(),
+            content_key: String::new(),
+            title_normalized: String::new(),
         }];
         let s = serde_json::to_string(&c).unwrap();
         assert!(s.contains("follow_up_evidence"));
@@ -1032,6 +1034,8 @@ mod workpad_tests {
                 issue_url: "https://github.com/Ciscodefran/overmind/issues/100".into(),
                 kind: crate::stage::FollowUpKind::Blocking,
                 created_at: "2026-05-25T00:00:00Z".into(),
+                content_key: String::new(),
+                title_normalized: String::new(),
             },
             crate::follow_up_issue_creation::CreatedFollowUp {
                 source_index: 1,
@@ -1039,6 +1043,8 @@ mod workpad_tests {
                 issue_url: "https://github.com/Ciscodefran/overmind/issues/101".into(),
                 kind: crate::stage::FollowUpKind::NonBlocking,
                 created_at: "2026-05-25T00:00:01Z".into(),
+                content_key: String::new(),
+                title_normalized: String::new(),
             },
         ];
         // Populate follow_up_evidence with matching entries so the

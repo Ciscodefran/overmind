@@ -15,6 +15,7 @@ pub mod follow_up_validation;
 pub mod heartbeat;
 pub mod job_transport;
 pub mod lane;
+pub mod merge_readiness_evidence;
 pub mod nfs;
 pub mod pending_attach;
 pub mod plan_gate;

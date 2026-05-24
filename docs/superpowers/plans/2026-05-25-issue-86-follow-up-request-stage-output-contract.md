@@ -4,9 +4,9 @@
 
 **Goal:** Make the master accept, semantically validate, reject (with typed sub-reason), classify, and durably record (as carry-forward evidence) the structured `follow_up_requests` field already present on every Stage Output — driving the parent job to a blocked/pending decision on a blocking request and carrying a non-blocking request forward as evidence on a proceed — without creating GitHub follow-up issues (that is #87).
 
-**Architecture:** Single new pure module `crates/master/src/follow_up_validation.rs` carries (a) a closed `FollowUpRejection` typed sub-reason enum, (b) the pure deterministic `validate_follow_up_request` function (and its component `validate_title`/`validate_body`/`validate_labels`/`extract_dependency_hints` validators), and (c) the dependency-hint parser. The Plan Gate (`plan_gate.rs`) gains one new pre-Rule-2 validation pass and one new `ReasonCode::InvalidFollowUpRequest` variant in the failed family. The `WorkpadClaim` (`workpad.rs`) gains one additive optional `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` field (default empty, skip-if-empty), populated by `run_plan_stage` on a `Proceed` outcome with non-blocking follow-ups. A new docs guard in `crates/master/tests/docs.rs` pins the new CONTEXT.md term. A new acceptance integration test in `crates/master/tests/follow_up_request_validation.rs` walks the full matrix (valid/invalid × blocking/non-blocking) end-to-end through `run_plan_stage`. **All other Phase-2a/2b/2c production modules stay byte-frozen** — no GitHub I/O, no dispatch change, no new state.rs schema, no new migration.
+**Architecture:** Single new pure module `crates/master/src/follow_up_validation.rs` carries (a) a closed `FollowUpRejection` typed sub-reason enum, (b) the pure deterministic `validate_follow_up_request` function (and its component `validate_title`/`validate_body`/`validate_labels`/`extract_dependency_hints` validators), and (c) the dependency-hint parser. The Plan Gate (`plan_gate.rs`) gains a NEW Plan-Gate-only validation pass by modifying ONLY the `gate_plan` wrapper (NOT the shared `gate_stage` body — see D1/D7) plus one new `ReasonCode::InvalidFollowUpRequest` variant in the failed family. The `WorkpadClaim` (`workpad.rs`) gains one additive optional `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` field (default empty, skip-if-empty), populated by `run_plan_stage` on a `Proceed` outcome with non-blocking follow-ups; every existing `WorkpadClaim { ... }` struct-literal call site across the master crate (13 sites total — enumerated in D-CR2 below) gets a single-line `non_blocking_follow_ups: vec![],` additive update. A new docs guard in `crates/master/tests/docs.rs` pins the new CONTEXT.md term. A new acceptance integration test in `crates/master/tests/follow_up_request_validation.rs` walks the full matrix (valid/invalid × blocking/non-blocking) end-to-end through `run_plan_stage`. **Phase-2a/2b/2c production modules stay byte-frozen for everything EXCEPT the additive `WorkpadClaim` field touch** — no GitHub I/O, no dispatch change, no new state.rs schema, no new migration. The single-line `non_blocking_follow_ups: vec![]` insertions into the otherwise-frozen modules ARE additive and preserve the freeze spirit (D-CR2).
 
-**Tech Stack:** Rust 1.x (workspace stable toolchain), `serde` + `serde_json` (closed enum snake_case + `deny_unknown_fields`), `regex` (already a workspace dep), `tokio` + `async-trait` (existing), `anyhow` (existing), `tempfile` + `chrono` (existing test deps). No new workspace dependency.
+**Tech Stack:** Rust 1.x (workspace stable toolchain), `serde` + `serde_json` (closed enum snake_case + `deny_unknown_fields`), `regex` v1.x (CURRENTLY `[dev-dependencies]` only in the master crate — PROMOTED to `[dependencies]` by this slice, see D-MIN14), `tokio` + `async-trait` (existing), `anyhow` (existing), `tempfile` + `chrono` (existing test deps), `std::sync::OnceLock` (stable since Rust 1.70 — preferred over `once_cell::sync::Lazy` because `once_cell` is NOT in the master crate's deps, see D-MIN13). No new EXTERNAL workspace dependency (regex was already a workspace pin via `[dev-dependencies]` — only the move from dev to prod is new).
 
 ---
 
@@ -25,19 +25,51 @@ Parent: #43 (Phase 2 / Slice 4 PRD — follow-up requests and future auto-merge 
 
 ## Scope Decisions
 
-- **D1 — typed sub-reason at the gate level:** Add ONE new `ReasonCode` variant `InvalidFollowUpRequest` (failed family, wire `invalid_follow_up_request`) alongside the existing `InvalidStageOutput`. The orthogonal closed enum `FollowUpRejection` (in the new module) carries the per-rejection sub-reason wire string (`empty_title` / `empty_body` / `unsafe_label` / `malformed_dependency_hint` / `unknown_kind`) and is surfaced via the gate's `error.message`. **Why two layers:** `ReasonCode` is the gate-level contract that #87/#90 will match on; `FollowUpRejection` is the operator-actionable diagnostic. Adding one new `ReasonCode` variant is the established pattern (#46 added `InvalidStageOutput`); the existing variant test will be updated to include it.
+- **D1 — typed sub-reason at the gate level, in `gate_plan` ONLY:** Add ONE new `ReasonCode` variant `InvalidFollowUpRequest` (failed family, wire `invalid_follow_up_request`) alongside the existing `InvalidStageOutput`. The orthogonal closed enum `FollowUpRejection` (in the new module) carries the per-rejection sub-reason wire string (`empty_title` / `empty_body` / `unsafe_label` / `malformed_dependency_hint` / `unknown_kind`) and is surfaced via the gate's `error.message`. **Why two layers:** `ReasonCode` is the gate-level contract that #87/#90 will match on; `FollowUpRejection` is the operator-actionable diagnostic. Adding one new `ReasonCode` variant is the established pattern (#46 added `InvalidStageOutput`); the existing variant test will be updated to include it. **CRITICAL boundary (adversarial hardening — D-CR1):** the validator is wired into the `gate_plan` WRAPPER (`plan_gate.rs:123` — a 3-line wrapper over the shared `gate_stage` body at line 79), NOT into `gate_stage` itself. `gate_stage` is shared by `gate_execute` (line 132) and `gate_verify` (line 144) and stays BYTE-FROZEN. The new `gate_plan` body composes: validate-first → on rejection return `Failed(InvalidFollowUpRequest)`; else delegate to `gate_stage(StageId::Plan, o)`. This keeps the validator out of Execute/Verify gates per D7.
 - **D2 — `unknown_kind` is reachable but rare:** Today `FollowUpKind` is a closed serde enum (`Blocking | NonBlocking`), so a JSON `"kind":"foo"` is rejected at `parse_stage_output` time → `Failed(InvalidStageOutput)`. The `FollowUpRejection::UnknownKind` variant therefore covers the contract-only path: any future caller that builds a `FollowUpRequest` programmatically (not via JSON) is still required to use the closed enum, and the variant exists to give a typed sub-reason if a future relaxation introduces a kind field that bypasses the closed-enum check. Keeping the variant in the closed `FollowUpRejection` ensures the contract is complete; it is exercised by a property-style test (we construct an explicitly-unsupported case via `parse_stage_output` and verify it is rejected at `parse_stage_output` time, not later — the unit test asserts the contract layering rather than a reachable runtime case from valid JSON).
 - **D3 — unsafe label allowlist (deny anything outside):** A label is SAFE iff it matches `^[A-Za-z0-9][A-Za-z0-9._/-]{0,49}$` (1–50 chars, must start with alphanumeric, body may include `.`/`_`/`/`/`-`; no whitespace, no commas, no control chars, no leading hyphen). Anything else → `FollowUpRejection::UnsafeLabel { index }`. **Why this allowlist:** matches GitHub's label-name accepted character set (verified empirically against `gh label create` rejections) while being strict enough to block injection vectors (commas, newlines), reserved-prefix collisions (a leading hyphen mimicking a CLI flag), and over-long strings. The 50-char ceiling matches GitHub's documented label length limit.
 - **D4 — empty title/body rejection trims whitespace:** `title.trim().is_empty()` or `body.trim().is_empty()` → reject (`EmptyTitle` / `EmptyBody`). The empty-after-trim rule guarantees follow-ups carry a usable summary for the operator. **Why trim:** an agent emitting `"title": "   "` is functionally indistinguishable from `""`; both are unactionable.
 - **D5 — dependency-hint syntax (lenient extractor, strict validator):** A dependency hint is any line in `body` that matches (case-insensitive, anchored to line start after optional leading whitespace) `^[ \t]*(depends-on|blocked-by)[ \t]*:[ \t]*(.+)$`. The value (group 2) is a comma- AND/OR whitespace-separated list of refs. Each ref MUST match `^#\d+$` or `^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+#\d+$` (bare `#42` or cross-repo `owner/repo#42`). If any ref in any matched line fails the pattern, the whole follow-up is rejected with `FollowUpRejection::MalformedDependencyHint { line_index }`. Lines without a `Depends-on:` / `Blocked-by:` prefix are ignored (free-form body text remains free-form). **Why this shape:** establishes a structured dep contract for #87 to consume (which needs to link the parent issue to the follow-up by issue number) while keeping the body otherwise free-form for human readers.
 - **D6 — non-blocking carry-forward is workpad-durable, not just diagnostic:** On a `Proceed` outcome, every validated non-blocking follow-up is recorded in `WorkpadClaim.non_blocking_follow_ups` (new field, default empty, `skip_serializing_if = "Vec::is_empty"`). Each entry is a `NonBlockingFollowUpEvidence { title, kind: "non_blocking", labels: Vec<String>, depends_on: Vec<String> }` — the post-validation, structured shape that #87's GitHub-issue-creation lifecycle will consume. **Why on `Proceed` only:** on a `Blocked`/`Pending`/`Failed` outcome the gate is already recording the typed `BlockedInfo` and the operator action is to resolve the blocker — surfacing non-blocking evidence on a non-proceed outcome would dilute the "what to do next" signal. (On the `Blocked` outcome from a blocking follow-up, the blocking follow-up's title is already echoed via `BlockedInfo.offending` per the existing gate path.)
-- **D7 — Plan Gate is the only call site in this slice:** The Verify Gate (`verify.rs`) and the PR Lifecycle (`pr_lifecycle.rs`) ALSO consume Stage Outputs and would benefit from the same validator, but wiring them in is OUT OF SCOPE for #86 — extending those gates requires updating their own typed-reason mappings and surface tests, which expands the slice past its additive contract. The validator is `pub` on the new module so #87 (which integrates with the PR Lifecycle for GitHub issue creation) can call it from the lifecycle entry point if it chooses. **Why narrow:** keeps the slice's blast radius minimal, lets review focus on the validator + the one new gate path, and preserves the existing verify/PR-lifecycle behavior unchanged.
+- **D7 — Plan Gate is the only call site in this slice:** The Verify Gate (`gate_verify` / `run_verify_stage` in `crates/master/src/plan_gate.rs:144`/`820` — NOT in `verify.rs`, which is the Phase-1 worker-side assertion module per D-CR5) and the PR Lifecycle (`crates/master/src/pr_lifecycle.rs`) ALSO consume Stage Outputs and would benefit from the same validator, but wiring them in is OUT OF SCOPE for #86 — extending those gates requires updating their own typed-reason mappings and surface tests, which expands the slice past its additive contract. The validator is `pub` on the new module so #87 (which integrates with the PR Lifecycle for GitHub issue creation) can call it from the lifecycle entry point if it chooses. **Why narrow:** keeps the slice's blast radius minimal, lets review focus on the validator + the one new gate path, and preserves the existing Execute/Verify Gate + PR Lifecycle behavior unchanged. **Critical mechanism (D-CR1):** because `gate_plan`/`gate_execute`/`gate_verify` all delegate to a shared `gate_stage` body, the new validator MUST live in the `gate_plan` wrapper specifically (NOT in `gate_stage`), otherwise the validator would silently run for Execute and Verify too.
 - **D8 — `parse_stage_output` is byte-frozen:** schema parsing stays separate from semantic validation. `parse_stage_output` accepts a well-formed empty-string title (because `String` accepts ""); `validate_follow_up_request` rejects it. The two-layer split (schema vs semantic) keeps the existing 14 parse tests valid and makes the new validation surface independently testable.
 - **D9 — no new `state.rs` schema, no new migration:** the non-blocking carry-forward rides on the existing Workpad JSON block. No `reconciliation_state` extension, no jobs table column, no migration version bump. Phase-2c reconciliation/recovery surface is byte-frozen.
 - **D10 — CONTEXT.md term in house style:** add a single dense paragraph (matching the existing "Blocking Follow-up" / "Non-Blocking Follow-up" / "Stage Output Trust" / "Recovery Smoke" style) with the `_Avoid_:` line. Position the new term AFTER "Non-Blocking Follow-up" (line ~148) and BEFORE the existing "Duplicate-Dispatch Guard" term, since it directly extends those two concepts.
 - **D11 — `regex::Regex` compiled once (static):** use `once_cell::sync::Lazy` (already in the workspace) for the three regexes (label allowlist, dep-hint line, dep-hint ref). Compile-time-safe; no allocation on the hot path.
 - **D12 — Workpad-body summary line update is minimal:** when `non_blocking_follow_ups` is non-empty AND state is `planning` (proceed), append ONE additional fact to the existing summary: `" — N non-blocking follow-ups recorded"`. The canonical JSON block remains the machine source of truth; this summary line is purely human-readable.
 - **D13 — `lib.rs` gets `pub mod follow_up_validation;`:** mirrors `pub mod plan_gate;` / `pub mod stage;`. The module is library-public so `plan_gate.rs` (also in lib.rs) can call it via `crate::follow_up_validation::*`.
+
+## Adversarial Hardening (applied 2026-05-25 BEFORE Task 1)
+
+Per the [[issue-86-91-workflow]] pipeline, the initial plan was reviewed by an adversarial subagent against the actual checked-out worktree state (origin/main 205f03b). The subagent surfaced 5 CRITICAL + 6 IMPORTANT + 3 MINOR defects against the original plan; each is fixed below as a typed Decision that supersedes the original. The original commit (`Issue 86: plan — Follow-up Request Stage Output Contract (Slice 4.1)`) plus this adversarial-hardening commit together are the "plan==code" baseline the implementer reads.
+
+- **D-CR1 — `gate_plan` is a 3-line wrapper over the shared `gate_stage` body; modify the WRAPPER only:** `crates/master/src/plan_gate.rs:123` defines `gate_plan(o)` as `gate_stage(StageId::Plan, o)`. `gate_execute` (132) and `gate_verify` (144) also delegate to `gate_stage`. Modifying `gate_stage` would silently widen the validator to Execute/Verify, violating D7. **Fix:** Task 3.7 rewrites `gate_plan` to a 4-statement composition (validate → on Err return `Failed(InvalidFollowUpRequest)` → else delegate to `gate_stage(StageId::Plan, o)`) and leaves `gate_stage` BYTE-FROZEN. The `gate_stage` body retains its existing Rule 1/2/3/4/5 logic verbatim — a malformed follow-up on an Execute or Verify stage output is NOT rejected by this slice (deferred to a future slice; the existing Rule 2 in `gate_stage` still handles WELL-FORMED blocking follow-ups at all three gates, unchanged).
+- **D-CR2 — `WorkpadClaim` struct-literal call sites are 13, not 2; Task 4 must update ALL of them:** `grep -rn "WorkpadClaim {" crates/` returns 13 construction sites (lines 1–13 below). Adding a new non-Option field WITHOUT a `Default` trait impl REQUIRES every Rust struct-literal init to provide the field — `#[serde(default)]` only applies to deserialization, not construction. Task 4 must add `non_blocking_follow_ups: vec![],` at each site. Enumerated sites (worktree-relative paths):
+  1. `crates/master/src/claim.rs:85` (production — `block_invalid_workflow`)
+  2. `crates/master/src/claim.rs:159` (production — `claim_issue`)
+  3. `crates/master/src/pending_attach.rs:941` (test helper — `sample_claim`)
+  4. `crates/master/src/plan_gate.rs:489` (production — `write_workpad`)
+  5. `crates/master/src/plan_gate.rs:1475` (production — Execute/Verify-side `write_workpad`-style site)
+  6. `crates/master/src/pr_lifecycle.rs:401` (production — `write_pr_workpad`)
+  7. `crates/master/src/reconcile_guard.rs:983` (test helper — `pr_opened_claim`)
+  8. `crates/master/src/reconcile_guard.rs:1148` (test inline)
+  9. `crates/master/src/restart_recovery.rs:414` (test helper)
+  10. `crates/master/src/workpad.rs:454` (test helper — `claim()`)
+  11. `crates/master/tests/dispatch_lifecycle.rs:1006` (integration test inline)
+  12. `crates/master/tests/pending_attach_lifecycle.rs:122` (integration test — `wpclaim` helper)
+  13. `crates/master/tests/recovery_smoke.rs:115` (integration test — `seed_claim`)
+  14. `crates/master/tests/restart_recovery_lifecycle.rs:48` (integration test — `wp_claim`)
+  (The grep reports the `pub struct` declaration line as a 14th match in `workpad.rs:60` — that is the type DEFINITION, not a struct-literal call site; excluded from this list.) **The plan's File-Structure freeze list is amended below to acknowledge these single-line additive touches.** Each site gets EXACTLY ONE new line `non_blocking_follow_ups: vec![],` between the existing `blocked: ...,` line and the closing `};` (or in field order — wherever the agent prefers, since struct-literal order does not matter — but the canonical insertion point is right before `blocked: ...,` for visual consistency with the struct declaration order; the alternative is at the end before `}`). NO other line on those files changes.
+- **D-CR3 — `WorkpadClaim` has 12 fields (including `last_heartbeat_at` since #51), NOT 11; Task 4.3's struct snippet must INSERT, not REPLACE:** the current `WorkpadClaim` at `crates/master/src/workpad.rs:60-83` carries `last_heartbeat_at: Option<String>` with `#[serde(default, skip_serializing_if = "Option::is_none")]` between `updated_at` and `blocked`. Task 4.3 is reworded below to surgically INSERT the new `non_blocking_follow_ups` field AFTER `blocked` (the new field's `#[serde(default, skip_serializing_if = "Vec::is_empty")]` is the same pattern as `last_heartbeat_at`'s `Option::is_none`). The insertion preserves `last_heartbeat_at` byte-for-byte.
+- **D-CR4 — `render_workpad_body` has a Workpad Liveness Exposure (#51 AC2) block that Task 4.5 must NOT touch:** the current `render_workpad_body` at `crates/master/src/workpad.rs:124-205` carries a multi-section format `"{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n"` where `{liveness}` is the #51-introduced 5-line block (`current stage`, `last heartbeat`, `running command / wait condition`, `continue waiting`, `human intervention needed`). Task 4.5 is reworded below to compute the appended `— N non-blocking follow-up(s) recorded` clause AFTER the existing `summary.replace('\n', " ")` line (around current line 156) and BEFORE the liveness block formation, preserving every other byte. The clause has no newline content so the existing fence-safety guarantees are unchanged.
+- **D-CR5 — D7's "verify.rs" naming is corrected:** the Verify Gate lives in `crates/master/src/plan_gate.rs` (`gate_verify` at line 144 + `run_verify_stage` at line 820). `crates/master/src/verify.rs` is the Phase-1 worker-side `verify_phase_1` assertion module — UNRELATED to Stage Output gating. D7's text was updated above to reflect this.
+- **D-IMP6 — `pr_lifecycle::has_blocking_follow_up` prior art:** `pr_lifecycle.rs` already exposes `pub fn has_blocking_follow_up(reqs: &[FollowUpRequest]) -> bool` plus a `BlockedByFollowUp(ReasonCode::BlockingDependencyUnresolved)` PR outcome variant. The new validator does NOT subsume or deprecate this. **Decision D14 (cross-link, not consolidation):** the new CONTEXT.md term (Task 5.4) explicitly cross-references `pr_lifecycle::has_blocking_follow_up` as "the defensive PR-time blocker check"; consolidation is deferred to #87. The Task 5.2 docs guard adds an `assert!(term_body.contains("pr_lifecycle"))` to pin the cross-reference.
+- **D-IMP9 — validator triple-invocation collapsed to one call:** the original plan called `validate_all_follow_up_requests` THREE times per Plan stage (in `gate_plan`, in the offending-message synthesizer, and in the carry-forward derivation). Task 4.9 is reworded below to compute the validation result ONCE at the top of `run_plan_stage`'s outcome-handling block and pattern-match on it for both the offending synthesis and the carry-forward Vec. The pure `gate_plan` keeps its own `is_err()` call (it is the gate's decision authority and runs in a pure context — it does not have access to a pre-computed result).
+- **D-IMP10 — `FakeStageRunner` is `#[cfg(test)]` private to `plan_gate.rs`; integration test uses inline `InjectedRunner` as the PRIMARY path:** Task 6.2 is reworded below to define a local `InjectedRunner` struct that implements `StageRunner` and to remove `FakeStageRunner` (and any other `#[cfg(test)]`-gated import) from the test file's import block. `StageRunner` trait, `LocalStageRunner`, `run_plan_stage`, `GateOutcome`, `WorkpadStore::find`, `WorkpadComment.body`, `FakeWorkpadStore::comment_count`, `StateStore::open`, `StateStore::claim_job`, `StateStore::find_job_by_issue`, `JobRow`, `extract_json_block` are all verified `pub`.
+- **D-IMP11 — byte-stability docs guard (optional, recommended):** Task 4.6 adds a test `workpad_claim_with_empty_non_blocking_follow_ups_serializes_byte_identically_to_pre_86_fixture` that round-trips a `claim()` (with the new field defaulted-empty) and asserts the SERIALIZED JSON does NOT contain `non_blocking_follow_ups` (because of `skip_serializing_if = "Vec::is_empty"`). Catches accidental skip-attribute removal in a future refactor.
+- **D-MIN13 — `once_cell` is NOT in master deps; use `std::sync::OnceLock` instead:** `crates/master/Cargo.toml` lists `regex` in `[dev-dependencies]` only and does NOT list `once_cell`. The new module uses `std::sync::OnceLock<Regex>` (stable since Rust 1.70, no external dependency). Task 2.7's regex statics become `static SAFE_LABEL_RE: OnceLock<Regex> = OnceLock::new();` accessed via `SAFE_LABEL_RE.get_or_init(|| Regex::new(...).expect("..."))`.
+- **D-MIN14 — promote `regex = "1"` from `[dev-dependencies]` to `[dependencies]`:** `crates/master/Cargo.toml:42-45` lists `regex = "1"` in `[dev-dependencies]` (used by `tests/docs.rs`). The new production module uses `regex::Regex` so this slice promotes the line. The dev-test that uses regex (`tests/docs.rs`) still compiles because `[dependencies]` is transitively available to tests. Task 2 gains a new Step 2.0 (Cargo.toml dep promotion) BEFORE Step 2.1.
+- **D-MIN15 — add a regression-pin test "validator-does-not-run-for-execute-or-verify-gate":** Task 3.5 gains a 7th test `validator_does_not_run_for_execute_or_verify_gate` that asserts an Execute Stage Output with a follow-up carrying `labels: vec!["-bad".into()]` (which the new validator would reject as `UnsafeLabel`) gates as `Proceed` (or whatever `gate_stage`'s existing logic returns for a well-formed Execute output ignoring the validator). This pins D-CR1's invariant — modifying `gate_stage` to add the validator would fail this test.
 
 ## File Structure
 
@@ -46,31 +78,40 @@ Parent: #43 (Phase 2 / Slice 4 PRD — follow-up requests and future auto-merge 
 - `crates/master/tests/follow_up_request_validation.rs` — acceptance integration test through `run_plan_stage`.
 - `docs/superpowers/plans/2026-05-25-issue-86-follow-up-request-stage-output-contract.md` — this plan.
 
-**Modified files (all additive, no removals):**
+**Modified files (all additive, no semantic removals):**
+- `crates/master/Cargo.toml` — promote `regex = "1"` from `[dev-dependencies]` to `[dependencies]` (D-MIN14).
 - `crates/master/src/lib.rs` — add `pub mod follow_up_validation;`.
 - `crates/master/src/stage.rs` — add ONE new `ReasonCode` variant `InvalidFollowUpRequest` + its `kind()` arm (returns `ReasonKind::Failed`) + its `as_str()` arm. Update the existing `reason_code_serializes_snake_case_and_classifies` test to include the new variant.
-- `crates/master/src/plan_gate.rs` — call `follow_up_validation::validate_follow_up_request` for each entry of `o.follow_up_requests` BEFORE the existing Rule 2 blocking check; on the first rejection return `Failed(InvalidFollowUpRequest)` with the typed sub-reason wire string in the error message; in `run_plan_stage`, on `Proceed`, build the `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` from the validated requests and pass it via `WorkpadClaim`.
-- `crates/master/src/workpad.rs` — add ONE new optional field `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` to `WorkpadClaim` (with `#[serde(default, skip_serializing_if = "Vec::is_empty")]`); add the `NonBlockingFollowUpEvidence` re-export OR define it locally and have the validator re-export. Extend `render_workpad_body`'s summary line to append `" — N non-blocking follow-ups recorded"` when both the state is `planning` and the vector is non-empty.
+- `crates/master/src/plan_gate.rs` — modify ONLY the `gate_plan` wrapper (line 123) to call `follow_up_validation::validate_all_follow_up_requests` BEFORE delegating to the unchanged `gate_stage(StageId::Plan, o)`. On rejection return `Failed(InvalidFollowUpRequest)`. `gate_stage` (line 79) stays BYTE-FROZEN. In `run_plan_stage`, on `Proceed`, build the `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` from the validated requests and pass it via `WorkpadClaim`. Both `WorkpadClaim { ... }` struct-literal sites in this file (lines 489 + 1475) get the additive `non_blocking_follow_ups: vec![],` line.
+- `crates/master/src/workpad.rs` — surgically INSERT `non_blocking_follow_ups: Vec<NonBlockingFollowUpEvidence>` field on `WorkpadClaim` AFTER `blocked` (preserving `last_heartbeat_at` and the existing `blocked` flatten); surgically APPEND the count clause to the `summary` AFTER the existing `summary.replace('\n', " ")` line (preserving the Workpad Liveness Exposure block + the JSON-fence format string byte-for-byte). The test helper `claim()` at line 454 gets the additive `non_blocking_follow_ups: vec![],` line.
+- `crates/master/src/claim.rs` — additive single-line `non_blocking_follow_ups: vec![],` at each of the two `WorkpadClaim { ... }` sites (lines 85, 159). NO other change.
+- `crates/master/src/pending_attach.rs` — additive single-line `non_blocking_follow_ups: vec![],` at `WorkpadClaim { ... }` site (line 941, test helper `sample_claim`). NO other change.
+- `crates/master/src/pr_lifecycle.rs` — additive single-line `non_blocking_follow_ups: vec![],` at `write_pr_workpad`'s `WorkpadClaim { ... }` site (line 401). NO other change.
+- `crates/master/src/reconcile_guard.rs` — additive single-line `non_blocking_follow_ups: vec![],` at each of two `WorkpadClaim { ... }` sites (lines 983, 1148). NO other change.
+- `crates/master/src/restart_recovery.rs` — additive single-line `non_blocking_follow_ups: vec![],` at the test helper's `WorkpadClaim { ... }` site (line 414). NO other change.
+- `crates/master/tests/dispatch_lifecycle.rs` — additive single-line `non_blocking_follow_ups: vec![],` at inline `WorkpadClaim { ... }` (line 1006). NO other change.
+- `crates/master/tests/pending_attach_lifecycle.rs` — additive single-line at `wpclaim` helper's `WorkpadClaim { ... }` (line 122). NO other change.
+- `crates/master/tests/recovery_smoke.rs` — additive single-line at `seed_claim`'s `WorkpadClaim { ... }` (line 115). NO other change.
+- `crates/master/tests/restart_recovery_lifecycle.rs` — additive single-line at `wp_claim`'s `WorkpadClaim { ... }` (line 48). NO other change.
 - `crates/master/tests/docs.rs` — add `context_defines_follow_up_request_validation_after_non_blocking_follow_up` docs guard.
 - `CONTEXT.md` — add the new "Follow-up Request Validation" term in the established house style.
 
-**Byte-frozen files (this slice MUST NOT touch):**
+**Byte-frozen files (this slice MUST NOT touch — verified empty diff vs origin/main 205f03b at completion):**
 - `crates/master/src/state.rs`
 - `crates/master/src/reconciliation.rs`
-- `crates/master/src/reconcile_guard.rs`
 - `crates/master/src/dispatch_guard.rs`
 - `crates/master/src/dispatch.rs`
-- `crates/master/src/restart_recovery.rs`
 - `crates/master/src/worker_recovery.rs`
 - `crates/master/src/stage_output_trust.rs`
-- `crates/master/src/pending_attach.rs`
-- `crates/master/src/pr_lifecycle.rs`
 - `crates/master/src/execute_handoff.rs`
-- `crates/master/src/verify.rs`
+- `crates/master/src/verify.rs` (Phase-1 worker assertion module, unrelated to gating)
 - `crates/master/src/workflow.rs`
 - `crates/master/src/lane.rs`
 - `crates/master/src/main.rs` (no new CLI verb — `plan-issue` already calls `run_plan_stage`)
+- `crates/master/src/gate_stage` (function body, lines 79-115 of `plan_gate.rs` — the shared gate body delegated to by `gate_plan`/`gate_execute`/`gate_verify` — D-CR1 boundary)
 - `scripts/test/slice71_e2e.sh` through `scripts/test/slice77_e2e.sh` (merged smoke harnesses)
+- Migration files / schema_version (no v9 bump — D9)
+- Every `WorkpadClaim`-touching file NOT listed in "Modified files" above (an empty list — D-CR2 enumerates all 13).
 
 **Baseline gate (origin/main 205f03b):** `cargo test --workspace` = 799 passed, 0 failed, 1 ignored. Post-#86 expected: 799 + (new co-located validator tests ≈ 14) + (new acceptance integration tests ≈ 6) + (new docs guard 1) + (updated reason_code test still 1) ≈ **820 passed, 0 failed, 1 ignored**.
 
@@ -308,9 +349,28 @@ git commit -m "Issue 86: plan + module skeleton — FollowUpRejection enum + Non
 ## Task 2: Pure validators — title, body, labels, dependency hints, top-level `validate_follow_up_request`
 
 **Files:**
+- Modify: `crates/master/Cargo.toml` — promote `regex = "1"` from `[dev-dependencies]` to `[dependencies]` (D-MIN14).
 - Modify: `crates/master/src/follow_up_validation.rs` — add the pure validators + their tests.
 
 **Goal:** Land the deterministic validators behind a single public entry point. Each validator is testable in isolation; the top-level `validate_follow_up_request` composes them with first-match-wins precedence (title → body → labels → dependency hints).
+
+- [ ] **Step 2.0: Promote `regex` from `[dev-dependencies]` to `[dependencies]` (D-MIN14)**
+
+Open `crates/master/Cargo.toml`. The current `[dev-dependencies]` block (around line 42) contains:
+
+```toml
+[dev-dependencies]
+# `test-util` enables `tokio::time::advance` + `#[tokio::test(start_paused)]`,
+# needed for the paused-clock reaper test.
+tokio = { version = "1", features = ["full", "test-util"] }
+# Used by tests/docs.rs to grep Brainstorming.md PRD §16 for the
+# Phase 1 exit-criterion reference (Slice 8 T14 regression guard).
+regex = "1"
+```
+
+ADD `regex = "1"` to `[dependencies]` (alphabetical order, between `lapin.workspace = true` and `libc.workspace = true`) and DELETE the `regex = "1"` line from `[dev-dependencies]` (the dev-dep already-uses path still resolves because `[dependencies]` is transitively available to tests). The diff over Cargo.toml is exactly one ADD + one DELETE.
+
+Sanity-check with `cargo metadata --format-version 1 -q | grep -c '"name": "regex"'` — should return 1+ (regex is in the lockfile via either path). If `cargo build --workspace` after this step fails with "regex not found", revert to keeping `regex` ONLY in `[dependencies]` (i.e., do not delete the dev-dependencies line; just add it to `[dependencies]`). The merged docs test will still compile (both blocks resolve to the same regex crate).
 
 - [ ] **Step 2.1: Write the failing tests for `validate_title` and `validate_body`**
 
@@ -471,20 +531,25 @@ cargo test --package overmind --lib follow_up_validation::tests::validate_labels
 
 Expected: compile error `cannot find function 'validate_labels' in this scope`.
 
-- [ ] **Step 2.7: Implement `validate_labels` with a compiled-once regex**
+- [ ] **Step 2.7: Implement `validate_labels` with a `std::sync::OnceLock<Regex>` (D-MIN13)**
 
-Add a regex dep import at the top of `follow_up_validation.rs` (next to the existing `use serde::...` block):
+Per D-MIN13, `once_cell` is NOT in the master crate's deps; use stdlib `std::sync::OnceLock` (stable since Rust 1.70). Add the regex dep import + the static at the top of `follow_up_validation.rs` (next to the existing `use serde::...` block):
 
 ```rust
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::OnceLock;
 
 /// GitHub-compatible label allowlist: 1..=50 chars, must start with
 /// alphanumeric, body may include `.`, `_`, `/`, `-`. No whitespace,
 /// no commas, no control chars, no leading hyphen.
-static SAFE_LABEL_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,49}$").expect("SAFE_LABEL_RE is a valid regex")
-});
+static SAFE_LABEL_RE: OnceLock<Regex> = OnceLock::new();
+
+fn safe_label_re() -> &'static Regex {
+    SAFE_LABEL_RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,49}$")
+            .expect("SAFE_LABEL_RE is a valid regex")
+    })
+}
 ```
 
 Then add the validator (before the `#[cfg(test)]` block):
@@ -496,7 +561,7 @@ Then add the validator (before the `#[cfg(test)]` block):
 /// whole list).
 pub fn validate_labels(labels: &[String]) -> Result<(), FollowUpRejection> {
     for (i, label) in labels.iter().enumerate() {
-        if !SAFE_LABEL_RE.is_match(label) {
+        if !safe_label_re().is_match(label) {
             return Err(FollowUpRejection::UnsafeLabel { index: i });
         }
     }
@@ -504,7 +569,7 @@ pub fn validate_labels(labels: &[String]) -> Result<(), FollowUpRejection> {
 }
 ```
 
-Sanity: confirm `once_cell` is already in the workspace deps (it is — used by other modules; `cargo tree -p overmind --depth=1 | grep once_cell` shows the entry). If for some reason it is not, fall back to `std::sync::OnceLock<Regex>` which is stdlib (and matches the rest of the master crate's compile-once pattern). The chosen path is `once_cell::sync::Lazy` because the rest of the crate already uses it (e.g., grep `Lazy::new` in the master crate); if neither is present, halt and report.
+The `OnceLock` pattern avoids the `once_cell` dependency entirely and matches the stdlib-first convention. The `get_or_init` closure compiles the regex on first call; subsequent calls reuse the cached `&'static Regex`.
 
 - [ ] **Step 2.8: Run the labels tests to verify they pass**
 
@@ -587,27 +652,35 @@ Append to the tests block:
 
 Expected compile error: `cannot find function 'extract_dependency_hints'`.
 
-- [ ] **Step 2.11: Implement `extract_dependency_hints` with two compiled-once regexes**
+- [ ] **Step 2.11: Implement `extract_dependency_hints` with two `OnceLock<Regex>` statics**
 
 Add to `follow_up_validation.rs` (next to `SAFE_LABEL_RE`):
 
 ```rust
 /// A dependency-hint line: optional leading whitespace, `Depends-on:`
 /// or `Blocked-by:` (case-insensitive), the value after the colon.
-/// `\s*` after the keyword is permissive — `Depends-on:#3` is accepted
-/// (no space after the colon).
-static DEP_HINT_LINE_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^[ \t]*(?:depends-on|blocked-by)[ \t]*:[ \t]*(.+?)[ \t]*$")
-        .expect("DEP_HINT_LINE_RE is a valid regex")
-});
+/// `[ \t]*` after the keyword is permissive — `Depends-on:#3` is
+/// accepted (no space after the colon).
+static DEP_HINT_LINE_RE: OnceLock<Regex> = OnceLock::new();
+
+fn dep_hint_line_re() -> &'static Regex {
+    DEP_HINT_LINE_RE.get_or_init(|| {
+        Regex::new(r"(?i)^[ \t]*(?:depends-on|blocked-by)[ \t]*:[ \t]*(.+?)[ \t]*$")
+            .expect("DEP_HINT_LINE_RE is a valid regex")
+    })
+}
 
 /// A single dependency ref: bare `#N` or cross-repo `owner/repo#N`.
 /// `owner` and `repo` allow alphanumerics, dots, hyphens, underscores
 /// (GitHub's documented allowed character set).
-static DEP_REF_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#\d+$")
-        .expect("DEP_REF_RE is a valid regex")
-});
+static DEP_REF_RE: OnceLock<Regex> = OnceLock::new();
+
+fn dep_ref_re() -> &'static Regex {
+    DEP_REF_RE.get_or_init(|| {
+        Regex::new(r"^(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#\d+$")
+            .expect("DEP_REF_RE is a valid regex")
+    })
+}
 ```
 
 Then the extractor:
@@ -624,7 +697,7 @@ Then the extractor:
 pub fn extract_dependency_hints(body: &str) -> Result<Vec<String>, FollowUpRejection> {
     let mut refs: Vec<String> = Vec::new();
     for (line_index, line) in body.lines().enumerate() {
-        let Some(caps) = DEP_HINT_LINE_RE.captures(line) else {
+        let Some(caps) = dep_hint_line_re().captures(line) else {
             continue;
         };
         // Group 1 is the value after the colon, already right-trimmed
@@ -638,7 +711,7 @@ pub fn extract_dependency_hints(body: &str) -> Result<Vec<String>, FollowUpRejec
             return Err(FollowUpRejection::MalformedDependencyHint { line_index });
         }
         for token in tokens {
-            if !DEP_REF_RE.is_match(token) {
+            if !dep_ref_re().is_match(token) {
                 return Err(FollowUpRejection::MalformedDependencyHint { line_index });
             }
             refs.push(token.to_string());
@@ -1116,6 +1189,34 @@ In `crates/master/src/plan_gate.rs`, append to the `#[cfg(test)] mod gate_tests`
             GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest)
         );
     }
+
+    #[test]
+    fn validator_does_not_run_for_execute_or_verify_gate() {
+        // D-CR1 / D-MIN15 regression pin: the validator is wired into
+        // `gate_plan` ONLY. `gate_execute` and `gate_verify` delegate
+        // to the unchanged `gate_stage` body. An Execute Stage Output
+        // with a follow-up carrying an unsafe label is NOT rejected as
+        // `InvalidFollowUpRequest`; it is processed by `gate_stage`'s
+        // existing Rule 2 / status logic. Here we pick a payload where
+        // the unsafe label SHOULD have rejected if the validator ran:
+        // a non-blocking follow-up with `labels: ["-bad"]` and Success
+        // status. The expected outcome from the UNVALIDATED gate is
+        // `Proceed` (Rule 2 not triggered because kind is NonBlocking
+        // and blocks_current_job is false).
+        let mut o = out(StageStatus::Success, None);
+        o.stage = StageId::Execute;
+        o.follow_up_requests.push(FollowUpRequest {
+            kind: FollowUpKind::NonBlocking,
+            title: "ok".into(),
+            body: "ok".into(),
+            labels: vec!["-bad".into()],
+            blocks_current_job: false,
+        });
+        // If the validator had run, this would be
+        // Failed(InvalidFollowUpRequest). With the validator scoped to
+        // gate_plan only, gate_execute returns Proceed.
+        assert_eq!(gate_execute(&o), GateOutcome::Proceed);
+    }
 ```
 
 - [ ] **Step 3.6: Run the gate tests to verify they fail (gate doesn't validate yet)**
@@ -1126,86 +1227,44 @@ cargo test --package overmind --lib plan_gate::gate_tests 2>&1 | tail -20
 
 Expected: the new tests fail (e.g., `assertion failed: gate_plan(&o) == Failed(InvalidFollowUpRequest)`, got `Proceed`/`Blocked(...)`). The pre-existing 14 tests still pass.
 
-- [ ] **Step 3.7: Wire the validator into `gate_plan` BEFORE Rule 2**
+- [ ] **Step 3.7: Wire the validator into `gate_plan` WRAPPER (D-CR1) — do NOT modify `gate_stage`**
 
-In `crates/master/src/plan_gate.rs`, modify `gate_plan` (around line 76). Add the new import (after the existing `use crate::stage::...` block):
+The current `gate_plan` (line 123 of `plan_gate.rs`) is a 3-line wrapper over the shared `gate_stage` body (line 79). `gate_execute` (line 132) and `gate_verify` (line 144) ALSO delegate to `gate_stage`. The validator MUST be added ONLY to the `gate_plan` wrapper so Execute/Verify stay unchanged.
+
+In `crates/master/src/plan_gate.rs`, add the new import (next to the existing `use crate::stage::...` block — usually near the top):
 
 ```rust
 use crate::follow_up_validation::validate_all_follow_up_requests;
 ```
 
-Then replace the body of `gate_plan` to insert the validation pass between Rule 1 (stage id) and Rule 2 (blocking follow-up override). Here is the FULL updated function — replace verbatim:
+Then REPLACE the existing `gate_plan` function (the 3-line wrapper at line 123) with the following 4-statement composition. The shared `gate_stage` body at lines 79-115 stays BYTE-FROZEN (read it first to confirm; do NOT touch it).
 
 ```rust
-/// Pure Plan Gate: map a parsed Stage Output to a `GateOutcome`. No
-/// I/O. The only decision authority for the Plan stage.
-///
-/// Rules (fail closed):
-/// 1. The artifact must be a Plan artifact (`stage == plan`); else
-///    `Failed(invalid_stage_output)` — a misrouted Execute/Verify
-///    artifact is never silently accepted.
-/// 1b. (#86) Every `follow_up_requests` entry must pass the semantic
-///     contract enforced by `follow_up_validation::
-///     validate_all_follow_up_requests` (non-empty title/body,
-///     GitHub-safe labels, well-formed `Depends-on:`/`Blocked-by:`
-///     hints in the body). The FIRST rejection yields
-///     `Failed(invalid_follow_up_request)` (the typed sub-reason
-///     wire string is carried by the runner in `error.message` —
-///     `gate_plan` is pure and does not mutate the StageOutput).
-///     Validation runs BEFORE Rule 2 so a well-formed blocker still
-///     blocks but a malformed blocker is fail-closed-rejected.
-/// 2. A `blocking` follow-up OR any `blocks_current_job` follow-up
-///    forces `Blocked(blocking_dependency_unresolved)` regardless of
-///    `status` — a blocking dependency is unresolved by definition.
-/// 3. `success` requires `error == null`; else contract violation.
-/// 4. `pending`/`blocked` require `error` present AND `error.code`'s
-///    `kind()` to match the status family; else contract violation.
-/// 5. `failed` requires `error` present; its code is reported as-is.
-///
-/// Any contract violation → `Failed(invalid_stage_output)`.
+/// The Plan-stage Gate. Wraps the shared `gate_stage` body with a
+/// (#86) pre-validation pass over `follow_up_requests` so a malformed
+/// follow-up is rejected as `Failed(invalid_follow_up_request)` BEFORE
+/// the shared body's existing Rule 2 (blocking-follow-up override)
+/// fires. The validator runs ONLY in the Plan Gate — `gate_execute`
+/// and `gate_verify` delegate to the same shared `gate_stage` body
+/// unchanged. The pure gate is the decision authority; the typed
+/// sub-reason wire string is re-derived in `run_plan_stage` for the
+/// `BlockedInfo.offending` text (the pure gate returns a single closed
+/// code).
 pub fn gate_plan(o: &StageOutput) -> GateOutcome {
-    // Rule 1: id-based validation (never provider-based).
-    if o.stage != StageId::Plan {
-        return GateOutcome::Failed(ReasonCode::InvalidStageOutput);
-    }
-    // Rule 1b: (#86) semantic follow-up validation precedes Rule 2.
     if validate_all_follow_up_requests(&o.follow_up_requests).is_err() {
         return GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest);
     }
-    // Rule 2: a blocking follow-up overrides everything.
-    if o.follow_up_requests
-        .iter()
-        .any(|f| f.kind == crate::stage::FollowUpKind::Blocking || f.blocks_current_job)
-    {
-        return GateOutcome::Blocked(ReasonCode::BlockingDependencyUnresolved);
-    }
-    match o.status {
-        StageStatus::Success => {
-            // Rule 3: success must carry no error.
-            if o.error.is_some() {
-                GateOutcome::Failed(ReasonCode::InvalidStageOutput)
-            } else {
-                GateOutcome::Proceed
-            }
-        }
-        StageStatus::Pending => match &o.error {
-            // Rule 4: pending requires a pending-family code.
-            Some(e) if e.code.kind() == ReasonKind::Pending => GateOutcome::Pending(e.code),
-            _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
-        },
-        StageStatus::Blocked => match &o.error {
-            // Rule 4: blocked requires a blocked-family code.
-            Some(e) if e.code.kind() == ReasonKind::Blocked => GateOutcome::Blocked(e.code),
-            _ => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
-        },
-        StageStatus::Failed => match &o.error {
-            // Rule 5: failed reports its own code as-is.
-            Some(e) => GateOutcome::Failed(e.code),
-            None => GateOutcome::Failed(ReasonCode::InvalidStageOutput),
-        },
-    }
+    gate_stage(StageId::Plan, o)
 }
 ```
+
+VERIFY: read `gate_stage` (the shared body) to confirm Rule 1 (stage id check) is still done by `gate_stage` itself for the Plan case (it is — `gate_stage(expected: StageId, o)` does `if o.stage != expected { return Failed(InvalidStageOutput); }`). The new `gate_plan` thus enforces the order: validate → (then shared body's) Rule 1 → Rule 2 → Rule 3/4/5. This matches the original plan's intent (validator BEFORE Rule 2) because the new validator runs FIRST, then `gate_stage` runs Rule 1 then Rule 2. Trace mentally with each new test from Step 3.5:
+- `malformed_follow_up_request_yields_failed_invalid_follow_up_request`: stage=Plan + empty title → validator returns `Err` → `Failed(InvalidFollowUpRequest)`. ✓
+- `well_formed_blocking_follow_up_still_blocks_after_validation_layer`: stage=Plan + well-formed blocker → validator returns `Ok` → `gate_stage` Rule 1 passes (stage=Plan) → Rule 2 fires (blocker) → `Blocked(BlockingDependencyUnresolved)`. ✓
+- `well_formed_non_blocking_follow_up_does_not_change_proceed`: stage=Plan + well-formed non-blocker + Success + no error → validator Ok → Rule 1 passes → Rule 2 no-op → status=Success → `Proceed`. ✓
+- `validator_does_not_run_for_execute_or_verify_gate`: stage=Execute + unsafe-label non-blocker + Success → `gate_execute` does NOT run validator → `gate_stage` Rule 1 passes (stage=Execute) → Rule 2 no-op (non-blocker) → status=Success → `Proceed`. ✓ (would fail if the validator ran for Execute.)
+
+All 7 new tests pass with this composition.
 
 - [ ] **Step 3.8: Run the gate tests to verify the new ones pass and the old ones still pass**
 
@@ -1367,6 +1426,27 @@ In `crates/master/src/workpad.rs` `#[cfg(test)] mod tests` (the existing tests b
             "no clause when empty: {body}"
         );
     }
+
+    #[test]
+    fn workpad_claim_with_empty_non_blocking_follow_ups_does_not_emit_key(/*D-IMP11*/) {
+        // D-IMP11 byte-stability pin: the canonical Workpad JSON block
+        // serialized from a `claim()` (default `non_blocking_follow_ups
+        // = vec![]`) MUST NOT carry the new key. This catches accidental
+        // removal of `skip_serializing_if = "Vec::is_empty"` in a future
+        // refactor — which would silently break every merged Phase-2c
+        // smoke test asserting byte-stable Workpad bodies (slice76,
+        // recovery_smoke, …).
+        let c = claim();
+        assert!(c.non_blocking_follow_ups.is_empty());
+        let s = serde_json::to_string(&c).expect("WorkpadClaim serializes");
+        assert!(
+            !s.contains("non_blocking_follow_ups"),
+            "empty Vec must be skipped on serialize (byte-stable): {s}"
+        );
+        // And the canonical JSON block parses round-trip without the key.
+        let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
+        assert!(back.non_blocking_follow_ups.is_empty());
+    }
 ```
 
 - [ ] **Step 4.2: Run the tests to verify they fail (field not defined yet)**
@@ -1377,28 +1457,11 @@ cargo test --package overmind --lib workpad::tests::workpad_claim_round_trips_wi
 
 Expected: compile error `no field 'non_blocking_follow_ups' on type 'WorkpadClaim'`.
 
-- [ ] **Step 4.3: Add the new field to `WorkpadClaim`**
+- [ ] **Step 4.3: Surgically INSERT the new field into `WorkpadClaim` (D-CR3)**
 
-In `crates/master/src/workpad.rs` (around line 60), update the struct:
+The current `WorkpadClaim` at `crates/master/src/workpad.rs:60-83` is a 12-field struct including `last_heartbeat_at: Option<String>` (#51-introduced). DO NOT replace the whole struct — surgically insert the new field. The insertion point is AFTER the existing `pub blocked: Option<BlockedInfo>,` line (currently at line 82), as the LAST field in the struct:
 
 ```rust
-/// Everything the Workpad records at the claim/blocked boundary.
-///
-/// NB: no `#[serde(deny_unknown_fields)]` here — it is incompatible
-/// with the `#[serde(flatten)]` on `blocked` and will fail to compile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkpadClaim {
-    pub job_id: String,
-    pub attempt_id: String,
-    pub issue_number: u64,
-    #[serde(serialize_with = "ser_state", deserialize_with = "de_state")]
-    pub state: WorkpadState,
-    pub workflow_ref: String,
-    pub workflow_hash: String,
-    pub account: String,
-    pub lane: String,
-    pub stage: String,
-    pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none", flatten)]
     pub blocked: Option<BlockedInfo>,
     /// (#86) Carry-forward evidence for validated non-blocking
@@ -1408,89 +1471,102 @@ pub struct WorkpadClaim {
     /// consumes this from durable Workpad state to drive GitHub
     /// follow-up issue creation + dependency linking. Default empty
     /// + skip-if-empty keeps merged-#71-#77 Workpad bodies byte-stable.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_blocking_follow_ups: Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>,
-}
 ```
 
-- [ ] **Step 4.4: Update the `claim()` helper in the workpad tests block to default the new field**
+Verify by READING the file BEFORE editing: every existing field (`job_id`, `attempt_id`, `issue_number`, `state`, `workflow_ref`, `workflow_hash`, `account`, `lane`, `stage`, `updated_at`, `last_heartbeat_at`, `blocked`) MUST remain byte-identical. The new field is INSERTED as the LAST struct field; nothing else is touched.
 
-Find the `fn claim()` test helper in `workpad.rs` (around line 453). It uses struct-literal init — add the new field:
+The `#[serde(default, skip_serializing_if = "Vec::is_empty")]` annotation mirrors the existing `last_heartbeat_at`'s `#[serde(default, skip_serializing_if = "Option::is_none")]` pattern — proven byte-stable for the empty case across the merged Phase-2a/2c Workpad bodies.
+
+- [ ] **Step 4.4: Update the `claim()` helper in the workpad tests block — add ONLY the new field line (D-CR3 + D-CR2 site 10)**
+
+Find the `fn claim()` test helper in `workpad.rs` (around line 453). It uses struct-literal init with 12 fields (matching the current `WorkpadClaim` definition, including `last_heartbeat_at`). DO NOT replace the function body — surgically INSERT ONE line `non_blocking_follow_ups: vec![],` at the end of the struct-literal init (right before the closing `}`). The existing 12 field assignments stay byte-identical. Example of the edit shape (do NOT replace verbatim — only ADD the new line at the bottom):
 
 ```rust
     fn claim() -> WorkpadClaim {
         WorkpadClaim {
-            job_id: "job-1".into(),
-            attempt_id: "job-1-1".into(),
-            issue_number: 7,
-            state: WorkpadState::Claimed,
-            workflow_ref: "OVERMIND_WORKFLOW.md@deadbee".into(),
-            workflow_hash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-                .into(),
-            account: "acct-1".into(),
-            lane: "lane-0".into(),
-            stage: "plan".into(),
-            updated_at: "2026-05-17T00:00:00Z".into(),
-            blocked: None,
-            non_blocking_follow_ups: vec![],
+            // ... all 12 existing fields stay byte-identical, including:
+            // job_id, attempt_id, issue_number, state, workflow_ref,
+            // workflow_hash, account, lane, stage, updated_at,
+            // last_heartbeat_at, blocked
+            // (read the file to confirm the exact existing values)
+            non_blocking_follow_ups: vec![],  // ← THIS IS THE ONLY NEW LINE
         }
     }
 ```
 
-(If the test fixture's exact field set differs from this template, preserve the existing fields and only ADD the new `non_blocking_follow_ups: vec![]` line — DO NOT touch the others.)
+The `vec![]` (empty Vec) default keeps the test's existing assertions unchanged — every test that previously rendered `claim()` and asserted on the body still sees a body with NO `non_blocking_follow_ups` key (because of `skip_serializing_if = "Vec::is_empty"`).
 
-- [ ] **Step 4.5: Update `render_workpad_body` to append the count clause**
+- [ ] **Step 4.4b: Update the remaining 12 `WorkpadClaim { ... }` struct-literal call sites (D-CR2)**
 
-In `crates/master/src/workpad.rs` (around line 85), modify `render_workpad_body`:
+Per D-CR2, there are 13 total `WorkpadClaim { ... }` struct-literal sites across the master crate. Step 4.4 covered site 10 (`workpad.rs:454`). This step covers the OTHER 12. For each site below, READ the existing struct literal first, then ADD EXACTLY ONE LINE `non_blocking_follow_ups: vec![],` at the end of the field list (right before the closing `}` of the struct-literal init). NO other change to the file.
+
+Sites to update (worktree-relative paths):
+
+1. `crates/master/src/claim.rs:85` — `block_invalid_workflow` function's `WorkpadClaim { ... }` init.
+2. `crates/master/src/claim.rs:159` — `claim_issue` function's `WorkpadClaim { ... }` init.
+3. `crates/master/src/pending_attach.rs:941` — `sample_claim` test helper.
+4. `crates/master/src/plan_gate.rs:489` — `write_workpad` function (the Plan-Gate-side site). NOTE: Task 4.9 also rewrites this function's signature; do the two edits in order — the new field addition first, the signature change second. Or combine them in Task 4.9. (Combined: see Task 4.9.)
+5. `crates/master/src/plan_gate.rs:1475` — the second `write_workpad`-style site (for the Execute/Verify orchestrator path). ADD ONLY `non_blocking_follow_ups: vec![]` — DO NOT touch the function signature here.
+6. `crates/master/src/pr_lifecycle.rs:401` — `write_pr_workpad` function.
+7. `crates/master/src/reconcile_guard.rs:983` — `pr_opened_claim` test helper.
+8. `crates/master/src/reconcile_guard.rs:1148` — inline struct-literal in a test.
+9. `crates/master/src/restart_recovery.rs:414` — test helper struct-literal.
+11. `crates/master/tests/dispatch_lifecycle.rs:1006` — inline struct-literal.
+12. `crates/master/tests/pending_attach_lifecycle.rs:122` — `wpclaim` helper.
+13. `crates/master/tests/recovery_smoke.rs:115` — `seed_claim` helper.
+14. `crates/master/tests/restart_recovery_lifecycle.rs:48` — `wp_claim` helper.
+
+For each site, the exact one-line patch is:
 
 ```rust
-/// Render the canonical Workpad comment body: the exact heading, a one
-/// line human summary, then the fenced ```json machine source of truth.
-pub fn render_workpad_body(c: &WorkpadClaim) -> String {
-    // Compact (single-line) on purpose: a pretty-printed value that
-    // itself contains a newline + ```` ``` ```` (e.g. a human_action
-    // echoing a fenced snippet) would let `extract_json_block` stop at
-    // a false terminator. With one line, the only `\n``` ` is the true
-    // closing fence. This is the machine source of truth all later
-    // Phase 2a slices (#42 reconcile, #51 dup-dispatch) parse.
-    let json = serde_json::to_string(c).expect("WorkpadClaim is always serializable");
-    let base_summary = match &c.blocked {
-        Some(b) => format!(
-            "**State:** `{}` — reason `{}` ({}). Action: {}",
-            c.state.as_str(),
-            b.reason,
-            b.offending,
-            b.human_action
-        ),
-        None => format!(
-            "**State:** `{}` — job `{}` (attempt `{}`), stage `{}`, workflow `{}`.",
-            c.state.as_str(),
-            c.job_id,
-            c.attempt_id,
-            c.stage,
-            c.workflow_ref
-        ),
-    };
+non_blocking_follow_ups: vec![],
+```
+
+After EVERY site is updated, run:
+
+```bash
+cargo build --workspace --release --locked
+```
+
+Expected: clean build, no errors. If a "missing field `non_blocking_follow_ups`" error appears, find the offending file by reading the error message and add the line. Re-run until clean. If MORE sites exist that the plan missed, ADD them to the list above and continue (the grep was point-in-time; future merged code could add a site — but verified empty as of origin/main 205f03b).
+
+Commit checkpoint after this step is OK (a separate commit per the lesson-9 "plan==code adjudication" pattern is acceptable but not required — the slice's clean-build state is the gate).
+
+- [ ] **Step 4.5: Surgically APPEND the count clause to the summary (D-CR4) — preserve the Workpad Liveness Exposure block byte-for-byte**
+
+The current `render_workpad_body` at `crates/master/src/workpad.rs:124-205` is multi-section: it builds `summary` (12 lines), then `summary.replace('\n', " ")` (1 line — D4 fence-safety guard), then the 5-line Workpad Liveness Exposure block (`liveness`), then returns `format!("{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n")` (1 line). DO NOT replace the function — surgically INSERT the count-clause logic AFTER the `summary.replace('\n', " ")` line (currently around line 156) and BEFORE the liveness block's `let last_heartbeat = ...` line.
+
+Read the file first. The exact insertion point is right after this line (existing):
+
+```rust
+    let summary = summary.replace('\n', " ");
+```
+
+Insert the following block immediately after it:
+
+```rust
     // (#86) When the gate proceeded AND non-blocking follow-ups were
-    // recorded, append a single human-readable clause to the summary.
-    // The clause is purely cosmetic — the canonical JSON block (above,
-    // serialized via `serde_json::to_string(c)`) carries the structured
-    // evidence that #87 consumes.
+    // recorded, append a single human-readable clause to the (already
+    // flattened) summary. The clause is purely cosmetic — the
+    // canonical JSON block (below, serialized via
+    // `serde_json::to_string(c)`) carries the structured evidence
+    // that #87 consumes. The clause contains no `\n` (a hyphen + space
+    // + count + " non-blocking follow-up(s) recorded"), so the
+    // existing D4 fence-safety guarantee is preserved.
     let summary = if c.state == WorkpadState::Planning && !c.non_blocking_follow_ups.is_empty() {
+        let n = c.non_blocking_follow_ups.len();
         format!(
-            "{base_summary} — {} non-blocking follow-up{} recorded",
-            c.non_blocking_follow_ups.len(),
-            if c.non_blocking_follow_ups.len() == 1 { "" } else { "s" }
+            "{summary} — {n} non-blocking follow-up{} recorded",
+            if n == 1 { "" } else { "s" }
         )
     } else {
-        base_summary
+        summary
     };
-    format!("{WORKPAD_HEADING}\n\n{summary}\n\n```json\n{json}\n```\n")
-}
 ```
+
+The Workpad Liveness Exposure block (`let last_heartbeat = ... let running = ... let liveness = format!(...)`) and the final `format!("{WORKPAD_HEADING}\n\n{summary}\n\n{liveness}\n\n```json\n{json}\n```\n")` stay BYTE-IDENTICAL. Verify by `git diff crates/master/src/workpad.rs` after the edit — the only changes should be the new struct field + the inserted count-clause block, nothing else.
 
 - [ ] **Step 4.6: Run the workpad tests**
 
@@ -1616,9 +1692,13 @@ In `crates/master/src/plan_gate.rs` `#[cfg(test)] mod orchestration_tests` (arou
 
 Expected: the four new tests fail with assertion errors (the field is empty / absent).
 
-- [ ] **Step 4.9: Thread the carry-forward population through `run_plan_stage` → `write_workpad`**
+- [ ] **Step 4.9: Thread the carry-forward population through `run_plan_stage` → `write_workpad` (D-IMP9 — collapse triple call to one)**
 
-The `write_workpad` helper currently takes `state`/`stage`/`reason`. Extend it to also accept the carry-forward Vec. In `crates/master/src/plan_gate.rs`, replace the existing `write_workpad` signature (around line 421) and the `WorkpadClaim` build (around line 428) with:
+The `write_workpad` helper currently takes `state`/`stage`/`reason`. Extend it to ALSO accept the carry-forward Vec. ALSO: per D-IMP9, compute `validate_all_follow_up_requests` ONCE per stage and reuse the result for both the offending message synthesis AND the carry-forward Vec — instead of calling it three times.
+
+In `crates/master/src/plan_gate.rs`:
+
+(a) Replace the existing `write_workpad` signature (around line 482) — its `WorkpadClaim` build needs ONE new field passed in (this is D-CR2 site 4):
 
 ```rust
 /// Render + write the Workpad for `state`/`stage`, carrying the reason
@@ -1636,33 +1716,25 @@ async fn write_workpad(
     >,
 ) -> Result<()> {
     let claim = WorkpadClaim {
-        job_id: job.job_id.clone(),
-        attempt_id: job.attempt_id.clone(),
-        issue_number: job.issue_number as u64,
-        state,
-        workflow_ref: job.workflow_ref.clone(),
-        workflow_hash: job.workflow_hash.clone(),
-        account: job.account.clone(),
-        lane: job.lane.clone(),
-        stage: stage.to_string(),
-        updated_at: now(),
-        blocked: reason.map(|(code, offending, action)| BlockedInfo {
-            reason: code.to_string(),
-            offending,
-            human_action: action,
-        }),
+        // ... ALL EXISTING FIELDS stay byte-identical, including
+        // last_heartbeat_at: job.last_heartbeat_at.clone()
+        // (read the current write_workpad's WorkpadClaim init to confirm
+        // every field — every existing field passes through unchanged).
+        // The NEW additive lines at the bottom of the struct-literal init
+        // are:
         non_blocking_follow_ups,
+        // ... rest of the existing fields (e.g., the blocked: reason.map(...) line)
     };
-    let body = render_workpad_body(&claim);
-    debug_assert!(body.starts_with(WORKPAD_HEADING));
-    upsert_workpad(store, job.issue_number as u64, &body).await?;
-    Ok(())
+    // EVERYTHING ELSE in the function (body rendering, debug_assert,
+    // upsert_workpad call) stays byte-identical.
 }
 ```
 
-Then update the TWO call sites in `run_plan_stage`:
+CRITICAL: read the existing `write_workpad` first. Its `WorkpadClaim` literal has these 12 fields TODAY (per file inspection): `job_id`, `attempt_id`, `issue_number`, `state`, `workflow_ref`, `workflow_hash`, `account`, `lane`, `stage`, `updated_at`, `last_heartbeat_at` (from `job.last_heartbeat_at.clone()`), `blocked` (the `reason.map(...)` expression). ADD `non_blocking_follow_ups: non_blocking_follow_ups,` (or just `non_blocking_follow_ups,` using field-init shorthand) at the end. Do NOT remove or rename any existing field.
 
-1. The first call (step 3 — initial `Planning` transition) passes `vec![]`:
+(b) Update the TWO call sites in `run_plan_stage`:
+
+The first call (step 3 — initial `Planning` transition) passes `vec![]`:
 
 ```rust
     // 3. Transition to planning (the stage is about to run).
@@ -1673,7 +1745,7 @@ Then update the TWO call sites in `run_plan_stage`:
     write_workpad(store, &job, WorkpadState::Planning, "plan", None, vec![]).await?;
 ```
 
-2. The second call (step 5 — outcome write) derives the carry-forward Vec from the validator AFTER the gate decides Proceed:
+The second call (step 5 — outcome write) computes `validate_all_follow_up_requests` ONCE, then pattern-matches:
 
 ```rust
     // 5. The gate decides — purely on status + Reason Code + the
@@ -1689,11 +1761,21 @@ Then update the TWO call sites in `run_plan_stage`:
         .set_job_state(&job.job_id, job_state, "plan", &now())
         .await
         .with_context(|| format!("transitioning job to {job_state}"))?;
+    // (#86 / D-IMP9) Compute the validator's result ONCE and reuse it
+    // for both the offending-message synthesis AND the carry-forward
+    // Vec. The pure gate already ran its own `is_err()` check; this
+    // second call returns either the same `Err((idx, rej))` (the gate
+    // returned `Failed(InvalidFollowUpRequest)`) or `Ok(non_blocking)`
+    // (the gate returned anything else; the Ok branch's Vec is the
+    // carry-forward evidence for the Proceed case, empty Vec otherwise).
+    let follow_up_validation = crate::follow_up_validation::validate_all_follow_up_requests(
+        &output.follow_up_requests,
+    );
     // `offending` carries the real diagnostic — the runner's
     // `error.message` (which includes the fallback sentinel hint when
     // the artifact was absent/unparseable), NOT the opaque summary.
     // When the outcome is Failed(InvalidFollowUpRequest), the
-    // validation sub-reason is re-derived (the pure gate doesn't carry
+    // validation sub-reason is surfaced (the pure gate doesn't carry
     // it) and prefixed onto the offending text so operators see the
     // specific contract violation in the Workpad.
     let reason = outcome.reason().map(|code| {
@@ -1703,9 +1785,7 @@ Then update the TWO call sites in `run_plan_stage`:
             .map(|e| e.message.clone())
             .unwrap_or_else(|| output.summary.clone());
         if outcome == GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest) {
-            if let Err((idx, rej)) = crate::follow_up_validation::validate_all_follow_up_requests(
-                &output.follow_up_requests,
-            ) {
+            if let Err((idx, rej)) = &follow_up_validation {
                 offending = format!(
                     "follow_up_requests[{idx}] invalid ({}): {offending}",
                     rej.as_str()
@@ -1714,17 +1794,11 @@ Then update the TWO call sites in `run_plan_stage`:
         }
         (code, offending, human_action(&outcome))
     });
-    // (#86) On Proceed, validate the follow-ups again (cheap; pure) and
-    // carry the non-blocking subset onto the Workpad as durable
-    // evidence. On any non-Proceed outcome, the carry-forward is empty
-    // — the typed reason already drives operator action.
-    let non_blocking = match outcome {
-        GateOutcome::Proceed => {
-            crate::follow_up_validation::validate_all_follow_up_requests(
-                &output.follow_up_requests,
-            )
-            .unwrap_or_default()
-        }
+    // (#86) Carry-forward evidence — populated ONLY on Proceed. On any
+    // non-Proceed outcome the carry-forward is empty (the typed reason
+    // already drives operator action).
+    let non_blocking = match (outcome, &follow_up_validation) {
+        (GateOutcome::Proceed, Ok(v)) => v.clone(),
         _ => Vec::new(),
     };
     write_workpad(store, &job, wp_state, "plan", reason, non_blocking).await?;
@@ -1732,6 +1806,8 @@ Then update the TWO call sites in `run_plan_stage`:
     Ok(outcome)
 }
 ```
+
+The `follow_up_validation` result is computed ONCE per stage execution (single call, single allocation for the Ok-Vec or the Err tuple); both the offending synthesis (which only fires when the gate returned `Failed(InvalidFollowUpRequest)` AND the validation result was `Err`) AND the carry-forward (which only fires when the gate returned `Proceed` AND the validation result was `Ok`) read from the same value.
 
 - [ ] **Step 4.10: Run all plan_gate + workpad tests to verify everything is green**
 
@@ -1836,6 +1912,14 @@ fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
         term_body.contains("non_blocking_follow_ups") || term_body.contains("carry"),
         "term body must describe the carry-forward seam"
     );
+    // D-IMP6 cross-reference: the term must mention the existing
+    // pr_lifecycle prior art (the defensive PR-time blocker check) so
+    // the relationship between the new validator and the merged
+    // `has_blocking_follow_up` is documented.
+    assert!(
+        term_body.contains("pr_lifecycle"),
+        "term body must cross-reference pr_lifecycle (D-IMP6 cross-link)"
+    );
 }
 ```
 
@@ -1853,7 +1937,7 @@ In `CONTEXT.md`, find the `**Non-Blocking Follow-up**:` term (around line 148). 
 
 ```markdown
 **Follow-up Request Validation**:
-The Phase-2 / Slice-4.1 (Issue #86) master-owned semantic-validation seam (`crates/master/src/follow_up_validation.rs`, pure no-I/O) that layers contract enforcement over the schema-only `parse_stage_output` for every `FollowUpRequest` parsed off a **Stage Output**. The four ordered validators (title → body → labels → dependency hints, first-match-wins) reject empty-after-trim titles/bodies, labels outside the GitHub-safe allowlist `^[A-Za-z0-9][A-Za-z0-9._/-]{0,49}$`, and `Depends-on:`/`Blocked-by:` hint lines in the body whose values fail the `(owner/repo)?#\d+` ref regex — each rejection carries the typed closed `FollowUpRejection` sub-reason (`empty_title` / `empty_body` / `unsafe_label` / `malformed_dependency_hint` / `unknown_kind`) with the offending position (label index or `body` line index). The **Plan Gate** runs the validator BEFORE its existing Rule 2 (blocking override) so a malformed *blocking* follow-up is fail-closed-rejected — `gate_plan` returns `Failed(invalid_follow_up_request)` (the new failed-family **Reason Code**) and `run_plan_stage` re-derives the typed sub-reason into `BlockedInfo.offending` (`follow_up_requests[i] invalid (sub_reason): ...`) so operators see the specific contract violation in the **Overmind Workpad**. On a clean validation + `Proceed`, every non-blocking entry (`kind == NonBlocking` AND `blocks_current_job == false`) is recorded on `WorkpadClaim.non_blocking_follow_ups` (`Vec<NonBlockingFollowUpEvidence { title, labels, depends_on }>`, default empty + `skip_serializing_if = "Vec::is_empty"` for byte-stable older bodies) — the durable carry-forward seam #87 reads to drive GitHub follow-up issue creation + dependency linking. The validator is library-public (`pub mod follow_up_validation` in `lib.rs`) so the **Verify Gate** and **PR Lifecycle** can adopt the same contract in a future slice; #86 wires only the Plan Gate to keep the additive blast radius minimal. It does NOT create GitHub follow-up issues, does NOT mutate the durable jobs table, and does NOT bump the schema-version migration.
+The Phase-2 / Slice-4.1 (Issue #86) master-owned semantic-validation seam (`crates/master/src/follow_up_validation.rs`, pure no-I/O) that layers contract enforcement over the schema-only `parse_stage_output` for every `FollowUpRequest` parsed off a **Stage Output**. The four ordered validators (title → body → labels → dependency hints, first-match-wins) reject empty-after-trim titles/bodies, labels outside the GitHub-safe allowlist `^[A-Za-z0-9][A-Za-z0-9._/-]{0,49}$`, and `Depends-on:`/`Blocked-by:` hint lines in the body whose values fail the `(owner/repo)?#\d+` ref regex — each rejection carries the typed closed `FollowUpRejection` sub-reason (`empty_title` / `empty_body` / `unsafe_label` / `malformed_dependency_hint` / `unknown_kind`) with the offending position (label index or `body` line index). The **Plan Gate** runs the validator INSIDE the `gate_plan` wrapper (NOT the shared `gate_stage` body, which is the `gate_execute`/`gate_verify` common path that stays unchanged) BEFORE delegating to `gate_stage` — so a malformed *blocking* follow-up is fail-closed-rejected: `gate_plan` returns `Failed(invalid_follow_up_request)` (the new failed-family **Reason Code**) and `run_plan_stage` re-derives the typed sub-reason into `BlockedInfo.offending` (`follow_up_requests[i] invalid (sub_reason): ...`) so operators see the specific contract violation in the **Overmind Workpad**. On a clean validation + `Proceed`, every non-blocking entry (`kind == NonBlocking` AND `blocks_current_job == false`) is recorded on `WorkpadClaim.non_blocking_follow_ups` (`Vec<NonBlockingFollowUpEvidence { title, labels, depends_on }>`, default empty + `skip_serializing_if = "Vec::is_empty"` for byte-stable older bodies) — the durable carry-forward seam #87 reads to drive GitHub follow-up issue creation + dependency linking. Complements the merged `pr_lifecycle::has_blocking_follow_up` (the defensive PR-time blocker check on Execute/Verify stage outputs) — the two are complementary not competing, and consolidation is deferred to #87. The validator is library-public (`pub mod follow_up_validation` in `lib.rs`) so the **Verify Gate** (`gate_verify` / `run_verify_stage` in `plan_gate.rs`) and **PR Lifecycle** (`pr_lifecycle.rs`) can adopt the same contract in a future slice; #86 wires only the Plan Gate to keep the additive blast radius minimal. It does NOT create GitHub follow-up issues, does NOT mutate the durable jobs table, and does NOT bump the schema-version migration.
 _Avoid_: follow-up parser, follow-up linter, follow-up gate, follow-up classifier
 
 ```
@@ -1900,24 +1984,37 @@ git commit -m "Issue 86: docs — CONTEXT.md Follow-up Request Validation term +
 
 The orchestration tests inside `plan_gate.rs` (the `mod orchestration_tests` block) already use this exact pattern — replicate it for an EXTERNAL integration test file (which forces `pub`-visibility of every dependency, exercising the public API the same way #87 will).
 
-- [ ] **Step 6.2: Write the integration test file**
+- [ ] **Step 6.2: Write the integration test file (with `InjectedRunner` inline stub — D-IMP10)**
+
+Per D-IMP10, `FakeStageRunner` is `#[cfg(test)]`-gated within `plan_gate.rs` and is NOT visible to integration tests. Define an inline `InjectedRunner` and use it everywhere. DO NOT import `FakeStageRunner` (the import will fail with "cannot find function").
 
 Create `crates/master/tests/follow_up_request_validation.rs`:
 
 ```rust
 //! Acceptance integration tests for Issue #86 — the Follow-up Request
 //! Stage Output Contract. Walks the full AC matrix end-to-end through
-//! `overmind::plan_gate::run_plan_stage`, using the same Fake stack the
-//! merged plan_gate orchestration tests use. This file exercises the
-//! PUBLIC API surface that #87 will consume.
+//! `overmind::plan_gate::run_plan_stage`, using an inline InjectedRunner
+//! (FakeStageRunner is #[cfg(test)]-gated in the master crate and
+//! invisible to integration tests). This file exercises the PUBLIC API
+//! surface that #87 will consume.
 
-use overmind::plan_gate::{
-    run_plan_stage, FakeStageRunner, GateOutcome, LocalStageRunner, StageRunner,
-};
-use overmind::stage::{FollowUpKind, FollowUpRequest, ReasonCode, StageError, StageId, StageOutput, StageStatus};
+use anyhow::Result;
+use async_trait::async_trait;
+use overmind::plan_gate::{run_plan_stage, GateOutcome, StageRunner};
+use overmind::stage::{FollowUpKind, FollowUpRequest, ReasonCode, StageId, StageOutput, StageStatus};
 use overmind::state::{JobRow, StateStore};
+use overmind::workflow::RenderedStage;
 use overmind::workpad::{extract_json_block, FakeWorkpadStore, WorkpadStore};
 use std::io::Write;
+
+struct InjectedRunner(StageOutput);
+
+#[async_trait]
+impl StageRunner for InjectedRunner {
+    async fn run_stage(&self, _stage_id: &str, _stage: &RenderedStage) -> Result<StageOutput> {
+        Ok(self.0.clone())
+    }
+}
 
 const VALID_WF: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: shell\n    command: \"true\"\n  - id: execute\n    runner: claude\n    prompt_template: \"do {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"cargo test --workspace\"\n---\n# docs\n";
 
@@ -2013,7 +2110,7 @@ async fn ac1_well_formed_blocking_follow_up_blocks_parent_without_github_issue()
         labels: vec!["dependency".to_string()],
         blocks_current_job: true,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(
         g,
@@ -2042,7 +2139,7 @@ async fn ac1_well_formed_non_blocking_follow_up_proceeds_and_is_carried_forward(
         labels: vec!["tech-debt".to_string()],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Proceed);
     let v = workpad_json(&fx).await;
@@ -2067,7 +2164,7 @@ async fn ac2_empty_title_rejected_with_typed_sub_reason_in_offending() {
         labels: vec![],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest));
     let v = workpad_json(&fx).await;
@@ -2086,7 +2183,7 @@ async fn ac2_empty_body_rejected_with_typed_sub_reason() {
         labels: vec![],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest));
     let v = workpad_json(&fx).await;
@@ -2104,7 +2201,7 @@ async fn ac2_unsafe_label_rejected_with_typed_sub_reason() {
         labels: vec!["good".to_string(), "bad,csv".to_string()],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest));
     let v = workpad_json(&fx).await;
@@ -2123,7 +2220,7 @@ async fn ac2_malformed_dependency_hint_rejected_with_typed_sub_reason() {
         labels: vec![],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Failed(ReasonCode::InvalidFollowUpRequest));
     let v = workpad_json(&fx).await;
@@ -2144,7 +2241,7 @@ async fn ac3_blocking_follow_up_drives_parent_blocked_without_github_call() {
         labels: vec![],
         blocks_current_job: true,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(
         g,
@@ -2172,7 +2269,7 @@ async fn ac4_non_blocking_carry_forward_does_not_change_parent_state() {
         labels: vec!["nb".to_string()],
         blocks_current_job: false,
     }]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Proceed);
     let row = fx.state.find_job_by_issue(86).await.unwrap().unwrap();
@@ -2210,7 +2307,7 @@ async fn ac6_multiple_non_blocking_follow_ups_are_all_carried_forward_in_order()
             blocks_current_job: false,
         },
     ]);
-    let runner = FakeStageRunner::new(out);
+    let runner = InjectedRunner(out);
     let g = run(&fx, &runner).await;
     assert_eq!(g, GateOutcome::Proceed);
     let v = workpad_json(&fx).await;
@@ -2224,35 +2321,19 @@ async fn ac6_multiple_non_blocking_follow_ups_are_all_carried_forward_in_order()
 }
 ```
 
-- [ ] **Step 6.3: Sanity-check the integration test paths and public-API access**
+- [ ] **Step 6.3: Sanity-check the build and public-API access**
 
-Some of the imports above (`overmind::plan_gate::FakeStageRunner`, `overmind::plan_gate::LocalStageRunner`, etc.) MAY require `#[cfg(test)]`-gated items to be made `pub` for integration tests. The merged Phase-2c integration tests already access these — verify by running:
+The InjectedRunner stub above is the primary path (per D-IMP10). Verify the build compiles:
 
 ```bash
 cargo build --tests --package overmind 2>&1 | tail -20
 ```
 
-If the build fails with "private function" / "trait `StageRunner` not in scope", trace which item needs to be exposed. The historical pattern is to gate-it-properly: `#[cfg(any(test, feature = "test-utils"))] pub use ...` OR to move the Fake stack to a separate `test_helpers` module that is `pub` under `#[cfg(test)]`. **DO NOT** widen the public API surface beyond what is needed — if `FakeStageRunner` is gate-restricted to `mod runner_tests` inside plan_gate.rs, replicate the minimal stub inline in this integration test file (e.g., write a one-off `struct InjectedRunner(StageOutput);` that implements `StageRunner` and returns the injected output). This is the cleaner path — copy the minimal stub.
+If the build fails with "trait `StageRunner` not in scope" or "function `run_plan_stage` is private", inspect the error — `StageRunner`, `run_plan_stage`, `GateOutcome`, `WorkpadStore`, `extract_json_block`, `FakeWorkpadStore`, `StateStore`, `JobRow`, `RenderedStage` are ALL `pub` per the controller's pre-execution verification (D-IMP10). If a build error indicates any of these is unexpectedly private, halt and report — this would be a regression in the public API surface that violates D-IMP10's verification.
 
-If the inline stub is needed, here is the minimal addition for the integration test file (add it at the top, BEFORE the `Fx` struct):
+`async_trait::async_trait` is a workspace dep (already pinned in `crates/master/Cargo.toml`); the import compiles. If the build complains about `async_trait` not being a dev-dep visible to integration tests, the workspace exposes it via `[dependencies]` so it's available — no Cargo.toml change needed.
 
-```rust
-use anyhow::Result;
-use async_trait::async_trait;
-use overmind::plan_gate::StageRunner;
-use overmind::workflow::RenderedStage;
-
-struct InjectedRunner(StageOutput);
-
-#[async_trait]
-impl StageRunner for InjectedRunner {
-    async fn run_stage(&self, _stage_id: &str, _stage: &RenderedStage) -> Result<StageOutput> {
-        Ok(self.0.clone())
-    }
-}
-```
-
-Then replace `FakeStageRunner::new(out)` with `InjectedRunner(out)` everywhere in this file. The historical orchestration tests in `plan_gate.rs` use `FakeStageRunner` because they're co-located; this external integration test uses the equivalent stub. **The contract being tested is identical — the gate decision and the Workpad shape — only the test plumbing differs.**
+The historical co-located orchestration tests in `plan_gate.rs` use `FakeStageRunner` (a private `#[cfg(test)]` type) because they share the crate's test build. This external integration test uses the equivalent inline stub. **The contract being tested is identical — the gate decision and the Workpad shape — only the test plumbing differs.**
 
 - [ ] **Step 6.4: Run the integration test file**
 

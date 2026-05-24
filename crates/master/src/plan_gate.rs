@@ -515,23 +515,27 @@ async fn write_workpad(
     follow_up_evidence: Option<Vec<crate::follow_up_validation::FollowUpEvidence>>,
     // (#87) Same semantics for the created-follow-ups record.
     created_follow_ups: Option<Vec<crate::follow_up_issue_creation::CreatedFollowUp>>,
+    // (#90) Same semantics for the held-follow-ups record.
+    held_follow_ups: Option<Vec<crate::follow_up_issue_creation::HeldFollowUp>>,
 ) -> Result<()> {
     // (gemini G2) Collapse what was three sequential `store.find +
     // parse` round-trips (one per preservation helper) into ONE read
     // when ANY arg is `None`. The typical Execute/Verify lifecycle
-    // write passes `None, None, None` (preserve all three) — that
-    // path now runs exactly ONE `store.find` instead of three.
+    // write passes `None, None, None, None` (preserve all four) —
+    // that path now runs exactly ONE `store.find` instead of four.
     let need_read = non_blocking_follow_ups.is_none()
         || follow_up_evidence.is_none()
-        || created_follow_ups.is_none();
+        || created_follow_ups.is_none()
+        || held_follow_ups.is_none();
     let prior = if need_read {
         preserved_carry_forwards(store, job.issue_number as u64).await?
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
     let non_blocking_follow_ups = non_blocking_follow_ups.unwrap_or(prior.0);
     let follow_up_evidence = follow_up_evidence.unwrap_or(prior.1);
     let created_follow_ups = created_follow_ups.unwrap_or(prior.2);
+    let held_follow_ups = held_follow_ups.unwrap_or(prior.3);
     let claim = WorkpadClaim {
         job_id: job.job_id.clone(),
         attempt_id: job.attempt_id.clone(),
@@ -552,7 +556,7 @@ async fn write_workpad(
         non_blocking_follow_ups,
         follow_up_evidence,
         created_follow_ups,
-        held_follow_ups: vec![],
+        held_follow_ups,
     };
     let body = render_workpad_body(&claim);
     debug_assert!(body.starts_with(WORKPAD_HEADING));
@@ -561,18 +565,19 @@ async fn write_workpad(
 }
 
 /// (gemini G2 collapse — replaces the three former `preserved_*`
-/// helpers from #86 G1 + #87.) Read the parent Workpad ONCE and return
-/// the three carry-forward Vecs as a single triple
-/// `(non_blocking_follow_ups, follow_up_evidence, created_follow_ups)`.
-/// The Execute/Verify/PR-Lifecycle lifecycle pattern passes `None` for
-/// all three preservation args; this helper turns that into a SINGLE
-/// `store.find + parse` round-trip instead of three.
+/// helpers from #86 G1 + #87; extended to a 4-tuple in #90.) Read the
+/// parent Workpad ONCE and return the four carry-forward Vecs as a
+/// single 4-tuple `(non_blocking_follow_ups, follow_up_evidence,
+/// created_follow_ups, held_follow_ups)`. The Execute/Verify/PR-
+/// Lifecycle lifecycle pattern passes `None` for all four preservation
+/// args; this helper turns that into a SINGLE `store.find + parse`
+/// round-trip instead of four.
 ///
-/// Returns `(vec![], vec![], vec![])` when no Workpad exists or the
-/// JSON block can't be parsed (e.g., a pre-#86 / pre-#87 body without
-/// the fields). Preserves the #86 G1 fail-soft semantics — a missing
-/// or malformed Workpad is NOT an error; the slice writes a fresh
-/// claim instead.
+/// Returns `(vec![], vec![], vec![], vec![])` when no Workpad exists
+/// or the JSON block can't be parsed (e.g., a pre-#86 / pre-#87 body
+/// without the fields). Preserves the #86 G1 fail-soft semantics —
+/// a missing or malformed Workpad is NOT an error; the slice writes
+/// a fresh claim instead.
 async fn preserved_carry_forwards(
     store: &dyn WorkpadStore,
     issue: u64,
@@ -580,20 +585,22 @@ async fn preserved_carry_forwards(
     Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>,
     Vec<crate::follow_up_validation::FollowUpEvidence>,
     Vec<crate::follow_up_issue_creation::CreatedFollowUp>,
+    Vec<crate::follow_up_issue_creation::HeldFollowUp>,
 )> {
     let Some(wp) = store.find(issue).await? else {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
     let Some(json) = crate::workpad::extract_json_block(&wp.body) else {
-        return Ok((Vec::new(), Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     };
     match serde_json::from_str::<WorkpadClaim>(&json) {
         Ok(claim) => Ok((
             claim.non_blocking_follow_ups,
             claim.follow_up_evidence,
             claim.created_follow_ups,
+            claim.held_follow_ups,
         )),
-        Err(_) => Ok((Vec::new(), Vec::new(), Vec::new())),
+        Err(_) => Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new())),
     }
 }
 
@@ -698,6 +705,7 @@ pub async fn run_plan_stage(
         Some(vec![]), // non_blocking (seed empty)
         Some(vec![]), // follow_up_evidence (seed empty)
         Some(vec![]), // created_follow_ups (seed empty)
+        Some(vec![]), // held_follow_ups (seed empty)
     )
     .await?;
 
@@ -800,6 +808,7 @@ pub async fn run_plan_stage(
         reason,
         Some(non_blocking),
         Some(follow_up_evidence_vec),
+        None,
         None,
     )
     .await?;
@@ -932,6 +941,7 @@ pub async fn run_execute_stage(
         None,
         None,
         None,
+        None,
     )
     .await?;
 
@@ -971,7 +981,10 @@ pub async fn run_execute_stage(
     });
     // (gemini G1) Execute-stage outcome write also PRESERVES the
     // Plan-stage carry-forward via `None`.
-    write_workpad(store, &job, wp_state, "execute", reason, None, None, None).await?;
+    write_workpad(
+        store, &job, wp_state, "execute", reason, None, None, None, None,
+    )
+    .await?;
 
     Ok(outcome)
 }
@@ -1095,6 +1108,7 @@ pub async fn run_verify_stage(
         None,
         None,
         None,
+        None,
     )
     .await?;
 
@@ -1180,7 +1194,10 @@ pub async fn run_verify_stage(
         })
     };
     // (gemini G1) Verify-stage outcome write PRESERVES the carry-forward.
-    write_workpad(store, &job, wp_state, "verify", reason, None, None, None).await?;
+    write_workpad(
+        store, &job, wp_state, "verify", reason, None, None, None, None,
+    )
+    .await?;
 
     Ok(outcome)
 }
@@ -5061,6 +5078,7 @@ mod orchestration_tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("write_workpad preservation path");
@@ -5194,6 +5212,7 @@ mod orchestration_tests {
             None, // preserve non_blocking
             None, // preserve follow_up_evidence
             None, // preserve created_follow_ups
+            None, // preserve held_follow_ups
         )
         .await
         .expect("preservation collapse path");

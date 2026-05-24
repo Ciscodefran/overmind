@@ -1209,6 +1209,94 @@ mod pr_lifecycle_tests {
     }
 
     #[test]
+    fn pr_body_overmind_evidence_section_carries_merge_readiness_bullets_and_json() {
+        // (#88) AC1/AC2/AC3 integration check: compose_pr_body's
+        // "## Overmind Evidence" section carries the merge-readiness
+        // bullets AND the fenced JSON block (single-line, machine-
+        // parseable). The body uses build_merge_readiness_evidence on
+        // the JobRow + Stage Outputs from the fixture helpers, mirroring
+        // open_pr's production wiring.
+        let job = job_row();
+        let plan = so(
+            StageId::Plan,
+            StageStatus::Success,
+            "plan ready",
+            &[],
+            vec![],
+        );
+        let execute = so(
+            StageId::Execute,
+            StageStatus::Success,
+            "impl complete",
+            &["risk-notes: low; covered by tests"],
+            vec![],
+        );
+        let verify = so(
+            StageId::Verify,
+            StageStatus::Success,
+            "validation run",
+            &["check-passed: lint + cargo + cidr"],
+            vec![],
+        );
+        let ev = crate::merge_readiness_evidence::build_merge_readiness_evidence(
+            &job,
+            Some(&plan),
+            Some(&execute),
+            Some(&verify),
+        );
+        let inputs = PrBodyInputs {
+            merge_readiness: ev,
+            ..full_inputs(&job)
+        };
+        let body = compose_pr_body(&inputs);
+        // The Overmind Evidence section carries the bullets.
+        let evidence_offset = body
+            .find("## Overmind Evidence")
+            .expect("Overmind Evidence section present");
+        let evidence_section = &body[evidence_offset..];
+        assert!(
+            evidence_section.contains("- merge-readiness:"),
+            "merge-readiness bullet: {evidence_section}"
+        );
+        assert!(
+            evidence_section.contains("- required-checks-observed:"),
+            "required-checks bullet: {evidence_section}"
+        );
+        assert!(
+            evidence_section.contains("- validation-status:"),
+            "validation-status bullet: {evidence_section}"
+        );
+        assert!(
+            evidence_section.contains("- review-approval: not-observed"),
+            "review-approval bullet: {evidence_section}"
+        );
+        assert!(
+            evidence_section.contains("- audit: job_id="),
+            "audit bullet: {evidence_section}"
+        );
+        // The fenced JSON block is present, single-line content.
+        assert!(
+            evidence_section.contains("```json\n"),
+            "fenced JSON block opener: {evidence_section}"
+        );
+        // Parse the JSON block back to verify it's machine-parseable (AC3).
+        let json_start = evidence_section
+            .find("```json\n")
+            .expect("```json\\n start fence")
+            + "```json\n".len();
+        let json_end = evidence_section[json_start..]
+            .find("\n```")
+            .expect("\\n``` closing fence");
+        let json_inner = &evidence_section[json_start..json_start + json_end];
+        let v: serde_json::Value =
+            serde_json::from_str(json_inner).expect("JSON block is machine-parseable");
+        assert_eq!(
+            v["status"], "policy_missing",
+            "Phase 2 always reports policy_missing"
+        );
+    }
+
+    #[test]
     fn overmind_evidence_section_has_ref_hash_paths_digest_branch() {
         let job = job_row();
         let body = compose_pr_body(&full_inputs(&job));

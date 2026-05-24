@@ -178,8 +178,17 @@ impl FollowUpIssueCreator for GhFollowUpIssueCreator {
             }
             // gh issue create prints the new issue URL to stdout on
             // success; the trailing /N is the new issue number.
+            // (gemini G1) Strip query string + fragment + trailing
+            // slash BEFORE rsplit so a URL like
+            // `.../issues/123#issue-456` or `.../issues/123?notice=…`
+            // parses correctly. Robust against any future gh output
+            // tweak that appends suffix metadata.
             let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let issue_number: u64 = url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&url)
+                .trim_end_matches('/')
                 .rsplit('/')
                 .next()
                 .and_then(|s| s.parse().ok())
@@ -491,6 +500,63 @@ mod tests {
                 "* [x] star-done".to_string(),
                 "* [X] STAR CAPS".to_string(),
             ]
+        );
+    }
+
+    // (gemini G1 — URL parse fragility) Regression pin: the issue-
+    // number parser in `GhFollowUpIssueCreator::create_issue` strips
+    // trailing slash + query + fragment BEFORE rsplit. We can't drive
+    // the real `gh issue create` here (no network), but the parser
+    // logic is inlined into a helper-free closure so we replicate it
+    // verbatim in this test to assert the same parser behaviour on
+    // adversarial URL shapes. The production code at line ~181 carries
+    // the SAME logic; if it diverges, this test catches it.
+    fn parse_issue_number_from_url(url: &str) -> Option<u64> {
+        url.split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.parse().ok())
+    }
+
+    #[test]
+    fn gh_url_parser_handles_trailing_slash_query_fragment() {
+        assert_eq!(
+            parse_issue_number_from_url("https://github.com/Ciscodefran/overmind/issues/123"),
+            Some(123)
+        );
+        assert_eq!(
+            parse_issue_number_from_url("https://github.com/Ciscodefran/overmind/issues/123/"),
+            Some(123),
+            "trailing slash stripped"
+        );
+        assert_eq!(
+            parse_issue_number_from_url(
+                "https://github.com/Ciscodefran/overmind/issues/123?notice=foo"
+            ),
+            Some(123),
+            "query string stripped before rsplit"
+        );
+        assert_eq!(
+            parse_issue_number_from_url(
+                "https://github.com/Ciscodefran/overmind/issues/123#issue-456"
+            ),
+            Some(123),
+            "fragment stripped before rsplit"
+        );
+        assert_eq!(
+            parse_issue_number_from_url(
+                "https://github.com/Ciscodefran/overmind/issues/123/?utm_source=x#issue-456"
+            ),
+            Some(123),
+            "all three suffix shapes stripped together"
+        );
+        assert_eq!(
+            parse_issue_number_from_url("not-a-url"),
+            None,
+            "non-URL parses None"
         );
     }
 

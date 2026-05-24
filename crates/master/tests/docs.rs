@@ -213,3 +213,55 @@ fn context_defines_recovery_smoke_after_workpad_pending_attach_guide() {
         );
     }
 }
+
+#[test]
+fn context_defines_follow_up_request_validation_after_non_blocking_follow_up() {
+    let s = std::fs::read_to_string("../../CONTEXT.md")
+        .expect("CONTEXT.md must be readable from the master test cwd");
+    let fuv = s
+        .find("**Follow-up Request Validation**:")
+        .expect("CONTEXT.md must define 'Follow-up Request Validation'");
+    let prior = s
+        .find("**Non-Blocking Follow-up**:")
+        .expect("CONTEXT.md must define 'Non-Blocking Follow-up' (the term Follow-up Request Validation ordering depends on)");
+    assert!(
+        fuv > prior,
+        "'Follow-up Request Validation' must appear AFTER 'Non-Blocking Follow-up' in CONTEXT.md (fuv offset={fuv}, prior offset={prior})"
+    );
+    // House style: `_Avoid_:` clause must follow the term in the same
+    // paragraph. The term is a single dense paragraph covering the
+    // validator + closed enum + carry-forward + cross-references, so it
+    // legitimately runs longer than the more compact merged terms — the
+    // bound is "in the same paragraph", verified by `_Avoid_:` appearing
+    // before the NEXT bold term (`**`). 3500 is a comfortable ceiling.
+    let term_section = &s[fuv..];
+    let avoid_offset = term_section.find("_Avoid_:").expect(
+        "Follow-up Request Validation term must include an `_Avoid_:` clause in the house style",
+    );
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause should appear within ~3500 chars of the term start (was {avoid_offset})"
+    );
+    // The term body must mention the typed code + the seam to #87.
+    let term_body = &term_section[..avoid_offset];
+    assert!(
+        term_body.contains("invalid_follow_up_request"),
+        "term body must name the typed ReasonCode wire string"
+    );
+    assert!(
+        term_body.contains("FollowUpRejection"),
+        "term body must name the typed sub-reason enum (FollowUpRejection)"
+    );
+    assert!(
+        term_body.contains("non_blocking_follow_ups") || term_body.contains("carry"),
+        "term body must describe the carry-forward seam"
+    );
+    // D-IMP6 cross-reference: the term must mention the existing
+    // pr_lifecycle prior art (the defensive PR-time blocker check) so
+    // the relationship between the new validator and the merged
+    // `has_blocking_follow_up` is documented.
+    assert!(
+        term_body.contains("pr_lifecycle"),
+        "term body must cross-reference pr_lifecycle (D-IMP6 cross-link)"
+    );
+}

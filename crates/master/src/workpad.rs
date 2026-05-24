@@ -80,6 +80,15 @@ pub struct WorkpadClaim {
     pub last_heartbeat_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", flatten)]
     pub blocked: Option<BlockedInfo>,
+    /// (#86) Carry-forward evidence for validated non-blocking
+    /// follow-up requests. Populated by the Plan Gate's
+    /// `run_plan_stage` when the gate proceeds AND the Stage Output
+    /// carried at least one well-formed non-blocking follow-up. #87
+    /// consumes this from durable Workpad state to drive GitHub
+    /// follow-up issue creation + dependency linking. Default empty
+    /// + skip-if-empty keeps merged-#71-#77 Workpad bodies byte-stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_blocking_follow_ups: Vec<crate::follow_up_validation::NonBlockingFollowUpEvidence>,
 }
 
 fn ser_state<S: serde::Serializer>(s: &WorkpadState, ser: S) -> Result<S::Ok, S::Error> {
@@ -154,6 +163,29 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
     // AC2 running value; behavior-preserving for every current static
     // human_action (none contain newlines).
     let summary = summary.replace('\n', " ");
+    // (#86) When non-blocking follow-ups are recorded, append a single
+    // human-readable clause to the (already flattened) summary. The
+    // clause is purely cosmetic — the canonical JSON block (below,
+    // serialized via `serde_json::to_string(c)`) carries the structured
+    // evidence that #87 consumes. The clause contains no `\n` (a hyphen
+    // + space + count + " non-blocking follow-up(s) recorded"), so the
+    // existing D4 fence-safety guarantee is preserved.
+    //
+    // (gemini G3) The clause renders whenever the field is non-empty,
+    // not just on `Planning`. Paired with the gemini-G1 carry-forward
+    // preservation across stage transitions, this keeps the human
+    // summary in sync with the durable carry-forward through the
+    // Executing/Verifying/Pending/Blocked/PrOpened/Failed states — the
+    // operator-visible count never disappears mid-lifecycle.
+    let summary = if c.non_blocking_follow_ups.is_empty() {
+        summary
+    } else {
+        let n = c.non_blocking_follow_ups.len();
+        format!(
+            "{summary} — {n} non-blocking follow-up{} recorded",
+            if n == 1 { "" } else { "s" }
+        )
+    };
     // AC2 (#51) Workpad Liveness Exposure: a deterministic, e2e- and
     // unit-greppable status block exposing the five AC2 items WHEN THE
     // WORKPAD IS OBSERVED. Phase-2a stages run synchronously (no
@@ -464,6 +496,7 @@ mod workpad_tests {
             updated_at: "2026-05-16T00:00:00Z".into(),
             last_heartbeat_at: None,
             blocked: None,
+            non_blocking_follow_ups: vec![],
         }
     }
 
@@ -734,5 +767,171 @@ mod workpad_tests {
             ),
             "running value must be the newline-flattened single line"
         );
+    }
+
+    #[test]
+    fn workpad_claim_round_trips_with_non_blocking_follow_ups_field() {
+        // The new #86 field is optional + skipped when empty for
+        // backward compatibility with merged-#71-#77 Workpad bodies
+        // (which never carry the field).
+        let mut c = claim();
+        c.non_blocking_follow_ups =
+            vec![crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "Migrate auth".into(),
+                labels: vec!["tech-debt".into()],
+                depends_on: vec!["#42".into()],
+            }];
+        let s = serde_json::to_string(&c).unwrap();
+        // The new key is present when populated.
+        assert!(
+            s.contains("non_blocking_follow_ups"),
+            "populated field is serialized: {s}"
+        );
+        // Round-trip preserves the structured shape.
+        let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.non_blocking_follow_ups.len(), 1);
+        assert_eq!(back.non_blocking_follow_ups[0].title, "Migrate auth");
+        assert_eq!(back.non_blocking_follow_ups[0].depends_on, vec!["#42"]);
+    }
+
+    #[test]
+    fn workpad_claim_with_empty_non_blocking_follow_ups_is_omitted() {
+        // skip_serializing_if = "Vec::is_empty" keeps existing Workpad
+        // bodies byte-stable (no new key when the field is empty).
+        let c = claim();
+        assert!(c.non_blocking_follow_ups.is_empty(), "default is empty Vec");
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(
+            !s.contains("non_blocking_follow_ups"),
+            "empty field is omitted: {s}"
+        );
+    }
+
+    #[test]
+    fn workpad_body_summary_appends_count_clause_when_planning_and_evidence_present() {
+        let mut c = claim();
+        c.state = WorkpadState::Planning;
+        c.non_blocking_follow_ups = vec![
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "x".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "y".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+        ];
+        let body = render_workpad_body(&c);
+        // The summary line carries the new clause.
+        assert!(
+            body.contains("2 non-blocking follow-ups recorded"),
+            "summary carries the clause: {body}"
+        );
+        // The canonical JSON block still parses cleanly and has the
+        // structured field.
+        let json = extract_json_block(&body).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["non_blocking_follow_ups"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn workpad_body_summary_singular_clause_when_exactly_one_follow_up() {
+        // Pluralization branch coverage: n=1 emits `follow-up` (no `s`).
+        let mut c = claim();
+        c.state = WorkpadState::Planning;
+        c.non_blocking_follow_ups =
+            vec![crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "only".into(),
+                labels: vec![],
+                depends_on: vec![],
+            }];
+        let body = render_workpad_body(&c);
+        assert!(
+            body.contains("1 non-blocking follow-up recorded"),
+            "singular form (no trailing 's') for n=1: {body}"
+        );
+        assert!(
+            !body.contains("1 non-blocking follow-ups recorded"),
+            "plural form must not appear for n=1: {body}"
+        );
+    }
+
+    #[test]
+    fn gemini_g3_workpad_body_summary_renders_count_clause_for_non_planning_active_states() {
+        // (gemini G3) The carry-forward count clause must remain
+        // visible across every state that legitimately carries
+        // non-blocking follow-ups — not just `Planning`. Paired with
+        // the gemini-G1 preservation across stage transitions, this
+        // keeps the operator-visible count in sync with the durable
+        // carry-forward through Executing, Verifying, PrOpened,
+        // Pending, Blocked, Failed.
+        let mut c = claim();
+        c.non_blocking_follow_ups = vec![
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "x".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+            crate::follow_up_validation::NonBlockingFollowUpEvidence {
+                title: "y".into(),
+                labels: vec![],
+                depends_on: vec![],
+            },
+        ];
+        // Spot-check each state that the carry-forward can be observed
+        // in. The clause renders regardless of state when the Vec is
+        // populated; the JSON block also carries the structured field.
+        for state in [
+            WorkpadState::Executing,
+            WorkpadState::Verifying,
+            WorkpadState::PrOpened,
+            WorkpadState::Pending,
+            WorkpadState::Blocked,
+            WorkpadState::Failed,
+        ] {
+            c.state = state;
+            let body = render_workpad_body(&c);
+            assert!(
+                body.contains("2 non-blocking follow-ups recorded"),
+                "state {state:?}: clause present even when not Planning: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn workpad_body_summary_unchanged_when_evidence_empty() {
+        // Backward compatibility: when the field is empty, the existing
+        // summary format is byte-identical to merged-#71-#77 behavior.
+        let mut c = claim();
+        c.state = WorkpadState::Planning;
+        assert!(c.non_blocking_follow_ups.is_empty());
+        let body = render_workpad_body(&c);
+        assert!(
+            !body.contains("non-blocking follow-ups recorded"),
+            "no clause when empty: {body}"
+        );
+    }
+
+    #[test]
+    fn workpad_claim_with_empty_non_blocking_follow_ups_does_not_emit_key(/*D-IMP11*/) {
+        // D-IMP11 byte-stability pin: the canonical Workpad JSON block
+        // serialized from a `claim()` (default `non_blocking_follow_ups
+        // = vec![]`) MUST NOT carry the new key. This catches accidental
+        // removal of `skip_serializing_if = "Vec::is_empty"` in a future
+        // refactor — which would silently break every merged Phase-2c
+        // smoke test asserting byte-stable Workpad bodies (slice76,
+        // recovery_smoke, …).
+        let c = claim();
+        assert!(c.non_blocking_follow_ups.is_empty());
+        let s = serde_json::to_string(&c).expect("WorkpadClaim serializes");
+        assert!(
+            !s.contains("non_blocking_follow_ups"),
+            "empty Vec must be skipped on serialize (byte-stable): {s}"
+        );
+        // And the canonical JSON block parses round-trip without the key.
+        let back: WorkpadClaim = serde_json::from_str(&s).unwrap();
+        assert!(back.non_blocking_follow_ups.is_empty());
     }
 }

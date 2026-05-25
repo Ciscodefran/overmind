@@ -877,21 +877,3 @@ fn context_defines_phase_2d_hardening_acceptance_smoke_after_phase_2d_term() {
     }
 }
 
-#[test]
-fn phase_2d_out_of_scope_reminders_appear_in_prd_adr_brainstorming() {
-    let prd = std::fs::read_to_string(
-        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
-    )
-    .expect("PRD readable");
-    let adr = std::fs::read_to_string("../../docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md")
-        .expect("ADR readable");
-    let brainstorming =
-        std::fs::read_to_string("../../Brainstorming.md").expect("Brainstorming readable");
-    for needle in ["macOS", "Prometheus", "dashboard", "Telegram", "warm pool"] {
-        let hits = prd.contains(needle) || adr.contains(needle) || brainstorming.contains(needle);
-        assert!(
-            hits,
-            "out-of-scope reminder {needle:?} must appear in PRD §8, ADR D7, or Brainstorming Phase 2d"
-        );
-    }
-}

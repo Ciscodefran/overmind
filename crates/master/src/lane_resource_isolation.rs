@@ -148,10 +148,10 @@ pub struct ClassifierState {
 /// Map a post-exit container state to a `ResourceLimitFailureEvidence`
 /// if the exit was caused by one of the PRD §2 limits.
 ///
-/// Pure: takes the inspected state + exit code + the configured limits
-/// + the container id; never touches the filesystem and never touches
-/// Docker. The lane runtime is responsible for writing the JSON
-/// evidence at the returned `evidence_path` (or filling it in after).
+/// Pure: takes the inspected state, exit code, configured limits, and
+/// container id; never touches the filesystem and never touches Docker.
+/// The lane runtime is responsible for writing the JSON evidence at the
+/// returned `evidence_path` (or filling it in after).
 pub fn classify_resource_limit_failure(
     state: &ClassifierState,
     exit_code: i64,
@@ -293,7 +293,7 @@ mod tests {
         let h = build_host_config(Some(&l));
         let tmpfs = h.tmpfs.expect("tmpfs present");
         assert_eq!(tmpfs.get("/work-tmp"), Some(&"size=1024".to_string()));
-        assert!(tmpfs.get("/tmp").is_none());
+        assert!(!tmpfs.contains_key("/tmp"));
     }
 
     fn st(oom_killed: bool, error: &str) -> ClassifierState {

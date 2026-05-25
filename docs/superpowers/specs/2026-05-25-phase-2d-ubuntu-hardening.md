@@ -227,9 +227,12 @@ Every hardening feature surfaces failure with:
 - a closed kind string (`resource_limit_failure`, `cleanup_protected_hit`,
   `disk_pressure_hold`, `startup_measurement_run`)
 - a JSON evidence file under `.overmind/evidence/<kind>/<run_id>.json`
-  in the lane worktree (Workpad-visible)
-- a Workpad bullet under the existing `## Overmind Evidence` section
-  (additive — the eight-section PR Body shape from #88 is byte-frozen)
+  in the lane worktree (operator-visible via the Workpad's filesystem
+  reference)
+- an additive bullet on the **Overmind Workpad** body (Phase 2d adds
+  NOTHING to the PR Body — the eight-section PR Body shape from #88
+  stays byte-frozen; Phase 2d evidence rides on the Workpad surface
+  that exists from claim-time onward, before any PR)
 
 There are NO new Workpad States, NO new Reason Codes, NO new Dispatch
 Verdicts; #99-#104 are strictly additive over the merged 2a/2b/2c

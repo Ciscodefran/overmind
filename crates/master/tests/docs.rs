@@ -800,3 +800,33 @@ fn phase_2d_prd_section_5_names_102_module_symbols() {
         );
     }
 }
+
+#[test]
+fn adr_0001_includes_103_warm_pool_addendum() {
+    let s = std::fs::read_to_string("../../docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md")
+        .expect("ADR-0001 must be readable");
+    assert!(
+        s.contains("## Warm Pool Decision Addendum (Issue #103)"),
+        "ADR-0001 must carry #103's addendum heading; body:\n{s}"
+    );
+    for anchor in [
+        // The chosen disposition; one of three closed dispositions in PRD §6.
+        "Disposition: defer-to-phase-4",
+        // Criteria evaluation cross-reference to ADR D6 numerical bars.
+        "Criteria evaluation",
+        "cold P50",
+        "warm path",
+        // The #102 measurement substrate the decision depends on.
+        "Measurement substrate",
+        "#102",
+        "StartupMeasurementRun",
+        // Phase 2d non-implementation re-assertion (AC4).
+        "Phase 2d non-implementation",
+        "no productionized warm pool",
+    ] {
+        assert!(
+            s.contains(anchor),
+            "ADR-0001 #103 addendum must mention {anchor:?}; body:\n{s}"
+        );
+    }
+}

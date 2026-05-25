@@ -105,3 +105,101 @@ Three forces shape this decision:
   #103 (warm pool feasibility decision), #104 (acceptance smoke)
 - Brainstorming: `Brainstorming.md` §Phase 2d (corrected by #98 to
   remove the macOS bootstrap bullet)
+
+## Warm Pool Decision Addendum (Issue #103)
+
+- Date: 2026-05-26
+- Driver: Issue #103 (HITL warm-pool feasibility decision)
+- Status: Accepted (amends D6 with the disposition; D6 itself is unchanged)
+
+### Disposition
+
+Disposition: defer-to-phase-4.
+
+The Phase 2d slice ships the closed measurement substrate (#102
+`StartupMeasurementRun` + `MeasurementSummary`) but no operator has yet
+published a measurement run against real Ubuntu workers carrying
+production agent commands. Without real numbers, the D6 criteria
+(cold P50 ≥ 30s AND `cold_p50 - warm_p50` ≥ 15s AND no §2 resource
+isolation regression) cannot be evaluated. Promoting the warm pool to
+Phase 4 now would commit to a feature whose value is undemonstrated.
+
+### Criteria evaluation
+
+D6 reproduced for clarity:
+
+- cold P50 ≥ 30_000 ms (the cold path is slow enough that operators
+  feel it)
+- `cold_p50 - warm_p50` ≥ 15_000 ms (the warm path saves real time)
+- The pre-warmed container does not violate §2 resource isolation
+  (no shared cgroup, no shared tmpfs, no shared pids namespace)
+
+Current evaluation: indeterminate. The harness's
+`StartupMeasurementRun` evidence has not been collected against the
+production agent commands on the cluster's actual Ubuntu workers; the
+harness is opt-in and shipped as substrate only. Future operator-
+driven runs MUST persist their JSON evidence under
+`.overmind/evidence/startup_measurement_run/` so a follow-up
+addendum can record the actual measured numbers and finalize the
+decision.
+
+### Measurement substrate
+
+The decision substrate is the #102 harness:
+
+- Module: `crates/master/src/startup_measurement.rs`
+- Closed record: `StartupMeasurementRun { kind, run_id, host, image,
+  command, sample_count, cold_ms, warm_ms, summary, evidence_path }`
+- Summary fields used by D6: `cold_p50_ms`, `warm_p50_ms`,
+  `delta_p50_ms`
+- Aggregator: `compute_summary` (pure; percentile by ceil-index
+  method)
+- Test seam: `fake::FakeStartupRunner`
+- CLI opt-in gate (planned follow-up): `OVERMIND_STARTUP_MEASURE=1
+  overmind measure-startup --samples N --image ubuntu:24.04
+  --command "<agent command>"`
+
+#103 does not collect measurements itself; it ratifies that the
+substrate is sufficient to drive the decision once real numbers exist.
+
+### Operational risk analysis
+
+Even with favorable D6 numbers, a Phase 4 warm pool carries non-
+trivial cost:
+
+- Complexity: warm-pool lifecycle (pre-spawn, idle reaper,
+  replenishment) introduces a new state machine that must reconcile
+  with #99 `LaneResourceLimits` and #101 disk-pressure holds.
+- Resource isolation: a pool of idle containers consumes the per-
+  lane CPU/memory/pids/tmpfs reservations even when not running a
+  job — D2's defaults would need to be split between pool-size and
+  per-lane.
+- Operational: stale pre-warmed containers (image drift, secret
+  rotation, cgroupv2 setting changes) require an additional
+  invalidation seam.
+- Security: a pool that survives across jobs widens the blast
+  radius of any privilege-escalation defect inside the container.
+
+These risks justify deferring the decision until measurement
+evidence proves the latency win is worth the complexity.
+
+### Phase 2d non-implementation
+
+This addendum explicitly confirms: no productionized warm pool is
+implemented in Phase 2d. The lane runtime
+(`crates/master/src/lane.rs`) spawns one ephemeral container per
+stage as before; no warm pool, no pre-spawn loop, no shared container
+reuse. Any PR introducing pool behavior before Phase 4 must be
+rejected.
+
+### Promotion path
+
+If a future operator-driven measurement run satisfies all three D6
+criteria, the next addendum to ADR-0001 should:
+
+1. Record the measured P50/P95/delta numbers verbatim from a
+   `StartupMeasurementRun` JSON.
+2. Change `Disposition: defer-to-phase-4` to
+   `Disposition: promote-to-phase-4`.
+3. Reference the Phase 4 implementation issue created for the
+   warm-pool feature.

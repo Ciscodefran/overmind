@@ -29,7 +29,6 @@ use bollard::container::{
     Config, CreateContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::image::CreateImageOptions;
-use bollard::models::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
@@ -428,11 +427,17 @@ pub async fn run_lane(
 pub const LANE_IMAGE: &str = "ubuntu:24.04";
 
 /// The outcome of one container run: the id (persisted as the durable
-/// `container_id`) + the exit code.
+/// `container_id`) + the exit code. Phase 2d (#99): when the container
+/// exited because a `LaneResourceLimits` was reached, the classified
+/// `ResourceLimitFailureEvidence` rides on the outcome and the JSON
+/// evidence file is persisted under `.overmind/evidence/
+/// resource_limit_failure/<container_id>.json` in the lane worktree.
 #[derive(Debug, Clone)]
 pub struct LaneContainerOutcome {
     pub container_id: String,
     pub exit_code: i64,
+    pub resource_limit_failure:
+        Option<crate::lane_resource_isolation::ResourceLimitFailureEvidence>,
 }
 
 /// A provider-agnostic `bollard` `ubuntu:24.04` backing for agent
@@ -485,10 +490,39 @@ impl LaneContainer {
     /// with auto_remove.
     pub async fn run_in_ubuntu(
         &self,
-        _stage_id: &str,
+        stage_id: &str,
         command: &str,
     ) -> Result<LaneContainerOutcome> {
+        // Phase 2d hardened-by-default: every default lane run carries
+        // the PRD §2 LaneResourceLimits baseline. Tests and (later) the
+        // config slice may opt out via `run_in_ubuntu_with_limits(...,
+        // None)` (AC3 byte-identical pre-#99 fallback).
+        self.run_in_ubuntu_with_limits(
+            stage_id,
+            command,
+            Some(crate::lane_resource_isolation::LaneResourceLimits::default()),
+        )
+        .await
+    }
+
+    /// Phase 2d (#99) opt-out-capable variant. `Some(limits)` applies
+    /// the PRD §2 baseline via `build_host_config`. `None` preserves
+    /// the byte-identical pre-#99 `HostConfig { auto_remove: Some(true),
+    /// .. Default::default() }`. Failure caused by a limit (OOMKilled /
+    /// pids exhausted / tmpfs ENOSPC) is surfaced as
+    /// `LaneContainerOutcome.resource_limit_failure` and persisted to
+    /// `.overmind/evidence/resource_limit_failure/<container_id>.json`
+    /// in the current working directory's `.overmind/` tree (the lane
+    /// worktree owns the cwd).
+    pub async fn run_in_ubuntu_with_limits(
+        &self,
+        _stage_id: &str,
+        command: &str,
+        limits: Option<crate::lane_resource_isolation::LaneResourceLimits>,
+    ) -> Result<LaneContainerOutcome> {
         self.ensure_image().await?;
+        let host_config =
+            crate::lane_resource_isolation::build_host_config(limits.as_ref());
         let config = Config::<String> {
             image: Some(LANE_IMAGE.to_string()),
             cmd: Some(vec![
@@ -496,10 +530,7 @@ impl LaneContainer {
                 "-c".to_string(),
                 command.to_string(),
             ]),
-            host_config: Some(HostConfig {
-                auto_remove: Some(true),
-                ..Default::default()
-            }),
+            host_config: Some(host_config),
             ..Default::default()
         };
         let created = self
@@ -517,14 +548,49 @@ impl LaneContainer {
             .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
             .await
             .context("starting lane container")?;
+        // Inspect BEFORE the wait resolves so `auto_remove=true` does
+        // not race the inspect. Best-effort: inspect failure is non-
+        // fatal — we still get the exit code from wait_container.
+        let inspect = self.client.inspect_container(&container_id, None).await.ok();
         let msg = wait_stream
             .next()
             .await
             .context("wait_container stream closed before a result")?
             .context("waiting for lane container exit")?;
+        let resource_limit_failure = match (limits.as_ref(), inspect.as_ref()) {
+            (Some(l), Some(c)) => {
+                let state = c.state.as_ref();
+                let oom_killed = state.and_then(|s| s.oom_killed).unwrap_or(false);
+                let error = state.and_then(|s| s.error.clone()).unwrap_or_default();
+                let classifier_state =
+                    crate::lane_resource_isolation::ClassifierState { oom_killed, error };
+                let mut e = crate::lane_resource_isolation::classify_resource_limit_failure(
+                    &classifier_state,
+                    msg.status_code,
+                    l,
+                    &container_id,
+                );
+                if let Some(ref mut ev) = e {
+                    // Persist evidence under the lane worktree's
+                    // .overmind/evidence/ tree (the cwd is the lane
+                    // worktree when run by the production lane path).
+                    let dir = std::path::PathBuf::from(
+                        ".overmind/evidence/resource_limit_failure",
+                    );
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("{}.json", container_id));
+                    let body = serde_json::to_string_pretty(&*ev).unwrap_or_default();
+                    let _ = std::fs::write(&path, &body);
+                    ev.evidence_path = path.to_string_lossy().into_owned();
+                }
+                e
+            }
+            _ => None,
+        };
         Ok(LaneContainerOutcome {
             container_id,
             exit_code: msg.status_code,
+            resource_limit_failure,
         })
     }
 }

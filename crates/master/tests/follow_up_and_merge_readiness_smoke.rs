@@ -308,15 +308,23 @@ fn ac4_merge_readiness_evidence_emitted_in_pr_body_overmind_evidence_section() {
 fn ac5_dry_run_never_invokes_merge() {
     // The dry-run evaluator is pure — it returns a verdict but cannot
     // call gh pr merge. Static-source check across every production
-    // file in crates/master/src/: NO line that is not a doc-comment
-    // contains "gh pr merge" or "--auto-merge".
+    // file in crates/master/src/: NO non-doc-comment line contains
+    // `gh pr merge` or `--auto-merge`.
+    //
+    // (gemini G1) Use `env!("CARGO_MANIFEST_DIR")` for robust path
+    // resolution at compile time — independent of the test's runtime
+    // cwd and the crate's directory name.
+    //
+    // (gemini G2) The check is LINE-BASED — a multi-line bypass (a
+    // command split across lines via backslash continuation OR a
+    // multi-statement `.arg("gh").arg("pr").arg("merge")` chain) is
+    // NOT detected. Acceptable for a static smoke pin: real merge
+    // mutations would be caught by the merged-#89 module-level test
+    // (`auto_merge_dry_run::tests::ac5_module_contains_no_gh_pr_merge`)
+    // PLUS the CI test suite, which exercises the actual code paths.
+    // This cross-module check catches direct invocations only.
     use std::fs;
-    let src_dir = std::path::Path::new("../master/src");
-    let src_dir = if src_dir.exists() {
-        src_dir.to_path_buf()
-    } else {
-        std::path::PathBuf::from("crates/master/src")
-    };
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let entries = fs::read_dir(&src_dir).expect("read crates/master/src");
     let mut offenders: Vec<String> = Vec::new();
     for entry in entries {
@@ -332,9 +340,13 @@ fn ac5_dry_run_never_invokes_merge() {
             if trim.starts_with("///") || trim.starts_with("//!") || trim.starts_with("//") {
                 continue;
             }
+            // (gemini G2) Use `"\"gh\""` (with quotes) instead of bare
+            // `"gh"` to avoid false-positives on substrings like
+            // `weight`/`high`/`github` that happen to share a line
+            // with a literal `"merge"`.
             if line.contains("gh pr merge")
                 || line.contains("--auto-merge")
-                || line.contains("\"merge\"") && line.contains("gh")
+                || (line.contains("\"merge\"") && line.contains("\"gh\""))
             {
                 offenders.push(format!("{}:{}: {}", path.display(), i + 1, line));
             }

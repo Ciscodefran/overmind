@@ -67,6 +67,15 @@ ok "slice51_e2e chain green"
 # 4. Static-source check: no production source file under
 #    crates/master/src/ contains a non-doc-comment line with
 #    "gh pr merge" or "--auto-merge".
+#
+#    (gemini G3) The grep below is LINE-BASED — a multi-line bypass
+#    (backslash continuation OR a chained `.arg("gh").arg("pr").arg(
+#    "merge")` invocation) would NOT be detected. Acceptable for a
+#    smoke check: real merge mutations would be caught by the
+#    in-crate test `auto_merge_dry_run::tests::ac5_module_*` (line-
+#    accurate against the dry-run module) PLUS the workspace test
+#    suite which exercises the actual code paths. This phase is a
+#    cross-module pin against DIRECT invocations.
 echo "[4/4] static-source AC5 check (no merge invocation)"
 offenders=$(find crates/master/src -name '*.rs' -print0 \
   | xargs -0 grep -nE '(gh pr merge|--auto-merge)' \

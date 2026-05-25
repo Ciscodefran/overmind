@@ -1049,7 +1049,7 @@ RABBITMQ_PASSWORD=...
 - Dispatch 디스크 압박 가드 (옵트인 cleanup 후 hold/allow) — `DiskPressureGuardEvidence`, #101
 - 컨테이너 시작 오버헤드 측정 (opt-in harness, JSON evidence) — `StartupMeasurementRun`, #102
 - Warm pool feasibility 결정 (ADR-0001 D6 기준 → defer/reject/promote-to-Phase-4) — #103
-- Acceptance smoke (opt-in, Ubuntu prerequisites) — #104
+- Acceptance smoke (opt-in, `scripts/test/slice104_e2e.sh`, `OVERMIND_E2E=1`) — exercises #99-#102 via fakes — #104
 
 ### Phase 3 — Triage Automation + Multi-Project (1-2주)
 

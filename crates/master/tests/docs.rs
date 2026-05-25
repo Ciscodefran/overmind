@@ -830,3 +830,50 @@ fn adr_0001_includes_103_warm_pool_addendum() {
         );
     }
 }
+
+#[test]
+fn context_defines_phase_2d_hardening_acceptance_smoke_after_phase_2d_term() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md readable");
+    let prior = s
+        .find("**Phase 2d Ubuntu Hardening**:")
+        .expect("Phase 2d Ubuntu Hardening term must exist");
+    let new_term = s
+        .find("**Phase 2d Ubuntu Hardening Acceptance Smoke**:")
+        .expect("Phase 2d Hardening Acceptance Smoke term must exist");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("Duplicate-Dispatch Guard term must exist");
+    assert!(
+        prior < new_term && new_term < ddg,
+        "ordering: prior={prior} new={new_term} ddg={ddg}"
+    );
+    let section = &s[new_term..];
+    let avoid = section.find("_Avoid_:").expect("term carries _Avoid_:");
+    assert!(
+        avoid < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid})"
+    );
+    let body = &section[..avoid];
+    for needle in [
+        "phase_2d_hardening_acceptance",
+        "slice104_e2e.sh",
+        "OVERMIND_E2E",
+        "#99",
+        "#100",
+        "#101",
+        "#102",
+        "FakeFilesystem",
+        "FakeDocker",
+        "FakeDiskFreeSpace",
+        "FakeStartupRunner",
+        "macOS",
+        "Prometheus",
+        "Telegram",
+    ] {
+        assert!(
+            body.contains(needle),
+            "term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+

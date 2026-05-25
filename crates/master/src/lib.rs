@@ -31,6 +31,7 @@ pub mod registry;
 pub mod restart_recovery;
 pub mod stage;
 pub mod stage_output_trust;
+pub mod startup_measurement;
 pub mod state;
 pub mod submit;
 pub mod token_classifier;

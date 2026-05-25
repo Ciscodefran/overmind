@@ -331,13 +331,9 @@ mod tests {
     #[test]
     fn classifier_enospc_yields_tmpfs_evidence() {
         let limits = LaneResourceLimits::default();
-        let e = classify_resource_limit_failure(
-            &st(false, "write: ENOSPC on tmpfs"),
-            1,
-            &limits,
-            "c3",
-        )
-        .expect("tmpfs evidence");
+        let e =
+            classify_resource_limit_failure(&st(false, "write: ENOSPC on tmpfs"), 1, &limits, "c3")
+                .expect("tmpfs evidence");
         assert_eq!(e.limit_kind, LimitKind::Tmpfs);
         assert_eq!(e.configured, "tmpfs_mount=/tmp tmpfs_size_bytes=536870912");
     }
@@ -360,13 +356,8 @@ mod tests {
     #[test]
     fn classifier_oom_takes_precedence_over_other_errors() {
         let limits = LaneResourceLimits::default();
-        let e = classify_resource_limit_failure(
-            &st(true, "ENOSPC on tmpfs"),
-            137,
-            &limits,
-            "c",
-        )
-        .expect("memory evidence");
+        let e = classify_resource_limit_failure(&st(true, "ENOSPC on tmpfs"), 137, &limits, "c")
+            .expect("memory evidence");
         assert_eq!(e.limit_kind, LimitKind::Memory);
     }
 }

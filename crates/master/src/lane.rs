@@ -521,8 +521,7 @@ impl LaneContainer {
         limits: Option<crate::lane_resource_isolation::LaneResourceLimits>,
     ) -> Result<LaneContainerOutcome> {
         self.ensure_image().await?;
-        let host_config =
-            crate::lane_resource_isolation::build_host_config(limits.as_ref());
+        let host_config = crate::lane_resource_isolation::build_host_config(limits.as_ref());
         let config = Config::<String> {
             image: Some(LANE_IMAGE.to_string()),
             cmd: Some(vec![
@@ -551,7 +550,11 @@ impl LaneContainer {
         // Inspect BEFORE the wait resolves so `auto_remove=true` does
         // not race the inspect. Best-effort: inspect failure is non-
         // fatal — we still get the exit code from wait_container.
-        let inspect = self.client.inspect_container(&container_id, None).await.ok();
+        let inspect = self
+            .client
+            .inspect_container(&container_id, None)
+            .await
+            .ok();
         let msg = wait_stream
             .next()
             .await
@@ -574,9 +577,7 @@ impl LaneContainer {
                     // Persist evidence under the lane worktree's
                     // .overmind/evidence/ tree (the cwd is the lane
                     // worktree when run by the production lane path).
-                    let dir = std::path::PathBuf::from(
-                        ".overmind/evidence/resource_limit_failure",
-                    );
+                    let dir = std::path::PathBuf::from(".overmind/evidence/resource_limit_failure");
                     let _ = std::fs::create_dir_all(&dir);
                     let path = dir.join(format!("{}.json", container_id));
                     let body = serde_json::to_string_pretty(&*ev).unwrap_or_default();

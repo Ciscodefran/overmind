@@ -65,6 +65,10 @@ pub struct CleanupCandidate {
     /// Last-used in seconds ago (atime-equivalent; for Docker the
     /// daemon's last-used timestamp).
     pub last_used_secs_ago: u64,
+    /// True iff the candidate is a directory (so the applier picks
+    /// `remove_dir_all` over `remove_file`). Docker candidates are
+    /// always `false`.
+    pub is_dir: bool,
 }
 
 /// One path that matched a protected rule and is NOT a candidate.
@@ -161,31 +165,29 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Return the first matching protected reason if any ancestor of
-/// `candidate` (or `candidate` itself) is in the protected set.
+/// Return the first matching protected reason if the candidate path
+/// either CONTAINS a protected root (deleting the candidate would
+/// delete the protected path) or IS contained by a protected root
+/// (the candidate is part of the protected subtree). The check is
+/// bidirectional so a leaf-named candidate cannot bypass an
+/// ancestor-named protected root and vice versa.
 fn classify_protection(candidate: &Path, context: &CleanupContext) -> Option<ProtectedReason> {
-    let is_ancestor_or_eq = |root: &Path| candidate == root || candidate.starts_with(root);
-    if context
-        .in_flight_worktree_paths
-        .iter()
-        .any(|p| is_ancestor_or_eq(p))
-    {
+    let collides = |root: &Path| {
+        candidate == root || candidate.starts_with(root) || root.starts_with(candidate)
+    };
+    if context.in_flight_worktree_paths.iter().any(|p| collides(p)) {
         return Some(ProtectedReason::InFlightLane);
     }
-    if is_ancestor_or_eq(&context.worker_state_db_dir) {
+    if collides(&context.worker_state_db_dir) {
         return Some(ProtectedReason::WorkerStateDb);
     }
-    if is_ancestor_or_eq(&context.nfs_share_root) {
+    if collides(&context.nfs_share_root) {
         return Some(ProtectedReason::NfsShareRoot);
     }
-    if context
-        .operator_protected_paths
-        .iter()
-        .any(|p| is_ancestor_or_eq(p))
-    {
+    if context.operator_protected_paths.iter().any(|p| collides(p)) {
         return Some(ProtectedReason::OperatorConfigured);
     }
-    if is_ancestor_or_eq(&context.worker_binary_path) {
+    if collides(&context.worker_binary_path) {
         return Some(ProtectedReason::WorkerBinary);
     }
     None
@@ -222,6 +224,7 @@ fn scratch_candidates(
                 last_used_secs_ago: context
                     .now_unix_secs
                     .saturating_sub(meta.last_used_unix_secs),
+                is_dir: meta.is_dir,
             });
         }
     }
@@ -235,9 +238,18 @@ fn cargo_target_candidates(
     out_protected: &mut Vec<ProtectedHit>,
 ) {
     let entries = fs.list_dir(&policy.cargo_target_dir);
-    let mut all = Vec::new();
+    let mut unprotected = Vec::new();
+    // Total includes BOTH protected and unprotected entries so the
+    // surplus calculation reflects actual disk pressure. Protected
+    // entries cannot be deleted, but their bytes still count against
+    // the budget (otherwise a single huge protected entry would hide
+    // genuine pressure on the unprotected entries).
     let mut total_bytes: u64 = 0;
     for entry in entries {
+        let Some(meta) = fs.metadata(&entry) else {
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(meta.bytes);
         if let Some(reason) = classify_protection(&entry, context) {
             out_protected.push(ProtectedHit {
                 reason,
@@ -245,19 +257,15 @@ fn cargo_target_candidates(
             });
             continue;
         }
-        let Some(meta) = fs.metadata(&entry) else {
-            continue;
-        };
-        total_bytes = total_bytes.saturating_add(meta.bytes);
-        all.push((entry, meta));
+        unprotected.push((entry, meta));
     }
     if total_bytes <= policy.cargo_target_max_bytes {
         return;
     }
     // LRU: oldest last_used first.
-    all.sort_by_key(|(_, m)| m.last_used_unix_secs);
+    unprotected.sort_by_key(|(_, m)| m.last_used_unix_secs);
     let mut surplus = total_bytes.saturating_sub(policy.cargo_target_max_bytes);
-    for (entry, meta) in all.into_iter() {
+    for (entry, meta) in unprotected.into_iter() {
         if surplus == 0 {
             break;
         }
@@ -271,6 +279,7 @@ fn cargo_target_candidates(
             last_used_secs_ago: context
                 .now_unix_secs
                 .saturating_sub(meta.last_used_unix_secs),
+            is_dir: meta.is_dir,
         });
         surplus = surplus.saturating_sub(meta.bytes);
     }
@@ -304,6 +313,7 @@ fn docker_candidates(
             last_used_secs_ago: context
                 .now_unix_secs
                 .saturating_sub(art.last_used_unix_secs),
+            is_dir: false,
         });
         surplus = surplus.saturating_sub(art.bytes);
     }
@@ -368,10 +378,15 @@ pub fn apply_cleanup(
         }
     }
 
-    // Filesystem deletions.
+    // Filesystem deletions; pick remove_dir_all vs remove_file by
+    // the planner's recorded is_dir.
     for c in fs_candidates.into_iter() {
         let p = Path::new(&c.path);
-        let res = fs.remove_dir_all(p);
+        let res = if c.is_dir {
+            fs.remove_dir_all(p)
+        } else {
+            fs.remove_file(p)
+        };
         if res.is_ok() {
             report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(c.bytes);
             report.deleted.push(c);
@@ -567,6 +582,27 @@ mod tests {
     }
 
     #[test]
+    fn candidate_that_contains_protected_path_is_protected() {
+        // A candidate `/work/scratch/old` containing an
+        // operator-protected `/work/scratch/old/sensitive` must NOT
+        // be a deletion candidate — `remove_dir_all` on the parent
+        // would wipe the protected subdir.
+        let candidate = PathBuf::from("/work/scratch/old");
+        let fs = FakeFilesystem::default()
+            .with_listing(PathBuf::from("/work/scratch"), vec![candidate.clone()])
+            .with_entry(candidate.clone(), meta(100, 50, 50));
+        let dk = FakeDocker::default();
+        let mut c = ctx(100_000, vec![]);
+        c.operator_protected_paths = vec![PathBuf::from("/work/scratch/old/sensitive")];
+        let report = plan_cleanup(&policy(), &c, &fs, &dk);
+        assert!(report.candidates.is_empty());
+        assert_eq!(
+            report.preserved_protected[0].reason,
+            ProtectedReason::OperatorConfigured
+        );
+    }
+
+    #[test]
     fn nfs_share_root_protected() {
         let path = PathBuf::from("/mnt/overmind-nfs/foo");
         let fs = FakeFilesystem::default()
@@ -726,6 +762,7 @@ mod tests {
                 bytes: 1,
                 age_secs: 2,
                 last_used_secs_ago: 3,
+                is_dir: true,
             }],
             deleted: vec![],
             preserved_protected: vec![ProtectedHit {

@@ -476,3 +476,42 @@ fn context_defines_follow_up_and_merge_readiness_smoke_after_auto_merge_dry_run(
     );
     assert!(body.contains("#86") && body.contains("#87"));
 }
+
+#[test]
+fn adr_0001_phase_2d_ubuntu_hardening_exists_with_closed_decisions() {
+    // (#98) ADR-0001 is the first ADR in the repo; it must exist at the
+    // canonical path and carry the closed D1..D7 decision rows so that
+    // implementation slices #99-#104 have a stable cross-reference.
+    let s = std::fs::read_to_string("../../docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md")
+        .expect("ADR-0001 must exist at docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md");
+    // Status MUST be Accepted before downstream slices reference it.
+    assert!(
+        s.contains("Status: Accepted"),
+        "ADR-0001 must carry `Status: Accepted` once #98 ships; body:\n{s}"
+    );
+    // Closed decision rows — implementation slices grep these.
+    for anchor in [
+        "## Context",
+        "## Decisions",
+        "## Consequences",
+        "## Cross-references",
+        "D1:",
+        "D2:",
+        "D3:",
+        "D4:",
+        "D5:",
+        "D6:",
+        "D7:",
+        // macOS is explicitly out of scope here, not deferred-and-then-creeping.
+        "macOS",
+        // Warm pool decision must point at #103 for the final disposition.
+        "#103",
+        // The PRD cross-reference link.
+        "2026-05-25-phase-2d-ubuntu-hardening.md",
+    ] {
+        assert!(
+            s.contains(anchor),
+            "ADR-0001 must contain {anchor:?}; body:\n{s}"
+        );
+    }
+}

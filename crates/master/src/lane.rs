@@ -547,20 +547,25 @@ impl LaneContainer {
             .start_container::<String>(&container_id, None::<StartContainerOptions<String>>)
             .await
             .context("starting lane container")?;
-        // Inspect BEFORE the wait resolves so `auto_remove=true` does
-        // not race the inspect. Best-effort: inspect failure is non-
-        // fatal — we still get the exit code from wait_container.
-        let inspect = self
-            .client
-            .inspect_container(&container_id, None)
-            .await
-            .ok();
         let msg = wait_stream
             .next()
             .await
             .context("wait_container stream closed before a result")?
             .context("waiting for lane container exit")?;
-        let resource_limit_failure = match (limits.as_ref(), inspect.as_ref()) {
+        // Inspect the post-exit state to read `OOMKilled` reliably.
+        // The hardened HostConfig leaves `auto_remove` unset so the
+        // container is still queryable here; the `None`-limits path
+        // keeps `auto_remove=true` (pre-#99) and the inspect/classify
+        // branch is skipped below.
+        let inspect_after_exit = if limits.is_some() {
+            self.client
+                .inspect_container(&container_id, None)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let resource_limit_failure = match (limits.as_ref(), inspect_after_exit.as_ref()) {
             (Some(l), Some(c)) => {
                 let state = c.state.as_ref();
                 let oom_killed = state.and_then(|s| s.oom_killed).unwrap_or(false);
@@ -577,17 +582,34 @@ impl LaneContainer {
                     // Persist evidence under the lane worktree's
                     // .overmind/evidence/ tree (the cwd is the lane
                     // worktree when run by the production lane path).
+                    // Async fs so the executor thread is not blocked.
                     let dir = std::path::PathBuf::from(".overmind/evidence/resource_limit_failure");
-                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = tokio::fs::create_dir_all(&dir).await;
                     let path = dir.join(format!("{}.json", container_id));
                     let body = serde_json::to_string_pretty(&*ev).unwrap_or_default();
-                    let _ = std::fs::write(&path, &body);
+                    let _ = tokio::fs::write(&path, &body).await;
                     ev.evidence_path = path.to_string_lossy().into_owned();
                 }
                 e
             }
             _ => None,
         };
+        // Hardened path: we disabled `auto_remove`, so explicitly
+        // remove the container now that the inspect is done.
+        // Best-effort — a leaked container is preferable to losing
+        // the classified evidence.
+        if limits.is_some() {
+            let _ = self
+                .client
+                .remove_container(
+                    &container_id,
+                    Some(bollard::container::RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+        }
         Ok(LaneContainerOutcome {
             container_id,
             exit_code: msg.status_code,

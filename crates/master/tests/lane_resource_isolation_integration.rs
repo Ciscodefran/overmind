@@ -11,6 +11,9 @@ use overmind::lane_resource_isolation::{
 #[test]
 fn build_host_config_default_limits_carries_prd_baseline() {
     let h = build_host_config(Some(&LaneResourceLimits::default()));
+    // Hardened path: auto_remove UNSET (lane runtime owns explicit
+    // removal so it can inspect OOMKilled first).
+    assert!(h.auto_remove.is_none());
     assert_eq!(h.cpu_quota, Some(200_000));
     assert_eq!(h.cpu_period, Some(100_000));
     assert_eq!(h.memory, Some(4 * 1024 * 1024 * 1024_i64));

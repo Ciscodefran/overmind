@@ -103,12 +103,17 @@ impl ResourceLimitFailureEvidence {
 ///
 /// `Some(limits)` applies the PRD §2 baseline: `cpu_quota`, `cpu_period`,
 /// `memory`, `pids_limit`, and a `Tmpfs` mount keyed by `tmpfs_mount`
-/// with `size=<tmpfs_size_bytes>` (Docker's tmpfs option syntax).
-/// `auto_remove` is always `true` (preserving #47's ephemeral-container
-/// behavior).
+/// with `size=<tmpfs_size_bytes>` (Docker's tmpfs option syntax). The
+/// hardened path leaves `auto_remove` UNSET (daemon default `false`) so
+/// the lane runtime can perform a post-exit `inspect_container` to read
+/// `OOMKilled` BEFORE explicitly removing the container; an
+/// `auto_remove=true` snapshot inspected before exit always reports
+/// `oom_killed=false`. `LaneContainer::run_in_ubuntu_with_limits`
+/// preserves ephemerality by issuing an explicit
+/// `remove_container(force=true)` after inspect.
 ///
-/// `None` returns the byte-identical pre-#99 `HostConfig` (auto_remove
-/// only), preserving AC3.
+/// `None` returns the byte-identical pre-#99 `HostConfig`
+/// (`auto_remove=true` only), preserving AC3.
 pub fn build_host_config(limits: Option<&LaneResourceLimits>) -> HostConfig {
     let Some(l) = limits else {
         return HostConfig {
@@ -122,12 +127,15 @@ pub fn build_host_config(limits: Option<&LaneResourceLimits>) -> HostConfig {
         format!("size={}", l.tmpfs_size_bytes),
     );
     HostConfig {
-        auto_remove: Some(true),
+        // `auto_remove` deliberately UNSET so the lane runtime can
+        // inspect the post-exit state for OOMKilled before removing.
         cpu_quota: Some(l.cpu_quota_us),
         cpu_period: Some(l.cpu_period_us),
-        // bollard `memory` is i64 — cast safely from u64 (PRD default
-        // 4 GiB << i64::MAX).
-        memory: Some(l.memory_bytes as i64),
+        // Saturating cast from `u64` to bollard's `i64` `Memory` field.
+        // PRD default 4 GiB is well below `i64::MAX`; an out-of-range
+        // value pins to `i64::MAX` rather than wrapping to a negative
+        // (which Docker would interpret as "unlimited" or reject).
+        memory: Some(i64::try_from(l.memory_bytes).unwrap_or(i64::MAX)),
         pids_limit: Some(l.pids_max),
         tmpfs: Some(tmpfs),
         ..Default::default()
@@ -271,7 +279,9 @@ mod tests {
     #[test]
     fn build_host_config_default_limits_yield_prd_baseline() {
         let h = build_host_config(Some(&LaneResourceLimits::default()));
-        assert_eq!(h.auto_remove, Some(true));
+        // Hardened path: auto_remove UNSET so the lane runtime can
+        // inspect post-exit OOMKilled before explicit removal.
+        assert!(h.auto_remove.is_none());
         assert_eq!(h.cpu_quota, Some(200_000));
         assert_eq!(h.cpu_period, Some(100_000));
         assert_eq!(h.memory, Some(4 * 1024 * 1024 * 1024_i64));

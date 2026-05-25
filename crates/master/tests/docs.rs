@@ -625,3 +625,42 @@ fn context_defines_phase_2d_ubuntu_hardening_after_follow_up_smoke() {
         );
     }
 }
+
+#[test]
+fn brainstorming_phase_2d_drops_macos_bullet_and_links_prd() {
+    // (#98) The original Brainstorming Phase 2d bullet listed
+    // "macOS 부트스트랩 분기" — that contradicts the parent issue #44 and
+    // the #98 ADR-0001 D1 decision. #98 corrects it.
+    let s = std::fs::read_to_string("../../Brainstorming.md")
+        .expect("Brainstorming.md must be readable");
+    let start = s
+        .find("**2d — Hardening + macOS (1주)**")
+        .or_else(|| s.find("**2d — Hardening"))
+        .or_else(|| s.find("**2d — Ubuntu Hardening"))
+        .expect("Phase 2d sub-heading must exist in Brainstorming.md");
+    // The next "**" prefix or "###" heading terminates the section.
+    let rest = &s[start..];
+    let end_offset = rest[3..]
+        .find("\n### ")
+        .map(|i| i + 3)
+        .or_else(|| rest[3..].find("\n**").map(|i| i + 3))
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    // macOS bootstrap bullet must be GONE.
+    assert!(
+        !section.contains("macOS 부트스트랩"),
+        "Brainstorming Phase 2d section must not mention macOS bootstrap \
+         (D1 of ADR-0001 is Ubuntu-only); section:\n{section}"
+    );
+    // The PRD cross-reference must be PRESENT.
+    assert!(
+        section.contains("2026-05-25-phase-2d-ubuntu-hardening.md"),
+        "Brainstorming Phase 2d section must link the new PRD; \
+         section:\n{section}"
+    );
+    // ADR-0001 cross-reference must be PRESENT.
+    assert!(
+        section.contains("ADR-0001"),
+        "Brainstorming Phase 2d section must link ADR-0001; section:\n{section}"
+    );
+}

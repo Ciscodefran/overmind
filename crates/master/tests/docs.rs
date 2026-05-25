@@ -664,3 +664,40 @@ fn brainstorming_phase_2d_drops_macos_bullet_and_links_prd() {
         "Brainstorming Phase 2d section must link ADR-0001; section:\n{section}"
     );
 }
+
+#[test]
+fn phase_2d_prd_section_2_names_99_module_symbols() {
+    // (#99) The Phase 2d PRD §2 names the closed contract shapes that
+    // the #99 implementation slice must export. This guard pins the
+    // module-symbol cross-reference so a future doc edit does not
+    // silently rename a public symbol.
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect("Phase 2d PRD must be readable");
+    let start = s
+        .find("## §2 Lane Resource Isolation Baseline")
+        .expect("PRD §2 heading must exist");
+    let rest = &s[start..];
+    let end_offset = rest[1..]
+        .find("\n## §")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    for anchor in [
+        "LaneResourceLimits",
+        "ResourceLimitFailureEvidence",
+        "LimitKind",
+        "cpu_quota_us",
+        "cpu_period_us",
+        "memory_bytes",
+        "pids_max",
+        "tmpfs_size_bytes",
+        "tmpfs_mount",
+    ] {
+        assert!(
+            section.contains(anchor),
+            "PRD §2 must name {anchor:?}; section:\n{section}"
+        );
+    }
+}

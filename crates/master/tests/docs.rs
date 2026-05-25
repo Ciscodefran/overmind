@@ -566,3 +566,62 @@ fn phase_2d_prd_exists_with_all_ac_sections() {
         );
     }
 }
+
+#[test]
+fn context_defines_phase_2d_ubuntu_hardening_after_follow_up_smoke() {
+    // (#98) Position guard: the new "Phase 2d Ubuntu Hardening" term
+    // must sit AFTER the (#91) "Follow-up + Merge Readiness Smoke"
+    // term and BEFORE the merged "Duplicate-Dispatch Guard" tail
+    // anchor in CONTEXT.md.
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let new_term = s
+        .find("**Phase 2d Ubuntu Hardening**:")
+        .expect("CONTEXT.md must define 'Phase 2d Ubuntu Hardening'");
+    let prior = s
+        .find("**Follow-up + Merge Readiness Smoke**:")
+        .expect("CONTEXT.md must define 'Follow-up + Merge Readiness Smoke'");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        new_term > prior,
+        "'Phase 2d Ubuntu Hardening' must appear AFTER \
+         'Follow-up + Merge Readiness Smoke' (new={new_term} prior={prior})"
+    );
+    assert!(
+        new_term < ddg,
+        "'Phase 2d Ubuntu Hardening' must appear BEFORE \
+         'Duplicate-Dispatch Guard' (new={new_term} ddg={ddg})"
+    );
+    let term_section = &s[new_term..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("term must include an `_Avoid_:` clause in house style");
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid_offset})"
+    );
+    let body = &term_section[..avoid_offset];
+    for needle in [
+        "Ubuntu 24.04",
+        "LaneResourceLimits",
+        "BuildCacheCleanupReport",
+        "DiskPressureGuardEvidence",
+        "StartupMeasurementRun",
+        "ADR-0001",
+        // Out-of-scope reminder so the term itself reinforces D1+D7.
+        "macOS",
+        // Cross-references to the slice issues.
+        "#99",
+        "#100",
+        "#101",
+        "#102",
+        "#103",
+        "#104",
+    ] {
+        assert!(
+            body.contains(needle),
+            "'Phase 2d Ubuntu Hardening' term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}

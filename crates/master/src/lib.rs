@@ -3,6 +3,7 @@
 pub mod account_selector;
 pub mod accounts;
 pub mod amqp;
+pub mod auto_merge_dry_run;
 pub mod bootstrap;
 pub mod claim;
 pub mod config;

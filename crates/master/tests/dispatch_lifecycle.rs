@@ -1020,6 +1020,7 @@ async fn dispatch_once_reconciled_consults_workpad_and_bounded_gh() {
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         }),
     )
     .await

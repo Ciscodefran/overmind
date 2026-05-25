@@ -997,6 +997,7 @@ mod reconcile_guard_tests {
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         }
     }
 
@@ -1166,6 +1167,7 @@ mod reconcile_guard_tests {
                 follow_up_evidence: vec![],
                 created_follow_ups: vec![],
                 held_follow_ups: vec![],
+                dry_run_audit: None,
             }),
         )
         .await

@@ -62,6 +62,7 @@ fn wp_claim(issue: u64, job: &str, state: WorkpadState) -> WorkpadClaim {
         follow_up_evidence: vec![],
         created_follow_ups: vec![],
         held_follow_ups: vec![],
+        dry_run_audit: None,
     }
 }
 

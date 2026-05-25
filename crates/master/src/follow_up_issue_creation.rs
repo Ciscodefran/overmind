@@ -801,6 +801,7 @@ mod tests {
             follow_up_evidence: evidence,
             created_follow_ups: vec![],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent_issue, &body).await.unwrap();
@@ -1112,6 +1113,7 @@ mod tests {
                 title_normalized: title_norm.clone(),
             }],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent, &body).await.unwrap();
@@ -1167,6 +1169,7 @@ mod tests {
                 title_normalized: tn,
             }],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent, &body).await.unwrap();
@@ -1218,6 +1221,7 @@ mod tests {
                 title_normalized: String::new(),
             }],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent, &body).await.unwrap();
@@ -1271,6 +1275,7 @@ mod tests {
                 title_normalized: tn,
             }],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent, &body).await.unwrap();
@@ -1352,6 +1357,7 @@ mod tests {
                 },
             ],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         };
         let body = crate::workpad::render_workpad_body(&claim);
         store.create(parent, &body).await.unwrap();

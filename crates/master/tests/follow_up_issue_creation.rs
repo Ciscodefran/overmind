@@ -115,6 +115,7 @@ async fn seed(parent_issue: u64, evidence: Vec<FollowUpEvidence>) -> InjectedWor
         follow_up_evidence: evidence,
         created_follow_ups: vec![],
         held_follow_ups: vec![],
+        dry_run_audit: None,
     };
     let body = render_workpad_body(&claim);
     store.create(parent_issue, &body).await.unwrap();

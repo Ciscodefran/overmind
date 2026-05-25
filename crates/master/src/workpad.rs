@@ -111,6 +111,15 @@ pub struct WorkpadClaim {
     /// skip-if-empty for byte-stable older bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_follow_ups: Vec<crate::follow_up_issue_creation::HeldFollowUp>,
+    /// (#89) The most-recent Auto-merge Dry-Run audit record (see
+    /// `auto_merge_dry_run::DryRunAudit`) — written by the master's
+    /// `dry-run-merge` CLI verb (Task 4). Observation-only: the
+    /// presence of an `Eligible` audit here NEVER triggers a merge;
+    /// Phase 2 remains maintainer-owned. Default `None` +
+    /// skip-if-none keeps merged-#71-#77/#88 Workpad bodies
+    /// byte-stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_audit: Option<crate::auto_merge_dry_run::DryRunAudit>,
 }
 
 fn ser_state<S: serde::Serializer>(s: &WorkpadState, ser: S) -> Result<S::Ok, S::Error> {
@@ -298,6 +307,25 @@ pub fn render_workpad_body(c: &WorkpadClaim) -> String {
                 h.title_normalized, h.content_key
             ));
         }
+    }
+    // (#89) The most-recent Auto-merge Dry-Run audit, rendered BELOW
+    // the #87/#90 follow-up sections (and BELOW the canonical JSON
+    // block — the audit is also carried INSIDE the JSON block as the
+    // machine source of truth via `WorkpadClaim.dry_run_audit`). The
+    // human bullets + single-line fenced ```json block are reused
+    // from the pure renderers `render_dry_run_lines` /
+    // `render_dry_run_json` so the rendered shape is one source of
+    // truth across the CLI stdout AND the Workpad body. Section
+    // omitted when `dry_run_audit` is `None` — byte-stable with
+    // merged-#71-#77/#86/#87/#90 Workpad bodies.
+    if let Some(audit) = &c.dry_run_audit {
+        body.push_str("\n## Dry-Run Merge Audit\n");
+        for line in crate::auto_merge_dry_run::render_dry_run_lines(audit) {
+            body.push_str(&line);
+            body.push('\n');
+        }
+        body.push_str(&crate::auto_merge_dry_run::render_dry_run_json(audit));
+        body.push('\n');
     }
     body
 }
@@ -575,6 +603,7 @@ mod workpad_tests {
             follow_up_evidence: vec![],
             created_follow_ups: vec![],
             held_follow_ups: vec![],
+            dry_run_audit: None,
         }
     }
 
@@ -1193,6 +1222,81 @@ mod workpad_tests {
         assert!(
             !body.contains("## Held Follow-Ups"),
             "no held section when empty: {body}"
+        );
+    }
+
+    #[test]
+    fn workpad_body_renders_dry_run_audit_section_when_populated() {
+        // (#89) The `## Dry-Run Merge Audit` section appears below the
+        // (#87/#90) follow-up sections when an observation-only audit
+        // has been recorded by `run_dry_run_merge`. The section carries
+        // the human bullets + the single-line fenced JSON block —
+        // one source of truth across the CLI stdout AND the Workpad
+        // body.
+        let mut c = claim();
+        c.dry_run_audit = Some(crate::auto_merge_dry_run::DryRunAudit {
+            verdict: crate::auto_merge_dry_run::DryRunVerdict::PolicyMissing {
+                classes: vec![
+                    crate::auto_merge_dry_run::MissingPolicyClass::RequiredChecksList,
+                    crate::auto_merge_dry_run::MissingPolicyClass::ApprovalRules,
+                    crate::auto_merge_dry_run::MissingPolicyClass::RollbackPlan,
+                    crate::auto_merge_dry_run::MissingPolicyClass::AuditLogTarget,
+                ],
+            },
+            evidence_status: crate::merge_readiness_evidence::MergeReadinessStatus::PolicyMissing,
+            evaluator_at: "2026-05-25T00:00:00.000Z".into(),
+            policy_provided: false,
+            policy_hash: None,
+        });
+        let body = render_workpad_body(&c);
+        assert!(
+            body.contains("## Dry-Run Merge Audit"),
+            "section heading present: {body}"
+        );
+        assert!(
+            body.contains("- dry-run-verdict: policy_missing"),
+            "human verdict line present: {body}"
+        );
+        assert!(
+            body.contains("- evidence-status: policy_missing"),
+            "evidence-status line present: {body}"
+        );
+        assert!(
+            body.contains("- evaluator-at: 2026-05-25T00:00:00.000Z"),
+            "evaluator-at line present: {body}"
+        );
+        // The single-line fenced JSON block parses back into a
+        // DryRunAudit (machine source of truth, fence-safe).
+        let after_section = body
+            .find("## Dry-Run Merge Audit")
+            .expect("heading present");
+        let section_body = &body[after_section..];
+        let fence_start = section_body.find("```json\n").expect("json fence present");
+        let after_fence = &section_body[fence_start + "```json\n".len()..];
+        let line_end = after_fence.find('\n').expect("fence has content");
+        let inner = &after_fence[..line_end];
+        let v: serde_json::Value = serde_json::from_str(inner).expect("inner is valid json");
+        assert_eq!(v["verdict"]["verdict"], "policy_missing");
+        assert_eq!(v["evidence_status"], "policy_missing");
+        // The canonical (top) WorkpadClaim JSON block also still
+        // parses + carries the field (the source of truth for #42
+        // reconcile / #51 dup-dispatch).
+        let json = extract_json_block(&body).expect("top json block present");
+        let claim_back: WorkpadClaim = serde_json::from_str(&json).unwrap();
+        assert!(claim_back.dry_run_audit.is_some());
+    }
+
+    #[test]
+    fn workpad_body_omits_dry_run_audit_section_when_empty() {
+        // (#89) No `## Dry-Run Merge Audit` header when the field is
+        // None — byte-stable with merged-#71-#77/#86/#87/#90 Workpad
+        // bodies.
+        let c = claim();
+        assert!(c.dry_run_audit.is_none());
+        let body = render_workpad_body(&c);
+        assert!(
+            !body.contains("## Dry-Run Merge Audit"),
+            "no audit section when empty: {body}"
         );
     }
 }

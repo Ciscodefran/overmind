@@ -437,3 +437,42 @@ fn context_defines_follow_up_issue_creation_after_follow_up_request_validation()
     assert!(body.contains("gh issue create"));
     assert!(body.contains("source_index"));
 }
+
+#[test]
+fn context_defines_follow_up_and_merge_readiness_smoke_after_auto_merge_dry_run() {
+    // (#91) Position guard: the new "Follow-up + Merge Readiness Smoke"
+    // term must sit AFTER the (#89) "Auto-merge Dry-Run" term and
+    // BEFORE the merged "Duplicate-Dispatch Guard" term in CONTEXT.md.
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let smoke = s
+        .find("**Follow-up + Merge Readiness Smoke**:")
+        .expect("CONTEXT.md must define 'Follow-up + Merge Readiness Smoke'");
+    let prior = s
+        .find("**Auto-merge Dry-Run**:")
+        .expect("CONTEXT.md must define 'Auto-merge Dry-Run'");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        smoke > prior,
+        "smoke term must appear AFTER 'Auto-merge Dry-Run'"
+    );
+    assert!(
+        smoke < ddg,
+        "smoke term must appear BEFORE 'Duplicate-Dispatch Guard'"
+    );
+    let term_section = &s[smoke..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("term must include _Avoid_: clause");
+    assert!(avoid_offset < 3500, "_Avoid_: within 3500 chars");
+    let body = &term_section[..avoid_offset];
+    assert!(body.contains("slice91_e2e.sh"));
+    assert!(body.contains("OVERMIND_E2E"));
+    assert!(
+        body.contains("no-default-auto-merge")
+            || body.contains("no default auto-merge")
+            || body.contains("never merges by default")
+    );
+    assert!(body.contains("#86") && body.contains("#87"));
+}

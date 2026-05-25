@@ -1042,11 +1042,14 @@ RABBITMQ_PASSWORD=...
 - Zero-loss 재개
 - Pending 감지 + Telegram attach 가이드
 
-**2d — Hardening + macOS (1주)**
-- macOS 부트스트랩 분기
-- 자원 격리 (cgroups, tmpfs, 디스크 quota)
-- LRU 빌드 캐시 청소
-- 컨테이너 시작 오버헤드 측정 및 pre-warmed container pool feasibility 검증
+**2d — Ubuntu Hardening + Measurement (1주)**
+- Phase 2d PRD: `docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md` (locks Ubuntu-only scope; macOS is OUT OF SCOPE per ADR-0001 D1)
+- 자원 격리 (cgroupv2 cpu/memory/pids + tmpfs) — `LaneResourceLimits`, #99
+- 빌드 캐시 + 디스크 청소 정책 (LRU + age+size, protected paths) — `BuildCacheCleanupReport`, #100
+- Dispatch 디스크 압박 가드 (옵트인 cleanup 후 hold/allow) — `DiskPressureGuardEvidence`, #101
+- 컨테이너 시작 오버헤드 측정 (opt-in harness, JSON evidence) — `StartupMeasurementRun`, #102
+- Warm pool feasibility 결정 (ADR-0001 D6 기준 → defer/reject/promote-to-Phase-4) — #103
+- Acceptance smoke (opt-in, Ubuntu prerequisites) — #104
 
 ### Phase 3 — Triage Automation + Multi-Project (1-2주)
 

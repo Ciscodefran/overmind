@@ -476,3 +476,191 @@ fn context_defines_follow_up_and_merge_readiness_smoke_after_auto_merge_dry_run(
     );
     assert!(body.contains("#86") && body.contains("#87"));
 }
+
+#[test]
+fn adr_0001_phase_2d_ubuntu_hardening_exists_with_closed_decisions() {
+    // (#98) ADR-0001 is the first ADR in the repo; it must exist at the
+    // canonical path and carry the closed D1..D7 decision rows so that
+    // implementation slices #99-#104 have a stable cross-reference.
+    let s = std::fs::read_to_string("../../docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md")
+        .expect("ADR-0001 must exist at docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md");
+    // Status MUST be Accepted before downstream slices reference it.
+    assert!(
+        s.contains("Status: Accepted"),
+        "ADR-0001 must carry `Status: Accepted` once #98 ships; body:\n{s}"
+    );
+    // Closed decision rows — implementation slices grep these.
+    for anchor in [
+        "## Context",
+        "## Decisions",
+        "## Consequences",
+        "## Cross-references",
+        "D1:",
+        "D2:",
+        "D3:",
+        "D4:",
+        "D5:",
+        "D6:",
+        "D7:",
+        // macOS is explicitly out of scope here, not deferred-and-then-creeping.
+        "macOS",
+        // Warm pool decision must point at #103 for the final disposition.
+        "#103",
+        // The PRD cross-reference link.
+        "2026-05-25-phase-2d-ubuntu-hardening.md",
+    ] {
+        assert!(
+            s.contains(anchor),
+            "ADR-0001 must contain {anchor:?}; body:\n{s}"
+        );
+    }
+}
+
+#[test]
+fn phase_2d_prd_exists_with_all_ac_sections() {
+    // (#98) The Phase 2d PRD is the canonical contract implementation
+    // slices #99-#104 reference. Each of the eight AC headings must
+    // appear verbatim so slice grep-anchors stay stable.
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect(
+        "Phase 2d PRD must exist at \
+         docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    );
+    // Heading shape — implementation slices grep these.
+    for heading in [
+        "## §1 Platform Assumptions",
+        "## §2 Lane Resource Isolation Baseline",
+        "## §3 Disk and Build-Cache Cleanup Policy",
+        "## §4 Disk Pressure Dispatch Guard",
+        "## §5 Container Startup Measurement",
+        "## §6 Warm Pool Feasibility Decision Criteria",
+        "## §7 Operator-Visible Failure Modes and Evidence",
+        "## §8 Out of Scope",
+    ] {
+        assert!(
+            s.contains(heading),
+            "Phase 2d PRD must contain heading {heading:?}; body excerpt:\n{}",
+            &s[..s.len().min(800)]
+        );
+    }
+    // Closed contract names locked by #98 for downstream slices.
+    for name in [
+        "LaneResourceLimits",
+        "ResourceLimitFailureEvidence",
+        "BuildCacheCleanupReport",
+        "DiskPressureGuardEvidence",
+        "StartupMeasurementRun",
+        // macOS is deliberately out of scope; the PRD must say so.
+        "macOS",
+        // The warm pool deferral cross-reference to #103.
+        "#103",
+        // Phase 4 ops features stay deferred — name two anchors.
+        "Prometheus",
+        "Telegram",
+    ] {
+        assert!(
+            s.contains(name),
+            "Phase 2d PRD must contain locked-name anchor {name:?}",
+        );
+    }
+}
+
+#[test]
+fn context_defines_phase_2d_ubuntu_hardening_after_follow_up_smoke() {
+    // (#98) Position guard: the new "Phase 2d Ubuntu Hardening" term
+    // must sit AFTER the (#91) "Follow-up + Merge Readiness Smoke"
+    // term and BEFORE the merged "Duplicate-Dispatch Guard" tail
+    // anchor in CONTEXT.md.
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md must be readable");
+    let new_term = s
+        .find("**Phase 2d Ubuntu Hardening**:")
+        .expect("CONTEXT.md must define 'Phase 2d Ubuntu Hardening'");
+    let prior = s
+        .find("**Follow-up + Merge Readiness Smoke**:")
+        .expect("CONTEXT.md must define 'Follow-up + Merge Readiness Smoke'");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("CONTEXT.md must define 'Duplicate-Dispatch Guard'");
+    assert!(
+        new_term > prior,
+        "'Phase 2d Ubuntu Hardening' must appear AFTER \
+         'Follow-up + Merge Readiness Smoke' (new={new_term} prior={prior})"
+    );
+    assert!(
+        new_term < ddg,
+        "'Phase 2d Ubuntu Hardening' must appear BEFORE \
+         'Duplicate-Dispatch Guard' (new={new_term} ddg={ddg})"
+    );
+    let term_section = &s[new_term..];
+    let avoid_offset = term_section
+        .find("_Avoid_:")
+        .expect("term must include an `_Avoid_:` clause in house style");
+    assert!(
+        avoid_offset < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid_offset})"
+    );
+    let body = &term_section[..avoid_offset];
+    for needle in [
+        "Ubuntu 24.04",
+        "LaneResourceLimits",
+        "BuildCacheCleanupReport",
+        "DiskPressureGuardEvidence",
+        "StartupMeasurementRun",
+        "ADR-0001",
+        // Out-of-scope reminder so the term itself reinforces D1+D7.
+        "macOS",
+        // Cross-references to the slice issues.
+        "#99",
+        "#100",
+        "#101",
+        "#102",
+        "#103",
+        "#104",
+    ] {
+        assert!(
+            body.contains(needle),
+            "'Phase 2d Ubuntu Hardening' term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn brainstorming_phase_2d_drops_macos_bullet_and_links_prd() {
+    // (#98) The original Brainstorming Phase 2d bullet listed
+    // "macOS 부트스트랩 분기" — that contradicts the parent issue #44 and
+    // the #98 ADR-0001 D1 decision. #98 corrects it.
+    let s = std::fs::read_to_string("../../Brainstorming.md")
+        .expect("Brainstorming.md must be readable");
+    let start = s
+        .find("**2d — Hardening + macOS (1주)**")
+        .or_else(|| s.find("**2d — Hardening"))
+        .or_else(|| s.find("**2d — Ubuntu Hardening"))
+        .expect("Phase 2d sub-heading must exist in Brainstorming.md");
+    // The next "**" prefix or "###" heading terminates the section.
+    let rest = &s[start..];
+    let end_offset = rest[3..]
+        .find("\n### ")
+        .map(|i| i + 3)
+        .or_else(|| rest[3..].find("\n**").map(|i| i + 3))
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    // macOS bootstrap bullet must be GONE.
+    assert!(
+        !section.contains("macOS 부트스트랩"),
+        "Brainstorming Phase 2d section must not mention macOS bootstrap \
+         (D1 of ADR-0001 is Ubuntu-only); section:\n{section}"
+    );
+    // The PRD cross-reference must be PRESENT.
+    assert!(
+        section.contains("2026-05-25-phase-2d-ubuntu-hardening.md"),
+        "Brainstorming Phase 2d section must link the new PRD; \
+         section:\n{section}"
+    );
+    // ADR-0001 cross-reference must be PRESENT.
+    assert!(
+        section.contains("ADR-0001"),
+        "Brainstorming Phase 2d section must link ADR-0001; section:\n{section}"
+    );
+}

@@ -9,6 +9,29 @@
 
 use serde::{Deserialize, Serialize};
 
+// (gemini G1/G2 — #89 review) Exported sentinel strings the
+// downstream evaluator (`auto_merge_dry_run`) reads. Defining them
+// HERE (the source-of-truth module) keeps the contract single-locus:
+// any future rename ripples to all consumers via the constant, NOT
+// via parallel hardcoded magic strings. Per the plan==code discipline
+// surfaced in #89 G1/G2.
+
+/// The default `risk_summary` rendered when the execute Stage Output
+/// emits no `risk-notes:` lines.
+pub const RISK_NONE_REPORTED: &str = "none reported";
+
+/// The default `rollback_note` rendered when the execute Stage Output
+/// emits no `rollback-note:` lines. The dry-run evaluator (#89)
+/// recognizes this sentinel to push `RollbackPlanIncomplete`.
+pub const ROLLBACK_NOT_PROVIDED: &str = "not provided";
+
+/// The placeholder `review_approval_placeholder` string. Until a
+/// future slice supplies real review observations, every
+/// `MergeReadinessEvidence` carries this verbatim. The dry-run
+/// evaluator (#89) recognizes this sentinel to push
+/// `ReviewApprovalNotObserved`.
+pub const REVIEW_NOT_OBSERVED: &str = "not-observed (#89 will populate)";
+
 /// (#88) The closed merge-readiness verdict. Three variants:
 /// - `Ready`: every observed input satisfied — would be eligible IF
 ///   the policy evaluator (#89) ran. Phase 2 still does NOT merge.
@@ -100,9 +123,9 @@ impl MergeReadinessEvidence {
             status: MergeReadinessStatus::PolicyMissing,
             required_checks_observed: vec![],
             validation_status: "verify=unknown".into(),
-            review_approval_placeholder: "not-observed (#89 will populate)".into(),
-            risk_summary: "none reported".into(),
-            rollback_note: "not provided".into(),
+            review_approval_placeholder: REVIEW_NOT_OBSERVED.into(),
+            risk_summary: RISK_NONE_REPORTED.into(),
+            rollback_note: ROLLBACK_NOT_PROVIDED.into(),
             missing_policy_inputs: vec![
                 "required_checks_list".into(),
                 "approval_rules".into(),
@@ -179,7 +202,7 @@ pub fn build_merge_readiness_evidence(
         .filter_map(|line| line.strip_prefix("risk-notes: "))
         .collect();
     let risk_summary = if risk_lines.is_empty() {
-        "none reported".to_string()
+        RISK_NONE_REPORTED.to_string()
     } else {
         risk_lines.join("; ")
     };
@@ -192,7 +215,7 @@ pub fn build_merge_readiness_evidence(
         .filter_map(|line| line.strip_prefix("rollback-note: "))
         .collect();
     let rollback_note = if rollback_lines.is_empty() {
-        "not provided".to_string()
+        ROLLBACK_NOT_PROVIDED.to_string()
     } else {
         rollback_lines.join("; ")
     };
@@ -222,7 +245,7 @@ pub fn build_merge_readiness_evidence(
         status,
         required_checks_observed,
         validation_status,
-        review_approval_placeholder: "not-observed (#89 will populate)".into(),
+        review_approval_placeholder: REVIEW_NOT_OBSERVED.into(),
         risk_summary,
         rollback_note,
         missing_policy_inputs,
@@ -326,7 +349,7 @@ mod tests {
             status: MergeReadinessStatus::NotReady,
             required_checks_observed: vec!["lint + cargo + cidr".into()],
             validation_status: "verify=failed".into(),
-            review_approval_placeholder: "not-observed (#89 will populate)".into(),
+            review_approval_placeholder: REVIEW_NOT_OBSERVED.into(),
             risk_summary: "shellcheck pending".into(),
             rollback_note: "git revert HEAD".into(),
             missing_policy_inputs: vec!["approval_rules".into()],

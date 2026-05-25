@@ -1,11 +1,15 @@
 //! Phase 2d (#101) integration: the AC5 three-case scenario plus the
-//! `evaluate_before_start` plan-filter wiring. No Docker / no real
+//! `apply_guard_to_plan` plan-filter wiring. No Docker / no real
 //! filesystem.
 
+use overmind::account_selector::{DiversityOutcome, SelectionAudit};
 use overmind::disk_build_cache_cleanup::fake::{FakeDocker, FakeFilesystem};
 use overmind::disk_build_cache_cleanup::{CleanupContext, CleanupPolicy};
 use overmind::disk_pressure_guard::fake::FakeDiskFreeSpace;
-use overmind::disk_pressure_guard::{evaluate, DiskPressurePolicy, DispatchDecision};
+use overmind::disk_pressure_guard::{
+    apply_guard_to_plan, evaluate, DiskPressureGuardEvidence, DiskPressurePolicy, DispatchDecision,
+};
+use overmind::dispatch::{DispatchAction, DispatchPlan, DispatchSummary};
 use std::path::PathBuf;
 
 fn ctx() -> CleanupContext {
@@ -77,6 +81,50 @@ fn ac5_case_3_block_after_cleanup() {
     let ev = evaluate(&policy, &ctx(), &fs, &dk, &disk);
     assert_eq!(ev.dispatch_decision, DispatchDecision::HoldAfterCleanup);
     assert!(ev.cleanup_outcome.is_some());
+}
+
+#[test]
+fn apply_guard_to_plan_drops_starts_when_hold() {
+    let mut plan = DispatchPlan {
+        actions: vec![DispatchAction::Start {
+            issue_number: 42,
+            job_id: "j".into(),
+            attempt_id: "a".into(),
+            stage: "plan".into(),
+            account_id: "ac".into(),
+            alias: "al".into(),
+            group: "g".into(),
+            rank: 0,
+            audit: SelectionAudit {
+                eligible_count: 0,
+                excluded_count: 0,
+                policy_name: String::new(),
+                diversity_outcome: DiversityOutcome::NotApplicable,
+                selected_rank: None,
+                per_account: vec![],
+            },
+        }],
+        summary: DispatchSummary {
+            started: 1,
+            skipped: 0,
+            no_eligible: 0,
+            queued: 0,
+            lane_capacity: 0,
+            in_flight_before: 0,
+        },
+    };
+    let ev = DiskPressureGuardEvidence {
+        threshold_bytes_free: 5,
+        observed_bytes_free: 1,
+        cleanup_outcome: None,
+        dispatch_decision: DispatchDecision::HoldAfterCleanup,
+        evidence_path: ".overmind/evidence/disk_pressure_hold/r1.json".to_string(),
+    };
+    let held = apply_guard_to_plan(&mut plan, &ev);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].issue_number, 42);
+    assert!(plan.actions.is_empty());
+    assert_eq!(plan.summary.started, 0);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! (`Allow` / `HoldAfterCleanup` / `HoldNoCleanup`) carried on a
 //! `DiskPressureGuardEvidence` record, optionally invoking #100's
 //! `apply_cleanup` at MOST ONCE per dispatch round, and exposes a
-//! plan-filter helper (`evaluate_before_start`) that drops Start
+//! plan-filter helper (`apply_guard_to_plan`) that drops Start
 //! actions from a `DispatchPlan` when the decision is `Hold*`.
 //!
 //! The guard never mutates in-flight lane state — the cleanup
@@ -70,7 +70,7 @@ pub trait DiskFreeSpace {
 }
 
 /// One Start action that the guard suppressed (returned by
-/// `evaluate_before_start` so the caller can render Workpad
+/// `apply_guard_to_plan` so the caller can render Workpad
 /// evidence per held issue).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldStart {
@@ -128,7 +128,7 @@ pub fn evaluate(
 /// `Hold*`, every `DispatchAction::Start` is removed, the
 /// `summary.started` count is decremented, and the held Start
 /// metadata is returned for Workpad rendering by the caller.
-pub fn evaluate_before_start(
+pub fn apply_guard_to_plan(
     plan: &mut DispatchPlan,
     evidence: &DiskPressureGuardEvidence,
 ) -> Vec<HeldStart> {
@@ -136,17 +136,26 @@ pub fn evaluate_before_start(
         return Vec::new();
     }
     let mut held = Vec::new();
+    let evidence_path_is_empty = evidence.evidence_path.is_empty();
     plan.actions.retain(|a| match a {
         DispatchAction::Start { issue_number, .. } => {
             held.push(HeldStart {
                 issue_number: *issue_number,
-                evidence_path: evidence.evidence_path.clone(),
+                // Skip the clone when the caller has not yet filled
+                // in the evidence path (typical during planning;
+                // the renderer fills the path at write time).
+                evidence_path: if evidence_path_is_empty {
+                    String::new()
+                } else {
+                    evidence.evidence_path.clone()
+                },
             });
             false
         }
         _ => true,
     });
-    plan.summary.started = plan.summary.started.saturating_sub(held.len() as u32);
+    let held_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+    plan.summary.started = plan.summary.started.saturating_sub(held_count);
     held
 }
 
@@ -392,7 +401,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_before_start_noop_on_allow() {
+    fn apply_guard_to_plan_noop_on_allow() {
         let mut plan = fake_dispatch_plan_with_starts(&[1, 2, 3]);
         let ev = DiskPressureGuardEvidence {
             threshold_bytes_free: 5,
@@ -401,14 +410,14 @@ mod tests {
             dispatch_decision: DispatchDecision::Allow,
             evidence_path: String::new(),
         };
-        let held = evaluate_before_start(&mut plan, &ev);
+        let held = apply_guard_to_plan(&mut plan, &ev);
         assert!(held.is_empty());
         assert_eq!(plan.actions.len(), 3);
         assert_eq!(plan.summary.started, 3);
     }
 
     #[test]
-    fn evaluate_before_start_removes_all_starts_on_hold_after_cleanup() {
+    fn apply_guard_to_plan_removes_all_starts_on_hold_after_cleanup() {
         let mut plan = fake_dispatch_plan_with_starts(&[1, 2, 3]);
         let ev = DiskPressureGuardEvidence {
             threshold_bytes_free: 5,
@@ -417,7 +426,7 @@ mod tests {
             dispatch_decision: DispatchDecision::HoldAfterCleanup,
             evidence_path: "/x/h.json".to_string(),
         };
-        let held = evaluate_before_start(&mut plan, &ev);
+        let held = apply_guard_to_plan(&mut plan, &ev);
         assert_eq!(held.len(), 3);
         assert_eq!(held[0].issue_number, 1);
         assert_eq!(held[0].evidence_path, "/x/h.json");
@@ -426,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_before_start_preserves_non_start_actions_on_hold() {
+    fn apply_guard_to_plan_preserves_non_start_actions_on_hold() {
         use crate::dispatch::{CandidateDisposition, DispatchSummary, QueuedReason};
         let mut plan = DispatchPlan {
             actions: vec![
@@ -473,7 +482,7 @@ mod tests {
             dispatch_decision: DispatchDecision::HoldNoCleanup,
             evidence_path: String::new(),
         };
-        let held = evaluate_before_start(&mut plan, &ev);
+        let held = apply_guard_to_plan(&mut plan, &ev);
         assert_eq!(held.len(), 1);
         assert_eq!(plan.actions.len(), 2);
         assert!(matches!(plan.actions[0], DispatchAction::Skip { .. }));

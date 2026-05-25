@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:subagent-driven-development.
 
-**Goal:** Ship the PRD §4 closed `DiskPressureGuardEvidence` + pure `evaluate` substrate. Operators get the three-way decision (`Allow` / `HoldAfterCleanup` / `HoldNoCleanup`), an optional `BuildCacheCleanupReport` (from #100), and a Workpad-renderable evidence record. A dispatch-time wrapper (`evaluate_before_start`) is callable from `dispatch_once_reconciled` (or any future production path) and demonstrates the substrate consumes #100's `apply_cleanup` chokepoint exactly once per round.
+**Goal:** Ship the PRD §4 closed `DiskPressureGuardEvidence` + pure `evaluate` substrate. Operators get the three-way decision (`Allow` / `HoldAfterCleanup` / `HoldNoCleanup`), an optional `BuildCacheCleanupReport` (from #100), and a Workpad-renderable evidence record. A dispatch-time wrapper (`apply_guard_to_plan`) is callable from `dispatch_once_reconciled` (or any future production path) and demonstrates the substrate consumes #100's `apply_cleanup` chokepoint exactly once per round.
 
 **Architecture:** New `crates/master/src/disk_pressure_guard.rs` owning closed types + a `DiskFreeSpace` trait + a pure `evaluate` function. The PRD invariants — guard NEVER kills in-flight lanes, MAY invoke #100 cleanup at most once — are enforced structurally: the guard receives an immutable `CleanupContext` (with `in_flight_worktree_paths`) and a single boolean `allow_cleanup` flag controlling whether `apply_cleanup` may run.
 
-Production dispatch wiring (#62 `dispatch_once_reconciled`) is OUT OF SCOPE for #101 — the guard is substrate-complete and a small `evaluate_before_start(plan, evidence) -> Vec<HeldStart>` wrapper that filters Start verdicts from a `DispatchPlan` ships as part of this slice. The PRD §4 mandate "Dispatch checks ..." is satisfied by the substrate being shipped + the wrapper being a single function call away from `dispatch_once_reconciled`; the production switch to consume the guard is a follow-up that the parent #44 milestone roll-up captures.
+Production dispatch wiring (#62 `dispatch_once_reconciled`) is OUT OF SCOPE for #101 — the guard is substrate-complete and a small `apply_guard_to_plan(plan, evidence) -> Vec<HeldStart>` wrapper that filters Start verdicts from a `DispatchPlan` ships as part of this slice. The PRD §4 mandate "Dispatch checks ..." is satisfied by the substrate being shipped + the wrapper being a single function call away from `dispatch_once_reconciled`; the production switch to consume the guard is a follow-up that the parent #44 milestone roll-up captures.
 
 **Tech Stack:** Rust, reuses `crate::disk_build_cache_cleanup::{CleanupContext, CleanupPolicy, CleanupFilesystem, DockerCleanup, BuildCacheCleanupReport, apply_cleanup, plan_cleanup}`, `serde` for the evidence shape.
 
@@ -15,7 +15,7 @@ Production dispatch wiring (#62 `dispatch_once_reconciled`) is OUT OF SCOPE for 
 ## File Structure
 
 **Create:**
-- `crates/master/src/disk_pressure_guard.rs` — types + trait + `evaluate` + `evaluate_before_start` + unit tests
+- `crates/master/src/disk_pressure_guard.rs` — types + trait + `evaluate` + `apply_guard_to_plan` + unit tests
 - `crates/master/tests/disk_pressure_guard_integration.rs` — 3-case integration test covering AC5 (pass, cleanup-then-pass, block-after-cleanup)
 
 **Modify:**
@@ -28,7 +28,7 @@ Production dispatch wiring (#62 `dispatch_once_reconciled`) is OUT OF SCOPE for 
 - `DiskPressurePolicy { threshold_bytes_free, partition, allow_cleanup, cleanup_policy: Option<CleanupPolicy> }`
 - `trait DiskFreeSpace { fn free_bytes(&self, partition: &Path) -> u64; }`
 - `evaluate(policy, context, fs, docker, disk) -> DiskPressureGuardEvidence` (pure planner)
-- `evaluate_before_start(plan: &mut DispatchPlan, evidence: &DiskPressureGuardEvidence) -> Vec<HeldStart>` — pure plan-filter helper that removes `DispatchAction::Start` verdicts when evidence is Hold*; emits a `HeldStart { issue_number, evidence_path }` list. Does NOT introduce a new `DispatchAction` variant.
+- `apply_guard_to_plan(plan: &mut DispatchPlan, evidence: &DiskPressureGuardEvidence) -> Vec<HeldStart>` — pure plan-filter helper that removes `DispatchAction::Start` verdicts when evidence is Hold*; emits a `HeldStart { issue_number, evidence_path }` list. Does NOT introduce a new `DispatchAction` variant.
 
 **Anti-AC checklist:**
 - guard NEVER mutates in-flight state (no `JobRow.*` writes; no lease release)
@@ -89,10 +89,10 @@ Logic:
 
 Unit tests: pass (observed ≥ threshold); cleanup-then-pass (free space recovers); block-after-cleanup; HoldNoCleanup when cleanup disabled.
 
-### Task 4: `evaluate_before_start` plan filter
+### Task 4: `apply_guard_to_plan` plan filter
 
 ```rust
-pub fn evaluate_before_start(
+pub fn apply_guard_to_plan(
     plan: &mut DispatchPlan,
     evidence: &DiskPressureGuardEvidence,
 ) -> Vec<HeldStart> {
@@ -136,7 +136,7 @@ Standard checks.
 
 | AC | Coverage |
 | --- | --- |
-| AC1 Dispatch checks thresholds before Start | `evaluate` + `evaluate_before_start` substrate; production wiring follow-up |
+| AC1 Dispatch checks thresholds before Start | `evaluate` + `apply_guard_to_plan` substrate; production wiring follow-up |
 | AC2 Can invoke or respect cleanup policy | `policy.allow_cleanup` toggle + `policy.cleanup_policy` Option |
 | AC3 Blocked dispatch records evidence with threshold/observed/cleanup | `DiskPressureGuardEvidence` shape |
 | AC4 In-flight lanes not killed | `CleanupContext.in_flight_worktree_paths` protected (inherited from #100); guard has no `JobRow` writes |

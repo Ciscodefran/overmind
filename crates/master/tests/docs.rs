@@ -766,3 +766,37 @@ fn phase_2d_prd_section_4_names_101_module_symbols() {
         );
     }
 }
+
+#[test]
+fn phase_2d_prd_section_5_names_102_module_symbols() {
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect("PRD readable");
+    let start = s
+        .find("## §5 Container Startup Measurement")
+        .expect("PRD §5 heading must exist");
+    let rest = &s[start..];
+    let end_offset = rest[1..]
+        .find("\n## §")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    for anchor in [
+        "StartupMeasurementRun",
+        "MeasurementSummary",
+        "MeasurementKind",
+        "Cold",
+        "Warm",
+        "sample_count",
+        "cold_p50_ms",
+        "warm_p50_ms",
+        "delta_p50_ms",
+        "OVERMIND_STARTUP_MEASURE",
+    ] {
+        assert!(
+            section.contains(anchor),
+            "PRD §5 must name {anchor:?}; section:\n{section}"
+        );
+    }
+}

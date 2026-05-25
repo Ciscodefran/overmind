@@ -515,3 +515,54 @@ fn adr_0001_phase_2d_ubuntu_hardening_exists_with_closed_decisions() {
         );
     }
 }
+
+#[test]
+fn phase_2d_prd_exists_with_all_ac_sections() {
+    // (#98) The Phase 2d PRD is the canonical contract implementation
+    // slices #99-#104 reference. Each of the eight AC headings must
+    // appear verbatim so slice grep-anchors stay stable.
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect(
+        "Phase 2d PRD must exist at \
+         docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    );
+    // Heading shape — implementation slices grep these.
+    for heading in [
+        "## §1 Platform Assumptions",
+        "## §2 Lane Resource Isolation Baseline",
+        "## §3 Disk and Build-Cache Cleanup Policy",
+        "## §4 Disk Pressure Dispatch Guard",
+        "## §5 Container Startup Measurement",
+        "## §6 Warm Pool Feasibility Decision Criteria",
+        "## §7 Operator-Visible Failure Modes and Evidence",
+        "## §8 Out of Scope",
+    ] {
+        assert!(
+            s.contains(heading),
+            "Phase 2d PRD must contain heading {heading:?}; body excerpt:\n{}",
+            &s[..s.len().min(800)]
+        );
+    }
+    // Closed contract names locked by #98 for downstream slices.
+    for name in [
+        "LaneResourceLimits",
+        "ResourceLimitFailureEvidence",
+        "BuildCacheCleanupReport",
+        "DiskPressureGuardEvidence",
+        "StartupMeasurementRun",
+        // macOS is deliberately out of scope; the PRD must say so.
+        "macOS",
+        // The warm pool deferral cross-reference to #103.
+        "#103",
+        // Phase 4 ops features stay deferred — name two anchors.
+        "Prometheus",
+        "Telegram",
+    ] {
+        assert!(
+            s.contains(name),
+            "Phase 2d PRD must contain locked-name anchor {name:?}",
+        );
+    }
+}

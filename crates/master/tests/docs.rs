@@ -701,3 +701,36 @@ fn phase_2d_prd_section_2_names_99_module_symbols() {
         );
     }
 }
+
+#[test]
+fn phase_2d_prd_section_3_names_100_module_symbols() {
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect("PRD readable");
+    let start = s
+        .find("## §3 Disk and Build-Cache Cleanup Policy")
+        .expect("PRD §3 heading must exist");
+    let rest = &s[start..];
+    let end_offset = rest[1..]
+        .find("\n## §")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    for anchor in [
+        "BuildCacheCleanupReport",
+        "CleanupMode",
+        "DryRun",
+        "Apply",
+        "scratch_max_age_secs",
+        "cargo_target_max_bytes",
+        "docker_max_bytes",
+        "FakeFilesystem",
+        "protected_paths",
+    ] {
+        assert!(
+            section.contains(anchor),
+            "PRD §3 must name {anchor:?}; section:\n{section}"
+        );
+    }
+}

@@ -96,7 +96,7 @@ Current evaluation: indeterminate. The harness's \`StartupMeasurementRun\` evide
 The decision substrate is the #102 harness:
 
 - Module: \`crates/master/src/startup_measurement.rs\`
-- Closed record: \`StartupMeasurementRun { run_id, host, image, command, sample_count, cold_ms, warm_ms, summary, evidence_path }\`
+- Closed record: \`StartupMeasurementRun { kind, run_id, host, image, command, sample_count, cold_ms, warm_ms, summary, evidence_path }\`
 - Summary fields used by D6: \`cold_p50_ms\`, \`warm_p50_ms\`, \`delta_p50_ms\`
 - Aggregator: \`compute_summary\` (pure; percentile by ceil-index method)
 - Test seam: \`fake::FakeStartupRunner\`

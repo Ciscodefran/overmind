@@ -89,7 +89,8 @@ pub fn percentile(samples: &[u64], p: u32) -> u64 {
     let mut sorted: Vec<u64> = samples.to_vec();
     sorted.sort_unstable();
     let n = sorted.len() as u64;
-    let p = p as u64;
+    // Clamp p to [0, 100] defensively; callers may pass any u32.
+    let p = (p as u64).min(100);
     // ceil(p * n / 100) - 1, clamped.
     let raw = (p * n).div_ceil(100);
     let idx = raw.saturating_sub(1).min(n - 1) as usize;
@@ -102,7 +103,11 @@ pub fn compute_summary(cold_ms: &[u64], warm_ms: &[u64]) -> MeasurementSummary {
     let cold_p95 = percentile(cold_ms, 95);
     let warm_p50 = percentile(warm_ms, 50);
     let warm_p95 = percentile(warm_ms, 95);
-    let delta_p50 = (cold_p50 as i64).saturating_sub(warm_p50 as i64);
+    // Saturating cast from u64 to i64 — container timings >> i64::MAX
+    // is impossible in practice but the type bound is explicit.
+    let cold_p50_i = i64::try_from(cold_p50).unwrap_or(i64::MAX);
+    let warm_p50_i = i64::try_from(warm_p50).unwrap_or(i64::MAX);
+    let delta_p50 = cold_p50_i.saturating_sub(warm_p50_i);
     MeasurementSummary {
         cold_p50_ms: cold_p50,
         cold_p95_ms: cold_p95,
@@ -119,6 +124,10 @@ pub fn run_harness(
     config: &StartupRunnerConfig,
     runner: &dyn StartupRunner,
 ) -> StartupMeasurementRun {
+    // Promote 0 to 1 so the harness always returns at least one
+    // sample per kind. The returned `sample_count` matches the
+    // ACTUAL number of samples taken, not the (possibly zero) config
+    // input — operators read this field to check distribution size.
     let n = config.sample_count.max(1) as usize;
     let mut cold_ms = Vec::with_capacity(n);
     for _ in 0..n {
@@ -135,7 +144,7 @@ pub fn run_harness(
         host: config.host.clone(),
         image: config.image.clone(),
         command: config.command.clone(),
-        sample_count: config.sample_count,
+        sample_count: n as u32,
         cold_ms,
         warm_ms,
         summary,
@@ -284,6 +293,18 @@ mod tests {
         let run = run_harness(&config, &runner);
         assert_eq!(run.cold_ms.len(), 1);
         assert_eq!(run.warm_ms.len(), 1);
+        // sample_count reflects the ACTUAL samples taken (gemini G3
+        // disposition), so 0 promotes to 1 in the returned record.
+        assert_eq!(run.sample_count, 1);
+    }
+
+    #[test]
+    fn percentile_clamps_p_above_100() {
+        // p > 100 must clamp to the top of the distribution rather
+        // than panic or wrap (gemini G1 disposition).
+        let s = vec![10, 20, 30];
+        assert_eq!(percentile(&s, 200), 30);
+        assert_eq!(percentile(&s, u32::MAX), 30);
     }
 
     #[test]

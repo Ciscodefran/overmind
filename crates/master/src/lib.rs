@@ -9,6 +9,7 @@ pub mod claim;
 pub mod config;
 pub mod daemon;
 pub mod disk_build_cache_cleanup;
+pub mod disk_pressure_guard;
 pub mod dispatch;
 pub mod dispatch_guard;
 pub mod execute_handoff;

@@ -734,3 +734,35 @@ fn phase_2d_prd_section_3_names_100_module_symbols() {
         );
     }
 }
+
+#[test]
+fn phase_2d_prd_section_4_names_101_module_symbols() {
+    let s = std::fs::read_to_string(
+        "../../docs/superpowers/specs/2026-05-25-phase-2d-ubuntu-hardening.md",
+    )
+    .expect("PRD readable");
+    let start = s
+        .find("## §4 Disk Pressure Dispatch Guard")
+        .expect("PRD §4 heading must exist");
+    let rest = &s[start..];
+    let end_offset = rest[1..]
+        .find("\n## §")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len());
+    let section = &rest[..end_offset];
+    for anchor in [
+        "DiskPressureGuardEvidence",
+        "DispatchDecision",
+        "Allow",
+        "HoldAfterCleanup",
+        "HoldNoCleanup",
+        "threshold_bytes_free",
+        "observed_bytes_free",
+        "cleanup_outcome",
+    ] {
+        assert!(
+            section.contains(anchor),
+            "PRD §4 must name {anchor:?}; section:\n{section}"
+        );
+    }
+}

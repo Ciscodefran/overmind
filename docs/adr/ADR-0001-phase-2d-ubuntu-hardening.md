@@ -235,3 +235,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the bollard `Mount` shape and the publish-path layout reviewable in isolation, freezes the read-only-bind invariant for #122's smoke, and lets #120 build on a stable `HostConfig` projection without re-litigating mount placement.
 
 **Out of scope for #119:** any `lane.rs` mutation, any Docker API call, any filesystem I/O, any `current` pointer or repo-override behavior, any change to Workpad / Reason Code / Dispatch Verdict / PR Body Evidence.
+
+## Phase 2e Slice 1 — invalid_skill_bundle Dispatch Block (Issue #120) Addendum
+
+**Disposition:** Issue #120 lands the pure preflight composition (`evaluate_skill_bundle_preflight`, `SkillBundlePreflightOutcome`, `SkillBundleValidation`, the `INVALID_SKILL_BUNDLE_REASON` constant). Dispatch wiring (the master calls `evaluate_skill_bundle_preflight` at claim time, persists `BundlePinRecord` on `Allow`, writes a `Blocked` Workpad with `invalid_skill_bundle` on a Blocked outcome, and applies the #119 mount only on `Allow`) lands in #122 smoke. Attestation rendering for the `Allow` path lands in #121.
+
+**Why split here:** keeps the decision logic + operator-facing detail rendering reviewable in isolation, freezes the single Reason Code wire string (`invalid_skill_bundle`) for #121's PR Body / Workpad / Stage Output renderers, and lets #122's smoke build on a stable preflight Result shape without re-litigating Reason Code splits.
+
+**Out of scope for #120:** any dispatch / `claim.rs` mutation, any Workpad State / new Reason Code (other than `invalid_skill_bundle` itself) / Dispatch Verdict change, any PR Body Evidence change, any container or filesystem interaction.

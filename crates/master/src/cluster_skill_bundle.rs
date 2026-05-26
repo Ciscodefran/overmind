@@ -223,8 +223,7 @@ pub fn validate_manifest(
     }
     if !manifest
         .required_output_families
-        .iter()
-        .any(|f| *f == req.required_output_family)
+        .contains(&req.required_output_family)
     {
         return Err(BundleValidationFailure::UnsupportedOutputFamily(format!(
             "{:?}",
@@ -233,8 +232,7 @@ pub fn validate_manifest(
     }
     if !manifest
         .compatible_runners
-        .iter()
-        .any(|r| *r == req.required_runner)
+        .contains(&req.required_runner)
     {
         return Err(BundleValidationFailure::IncompatibleRunner(format!(
             "{:?}",
@@ -261,6 +259,127 @@ pub fn validate_manifest_and_hash(
         }
     }
     Ok(())
+}
+
+/// Filesystem seam for reading a Cluster Skill Bundle. Implementations are
+/// expected to enumerate **regular** file entries only; symlinks must be
+/// surfaced via [`BundleFileKind::Symlink`] so `read_bundle_files` can
+/// reject them with a typed error.
+pub trait BundleFilesystem {
+    fn list_entries(&self) -> Result<Vec<BundleEntry>, BundleValidationFailure>;
+    fn read_file(&self, relative_path: &str) -> Result<Vec<u8>, BundleValidationFailure>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleEntry {
+    pub relative_path: String,
+    pub kind: BundleFileKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleFileKind {
+    Regular,
+    Symlink,
+}
+
+/// Read all referenced files from a bundle filesystem, rejecting symlinks,
+/// absolute paths, parent-escape components, and known cache entries.
+pub fn read_bundle_files(
+    fs: &dyn BundleFilesystem,
+) -> Result<Vec<ReferencedFile>, BundleValidationFailure> {
+    let mut out = Vec::new();
+    for entry in fs.list_entries()? {
+        if is_excluded_cache_path(&entry.relative_path) {
+            continue;
+        }
+        if entry.relative_path.starts_with('/') {
+            return Err(BundleValidationFailure::PathEscape(entry.relative_path));
+        }
+        if entry
+            .relative_path
+            .split('/')
+            .any(|c| c == ".." || c.is_empty())
+        {
+            return Err(BundleValidationFailure::PathEscape(entry.relative_path));
+        }
+        match entry.kind {
+            BundleFileKind::Symlink => {
+                return Err(BundleValidationFailure::ContainsSymlink(entry.relative_path));
+            }
+            BundleFileKind::Regular => {
+                let bytes = fs.read_file(&entry.relative_path)?;
+                out.push(ReferencedFile {
+                    relative_path: entry.relative_path,
+                    bytes,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_excluded_cache_path(path: &str) -> bool {
+    path.split('/').any(|c| {
+        c == "__pycache__" || c == ".cache" || c == "target" || c == ".git"
+    })
+}
+
+/// In-memory `BundleFilesystem` used by unit and integration tests.
+/// Publicly exposed (not `#[cfg(test)]`) so external integration tests can
+/// reuse it — matches the Phase 2d fake-seam discipline.
+#[derive(Debug, Default, Clone)]
+pub struct FakeBundleFilesystem {
+    manifest_bytes: Vec<u8>,
+    entries: Vec<BundleEntry>,
+    contents: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl FakeBundleFilesystem {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the canonical manifest bytes for `manifest_bytes()` accessor use.
+    /// Does **not** enumerate `manifest.json` as a discoverable bundle entry;
+    /// the high-level [`validate_bundle`] supplies the manifest separately so
+    /// the hash pre-image stays decoupled from filesystem layout choices.
+    pub fn with_manifest(mut self, manifest: &ClusterSkillBundleManifest) -> Self {
+        self.manifest_bytes = compute_canonical_manifest_bytes(manifest);
+        self
+    }
+
+    pub fn with_file(mut self, path: &str, bytes: &[u8]) -> Self {
+        self.entries.push(BundleEntry {
+            relative_path: path.into(),
+            kind: BundleFileKind::Regular,
+        });
+        self.contents.insert(path.into(), bytes.to_vec());
+        self
+    }
+
+    pub fn with_symlink(mut self, path: &str) -> Self {
+        self.entries.push(BundleEntry {
+            relative_path: path.into(),
+            kind: BundleFileKind::Symlink,
+        });
+        self
+    }
+
+    pub fn manifest_bytes(&self) -> &[u8] {
+        &self.manifest_bytes
+    }
+}
+
+impl BundleFilesystem for FakeBundleFilesystem {
+    fn list_entries(&self) -> Result<Vec<BundleEntry>, BundleValidationFailure> {
+        Ok(self.entries.clone())
+    }
+    fn read_file(&self, relative_path: &str) -> Result<Vec<u8>, BundleValidationFailure> {
+        self.contents
+            .get(relative_path)
+            .cloned()
+            .ok_or_else(|| BundleValidationFailure::ManifestParse(format!("missing file: {relative_path}")))
+    }
 }
 
 #[cfg(test)]
@@ -463,5 +582,56 @@ mod tests {
         let mut req = validation_request_for_graph_work();
         req.expected_hash = Some(actual.clone());
         assert!(validate_manifest_and_hash(&m, &actual, &req).is_ok());
+    }
+
+    #[test]
+    fn fake_fs_round_trips_a_valid_bundle() {
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n")
+            .with_file("skills/to-issues/references/example.md", b"example");
+        let files = read_bundle_files(&fs).expect("read");
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.relative_path == "skills/to-issues/SKILL.md"));
+    }
+
+    #[test]
+    fn read_bundle_files_rejects_symlink() {
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n")
+            .with_symlink("skills/to-issues/evil.md");
+        let err = read_bundle_files(&fs).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::ContainsSymlink(ref p) if p.ends_with("evil.md")));
+    }
+
+    #[test]
+    fn read_bundle_files_rejects_path_escape() {
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("../escape.md", b"x");
+        let err = read_bundle_files(&fs).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::PathEscape(ref p) if p.contains("..")));
+    }
+
+    #[test]
+    fn read_bundle_files_rejects_absolute_path() {
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("/etc/passwd", b"x");
+        let err = read_bundle_files(&fs).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::PathEscape(ref p) if p.starts_with('/')));
+    }
+
+    #[test]
+    fn read_bundle_files_excludes_cache_entries() {
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n")
+            .with_file(".cache/foo", b"junk")
+            .with_file("skills/to-issues/__pycache__/x.pyc", b"junk");
+        let files = read_bundle_files(&fs).expect("read");
+        assert!(files.iter().all(|f| !f.relative_path.contains(".cache/")));
+        assert!(files.iter().all(|f| !f.relative_path.contains("__pycache__")));
     }
 }

@@ -56,14 +56,11 @@ pub fn evaluate_skill_bundle_preflight(
         GraphProducingClassification::Ordinary => return SkillBundlePreflightOutcome::Allow,
         GraphProducingClassification::GraphProducing { families } => families,
     };
-    let validation = match bundle_validation {
-        Some(v) => v,
-        None => {
-            return SkillBundlePreflightOutcome::BlockedInvalidSkillBundle {
-                operator_detail:
-                    "no Cluster Skill Bundle selected for graph-producing work".into(),
-            };
-        }
+    let Some(validation) = bundle_validation else {
+        return SkillBundlePreflightOutcome::BlockedInvalidSkillBundle {
+            operator_detail: "no Cluster Skill Bundle selected for graph-producing work"
+                .into(),
+        };
     };
     match validation {
         SkillBundleValidation::Failed(failure) => {

@@ -53,6 +53,111 @@ impl RequiredOutputFamiliesParseError {
     }
 }
 
+/// Parse the persisted issue body and return a closed classification.
+///
+/// See the module-level documentation for the strict section grammar.
+pub fn classify_issue_body(
+    body: &str,
+) -> Result<GraphProducingClassification, RequiredOutputFamiliesParseError> {
+    let Some(section_body) = extract_required_output_families_section(body) else {
+        return Ok(GraphProducingClassification::Ordinary);
+    };
+    let families = parse_section_bullets(section_body)?;
+    if families.is_empty() {
+        return Err(RequiredOutputFamiliesParseError::SectionMalformed(
+            "required output families section has no entries".into(),
+        ));
+    }
+    Ok(GraphProducingClassification::GraphProducing { families })
+}
+
+const SECTION_HEADING: &str = "## Required Output Families";
+
+fn extract_required_output_families_section(body: &str) -> Option<&str> {
+    let mut lines = body.lines().enumerate();
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte: Option<usize> = None;
+    let mut byte_cursor: usize = 0;
+
+    // Pre-compute line byte offsets to allow slicing without re-scanning.
+    let line_offsets: Vec<usize> = std::iter::once(0)
+        .chain(body.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+
+    while let Some((idx, raw)) = lines.next() {
+        let trimmed = raw.trim_end_matches([' ', '\t']);
+        if start_byte.is_none() {
+            if trimmed.trim_start() == SECTION_HEADING {
+                start_byte = Some(line_offsets.get(idx + 1).copied().unwrap_or(body.len()));
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            end_byte = Some(line_offsets[idx]);
+            break;
+        }
+        byte_cursor = line_offsets.get(idx + 1).copied().unwrap_or(body.len());
+    }
+
+    start_byte.map(|s| {
+        let e = end_byte.unwrap_or(byte_cursor).max(s);
+        &body[s..e]
+    })
+}
+
+fn parse_section_bullets(
+    section: &str,
+) -> Result<Vec<OutputFamily>, RequiredOutputFamiliesParseError> {
+    let mut out: Vec<OutputFamily> = Vec::new();
+    for raw in section.lines() {
+        let line = raw.trim_end_matches([' ', '\t']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let wire = parse_bullet_line(line)?;
+        let family = resolve_output_family(wire)?;
+        if out.contains(&family) {
+            return Err(RequiredOutputFamiliesParseError::DuplicateFamily(wire.to_string()));
+        }
+        out.push(family);
+    }
+    Ok(out)
+}
+
+fn parse_bullet_line(line: &str) -> Result<&str, RequiredOutputFamiliesParseError> {
+    // Strict: exactly "- " prefix at column 0, then the wire string.
+    let rest = line
+        .strip_prefix("- ")
+        .ok_or_else(|| {
+            RequiredOutputFamiliesParseError::SectionMalformed(format!(
+                "expected `- <wire>` bullet, got: {line:?}"
+            ))
+        })?;
+    let wire = rest.trim();
+    if wire.is_empty() {
+        return Err(RequiredOutputFamiliesParseError::SectionMalformed(
+            "empty bullet entry".into(),
+        ));
+    }
+    if wire.contains(char::is_whitespace) {
+        return Err(RequiredOutputFamiliesParseError::SectionMalformed(format!(
+            "bullet wire string contains whitespace: {wire:?}"
+        )));
+    }
+    Ok(wire)
+}
+
+fn resolve_output_family(wire: &str) -> Result<OutputFamily, RequiredOutputFamiliesParseError> {
+    // Reverse lookup against the closed enum. Add new families here as
+    // [`OutputFamily`] gains variants.
+    let candidates: &[OutputFamily] = &[OutputFamily::IssueDependencyGraphV1];
+    candidates
+        .iter()
+        .copied()
+        .find(|f| f.as_wire_str() == wire)
+        .ok_or_else(|| RequiredOutputFamiliesParseError::UnknownFamily(wire.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +187,66 @@ mod tests {
         assert!(e1.display().contains("unknown family"));
         assert!(e2.display().contains("duplicate entry"));
         assert!(e3.display().contains("malformed"));
+    }
+
+    #[test]
+    fn classify_returns_ordinary_when_section_absent() {
+        let body = "## Parent\n\n#113\n\n## What to build\n\nSome work.\n";
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::Ordinary,
+        );
+    }
+
+    #[test]
+    fn classify_returns_ordinary_for_empty_body() {
+        assert_eq!(
+            classify_issue_body("").expect("ok"),
+            GraphProducingClassification::Ordinary,
+        );
+    }
+
+    #[test]
+    fn classify_returns_graph_producing_for_single_valid_family() {
+        let body = r#"## Parent
+
+#113
+
+## Required Output Families
+
+- issue_dependency_graph.v1
+
+## Acceptance criteria
+
+- [ ] something
+"#;
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::GraphProducing {
+                families: vec![OutputFamily::IssueDependencyGraphV1],
+            },
+        );
+    }
+
+    #[test]
+    fn classify_accepts_section_at_end_of_body() {
+        let body = "## Parent\n\n#113\n\n## Required Output Families\n\n- issue_dependency_graph.v1\n";
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::GraphProducing {
+                families: vec![OutputFamily::IssueDependencyGraphV1],
+            },
+        );
+    }
+
+    #[test]
+    fn classify_is_insensitive_to_trailing_whitespace_on_bullet() {
+        let body = "## Required Output Families\n\n- issue_dependency_graph.v1   \n";
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::GraphProducing {
+                families: vec![OutputFamily::IssueDependencyGraphV1],
+            },
+        );
     }
 }

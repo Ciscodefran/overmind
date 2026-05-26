@@ -13,6 +13,7 @@
 //! detail string. NO dispatch wiring (lands in #122).
 
 use crate::cluster_skill_bundle::{BundleValidationFailure, ValidatedBundle};
+use crate::graph_producing_preflight::GraphProducingClassification;
 
 /// The single Reason Code wire string Phase 2e Slice 1 adds for
 /// Cluster Skill Bundle preflight failures. All sub-reasons (missing
@@ -37,6 +38,53 @@ pub enum SkillBundlePreflightOutcome {
 pub enum SkillBundleValidation {
     Validated(ValidatedBundle),
     Failed(BundleValidationFailure),
+}
+
+/// Master-owned preflight decision.
+///
+/// - `Ordinary` classification → `Allow` (ordinary jobs unaffected; the
+///   passed `bundle_validation` is ignored on this path).
+/// - `GraphProducing` classification + `Some(Validated)` whose manifest
+///   declares every classification family → `Allow`.
+/// - Any other graph-producing combination → `BlockedInvalidSkillBundle`
+///   with a non-empty operator-facing detail.
+pub fn evaluate_skill_bundle_preflight(
+    classification: &GraphProducingClassification,
+    bundle_validation: Option<&SkillBundleValidation>,
+) -> SkillBundlePreflightOutcome {
+    let families = match classification {
+        GraphProducingClassification::Ordinary => return SkillBundlePreflightOutcome::Allow,
+        GraphProducingClassification::GraphProducing { families } => families,
+    };
+    let validation = match bundle_validation {
+        Some(v) => v,
+        None => {
+            return SkillBundlePreflightOutcome::BlockedInvalidSkillBundle {
+                operator_detail:
+                    "no Cluster Skill Bundle selected for graph-producing work".into(),
+            };
+        }
+    };
+    match validation {
+        SkillBundleValidation::Failed(failure) => {
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle {
+                operator_detail: failure.display(),
+            }
+        }
+        SkillBundleValidation::Validated(validated) => {
+            for required in families {
+                if !validated.manifest.required_output_families.contains(required) {
+                    return SkillBundlePreflightOutcome::BlockedInvalidSkillBundle {
+                        operator_detail: format!(
+                            "Cluster Skill Bundle does not declare required output family `{}`",
+                            required.as_wire_str()
+                        ),
+                    };
+                }
+            }
+            SkillBundlePreflightOutcome::Allow
+        }
+    }
 }
 
 #[cfg(test)]
@@ -85,5 +133,33 @@ mod tests {
         ));
         assert_eq!(validated.clone(), validated);
         assert_eq!(failed.clone(), failed);
+    }
+
+    #[test]
+    fn evaluate_returns_allow_for_ordinary_classification() {
+        let out = evaluate_skill_bundle_preflight(&GraphProducingClassification::Ordinary, None);
+        assert_eq!(out, SkillBundlePreflightOutcome::Allow);
+    }
+
+    #[test]
+    fn evaluate_returns_allow_when_ordinary_with_unused_validation() {
+        // Even if a validation is passed in by accident, an ordinary job
+        // is still Allow — the contract is "ordinary jobs unaffected".
+        let out = evaluate_skill_bundle_preflight(
+            &GraphProducingClassification::Ordinary,
+            Some(&SkillBundleValidation::Validated(sample_validated())),
+        );
+        assert_eq!(out, SkillBundlePreflightOutcome::Allow);
+    }
+
+    #[test]
+    fn evaluate_returns_allow_for_graph_producing_with_matching_validated_bundle() {
+        let out = evaluate_skill_bundle_preflight(
+            &GraphProducingClassification::GraphProducing {
+                families: vec![OutputFamily::IssueDependencyGraphV1],
+            },
+            Some(&SkillBundleValidation::Validated(sample_validated())),
+        );
+        assert_eq!(out, SkillBundlePreflightOutcome::Allow);
     }
 }

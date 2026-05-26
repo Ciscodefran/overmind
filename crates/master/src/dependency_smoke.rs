@@ -227,4 +227,63 @@ mod tests {
         assert!(note.starts_with("## Dependency Attention\n"));
         assert!(note.contains("dependency_cycle"));
     }
+
+    #[tokio::test]
+    async fn acceptance_normal_blocked_or_promoted_emits_no_comments() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        // 200 root (will promote → ready). 201 depends on 200 (will be blocked).
+        source.insert_ok(issue(repo, 200, "x", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(issue(
+            repo,
+            201,
+            "## Blocked by\n\n- #200\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        lister.seed(repo, vec![200, 201]);
+
+        run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(notes.upsert_count_for(repo, 200), 0, "ready row emits no comment");
+        assert_eq!(notes.upsert_count_for(repo, 201), 0, "blocked row emits no comment");
+    }
+
+    #[tokio::test]
+    async fn acceptance_attention_upserts_one_dependency_attention_note() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        // Self-dependency → SelfDependency attention.
+        source.insert_ok(issue(
+            repo,
+            200,
+            "## Blocked by\n\n- #200\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        lister.seed(repo, vec![200]);
+
+        run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(notes.upsert_count_for(repo, 200), 1, "exactly one note per pass");
+        let note = notes.note_for(repo, 200).unwrap();
+        assert!(note.starts_with("## Dependency Attention\n"));
+        assert!(note.contains("self_dependency"));
+    }
 }

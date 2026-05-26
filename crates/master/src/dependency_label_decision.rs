@@ -23,7 +23,7 @@ use std::collections::HashSet;
 // shared module).
 macro_rules! closed_enum {
     ($name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum $name { $($variant),+ }
         impl $name {
             pub const ALL: &'static [$name] = &[$($name::$variant),+];
@@ -95,6 +95,73 @@ pub struct IssueLabelDecisionInput<'a> {
     pub existing_labels: &'a HashSet<String>,
 }
 
+/// Decide the label state + ordered mutation plan for a single issue.
+///
+/// The result is a `(decision, ops)` tuple. The op list is in canonical
+/// order: every emitted `Remove` precedes every `Add`, and within each
+/// kind the order is `ReadyForAgent`, `DependencyBlocked`, `DependencyAttention`.
+/// Stable order matters because #133 will replay the ops through `gh`
+/// and the audit log; a non-deterministic order would be a flake source.
+pub fn decide_issue_labels(input: &IssueLabelDecisionInput<'_>) -> (IssueLabelDecision, Vec<LabelOperation>) {
+    let decision = compute_decision(input);
+    let target_label = match decision {
+        IssueLabelDecision::Ready => Some(ManagedLabel::ReadyForAgent),
+        IssueLabelDecision::Blocked => Some(ManagedLabel::DependencyBlocked),
+        IssueLabelDecision::Attention { .. } => Some(ManagedLabel::DependencyAttention),
+        IssueLabelDecision::IgnoredNonAfk => None,
+    };
+    let ops = plan_label_ops(target_label, input.existing_labels);
+    (decision, ops)
+}
+
+fn compute_decision(input: &IssueLabelDecisionInput<'_>) -> IssueLabelDecision {
+    if !input.afk_slice {
+        return IssueLabelDecision::IgnoredNonAfk;
+    }
+    match &input.classification {
+        IssueDependencyClassification::Root => IssueLabelDecision::Ready,
+        IssueDependencyClassification::InvalidLocal { reason, .. } => {
+            IssueLabelDecision::Attention { reason: *reason }
+        }
+        IssueDependencyClassification::UntrustedUpstream { .. } => {
+            IssueLabelDecision::Attention {
+                reason: DependencyReasonCode::UntrustedUpstreamGraph,
+            }
+        }
+        IssueDependencyClassification::HasBlockers { .. } => {
+            decide_has_blockers(&input.blocker_states)
+        }
+    }
+}
+
+fn decide_has_blockers(states: &[(DependencyRef, BlockerClosureState)]) -> IssueLabelDecision {
+    // Placeholder for Task 4. Task 4 lands the closure-state walk + precedence.
+    let _ = states;
+    IssueLabelDecision::Blocked
+}
+
+fn plan_label_ops(target: Option<ManagedLabel>, existing: &HashSet<String>) -> Vec<LabelOperation> {
+    let target_set: HashSet<ManagedLabel> = target.into_iter().collect();
+    let mut ops: Vec<LabelOperation> = Vec::new();
+    // Removes first, then adds. Within each kind the closed-enum order is
+    // ReadyForAgent < DependencyBlocked < DependencyAttention.
+    for label in ManagedLabel::ALL {
+        let currently_present = existing.contains(label.as_str());
+        let wanted = target_set.contains(label);
+        if currently_present && !wanted {
+            ops.push(LabelOperation::Remove(*label));
+        }
+    }
+    for label in ManagedLabel::ALL {
+        let currently_present = existing.contains(label.as_str());
+        let wanted = target_set.contains(label);
+        if wanted && !currently_present {
+            ops.push(LabelOperation::Add(*label));
+        }
+    }
+    ops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +224,74 @@ mod tests {
             LabelOperation::Add(ManagedLabel::ReadyForAgent),
             LabelOperation::Remove(ManagedLabel::ReadyForAgent),
         );
+    }
+
+    fn empty_labels() -> HashSet<String> { HashSet::new() }
+
+    fn input(
+        issue: u64,
+        afk: bool,
+        classification: IssueDependencyClassification,
+        states: Vec<(DependencyRef, BlockerClosureState)>,
+        labels: &HashSet<String>,
+    ) -> IssueLabelDecisionInput<'_> {
+        IssueLabelDecisionInput {
+            issue_number: issue,
+            afk_slice: afk,
+            classification,
+            blocker_states: states,
+            existing_labels: labels,
+        }
+    }
+
+    #[test]
+    fn decide_non_afk_issue_returns_ignored_with_no_ops() {
+        let labels = empty_labels();
+        let inp = input(200, false, IssueDependencyClassification::Root, vec![], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::IgnoredNonAfk);
+        assert!(ops.is_empty(), "got ops={ops:?}");
+    }
+
+    #[test]
+    fn decide_afk_root_with_no_existing_labels_emits_add_ready() {
+        let labels = empty_labels();
+        let inp = input(130, true, IssueDependencyClassification::Root, vec![], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Ready);
+        assert_eq!(ops, vec![LabelOperation::Add(ManagedLabel::ReadyForAgent)]);
+    }
+
+    #[test]
+    fn decide_afk_invalid_local_self_dep_becomes_attention_self_dependency() {
+        let labels = empty_labels();
+        let inp = input(
+            130,
+            true,
+            IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::SelfDependency,
+                detail: "test".into(),
+            },
+            vec![],
+            &labels,
+        );
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::SelfDependency });
+        assert_eq!(ops, vec![LabelOperation::Add(ManagedLabel::DependencyAttention)]);
+    }
+
+    #[test]
+    fn decide_afk_untrusted_upstream_becomes_attention_untrusted_graph() {
+        let labels = empty_labels();
+        let inp = input(
+            131,
+            true,
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 },
+            vec![],
+            &labels,
+        );
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::UntrustedUpstreamGraph });
+        assert_eq!(ops, vec![LabelOperation::Add(ManagedLabel::DependencyAttention)]);
     }
 }

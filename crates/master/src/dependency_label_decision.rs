@@ -104,6 +104,12 @@ pub struct IssueLabelDecisionInput<'a> {
 /// and the audit log; a non-deterministic order would be a flake source.
 pub fn decide_issue_labels(input: &IssueLabelDecisionInput<'_>) -> (IssueLabelDecision, Vec<LabelOperation>) {
     let decision = compute_decision(input);
+    // Non-afk-slice ⇒ engine emits ZERO ops by design (PRD #114). Stale
+    // managed labels on non-afk-slice issues are not this engine's concern
+    // — #133 may surface a separate sweeper if needed.
+    if matches!(decision, IssueLabelDecision::IgnoredNonAfk) {
+        return (decision, Vec::new());
+    }
     let target_label = match decision {
         IssueLabelDecision::Ready => Some(ManagedLabel::ReadyForAgent),
         IssueLabelDecision::Blocked => Some(ManagedLabel::DependencyBlocked),
@@ -520,6 +526,178 @@ mod tests {
         assert_eq!(
             d,
             IssueLabelDecision::Attention { reason: DependencyReasonCode::AmbiguousDuplicateDependency }
+        );
+    }
+
+    fn labels_with(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn decide_root_removes_stale_dependency_blocked_and_attention_labels() {
+        // A previously-blocked issue whose blockers all closed should
+        // have its stale dependency-blocked + dependency-attention removed
+        // and ready-for-agent added.
+        let labels = labels_with(&["dependency-blocked", "dependency-attention", "afk-slice"]);
+        let inp = input(130, true, IssueDependencyClassification::Root, vec![], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Ready);
+        assert_eq!(
+            ops,
+            vec![
+                LabelOperation::Remove(ManagedLabel::DependencyBlocked),
+                LabelOperation::Remove(ManagedLabel::DependencyAttention),
+                LabelOperation::Add(ManagedLabel::ReadyForAgent),
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_blocked_removes_stale_ready_for_agent() {
+        let labels = labels_with(&["ready-for-agent", "afk-slice"]);
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::Open], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Blocked);
+        assert_eq!(
+            ops,
+            vec![
+                LabelOperation::Remove(ManagedLabel::ReadyForAgent),
+                LabelOperation::Add(ManagedLabel::DependencyBlocked),
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_attention_removes_stale_ready_for_agent_and_dependency_blocked() {
+        let labels = labels_with(&["ready-for-agent", "dependency-blocked", "afk-slice"]);
+        let inp = input(
+            132,
+            true,
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 },
+            vec![],
+            &labels,
+        );
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::UntrustedUpstreamGraph });
+        assert_eq!(
+            ops,
+            vec![
+                LabelOperation::Remove(ManagedLabel::ReadyForAgent),
+                LabelOperation::Remove(ManagedLabel::DependencyBlocked),
+                LabelOperation::Add(ManagedLabel::DependencyAttention),
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_already_ready_emits_no_redundant_ops() {
+        let labels = labels_with(&["ready-for-agent", "afk-slice"]);
+        let inp = input(130, true, IssueDependencyClassification::Root, vec![], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Ready);
+        assert!(ops.is_empty(), "expected no-op set when already ready, got {ops:?}");
+    }
+
+    #[test]
+    fn decide_already_blocked_emits_no_redundant_ops() {
+        let labels = labels_with(&["dependency-blocked", "afk-slice"]);
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::Open], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Blocked);
+        assert!(ops.is_empty(), "expected no-op set when already blocked, got {ops:?}");
+    }
+
+    #[test]
+    fn decide_already_attention_emits_no_redundant_ops() {
+        let labels = labels_with(&["dependency-attention", "afk-slice"]);
+        let inp = input(
+            132,
+            true,
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 },
+            vec![],
+            &labels,
+        );
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::UntrustedUpstreamGraph });
+        assert!(ops.is_empty());
+    }
+
+    #[test]
+    fn decide_does_not_emit_ops_for_triage_or_operator_labels() {
+        // Issue carries documentation/enhancement/bug/ready-for-human/
+        // needs-triage/agent-foo plus the afk-slice marker. Engine MUST
+        // leave every non-managed label alone — the ops list mentions only
+        // the three master-owned labels.
+        let labels = labels_with(&[
+            "afk-slice",
+            "documentation",
+            "enhancement",
+            "bug",
+            "ready-for-human",
+            "needs-triage",
+            "agent-claude",
+            "agent-codex",
+        ]);
+        let inp = input(130, true, IssueDependencyClassification::Root, vec![], &labels);
+        let (_d, ops) = decide_issue_labels(&inp);
+        for op in &ops {
+            let label = match op {
+                LabelOperation::Add(l) | LabelOperation::Remove(l) => *l,
+            };
+            assert!(
+                matches!(
+                    label,
+                    ManagedLabel::ReadyForAgent
+                        | ManagedLabel::DependencyBlocked
+                        | ManagedLabel::DependencyAttention
+                ),
+                "engine attempted to mutate non-managed label: {op:?}"
+            );
+        }
+        // And specifically only the ready add is needed (no others stale):
+        assert_eq!(ops, vec![LabelOperation::Add(ManagedLabel::ReadyForAgent)]);
+    }
+
+    #[test]
+    fn decide_non_afk_with_stale_managed_labels_still_emits_no_ops() {
+        // Non-afk-slice issue ⇒ IgnoredNonAfk. Even if the issue has stale
+        // ready-for-agent/dependency-blocked/dependency-attention labels,
+        // #131 emits NO ops — non-AFK is not the engine's concern.
+        // (The PRD says not_afk_slice is an ignored classification, not a
+        // dep-attention label.) #133 will surface a separate sweeper if
+        // needed, but #131 stays strictly "no AFK marker → no ops".
+        let labels = labels_with(&["ready-for-agent", "dependency-blocked", "dependency-attention"]);
+        let inp = input(300, false, IssueDependencyClassification::Root, vec![], &labels);
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::IgnoredNonAfk);
+        assert!(ops.is_empty(), "expected empty ops on non-afk-slice, got {ops:?}");
+    }
+
+    #[test]
+    fn decide_mixed_consistency_blocked_with_all_three_stale() {
+        // Pathological: all three managed labels stale at once. Result
+        // should be exactly: remove the two not-wanted, add the one wanted.
+        let labels = labels_with(&[
+            "ready-for-agent",
+            "dependency-blocked",
+            "dependency-attention",
+            "afk-slice",
+        ]);
+        let inp = input(
+            132,
+            true,
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 },
+            vec![],
+            &labels,
+        );
+        let (d, ops) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::UntrustedUpstreamGraph });
+        assert_eq!(
+            ops,
+            vec![
+                LabelOperation::Remove(ManagedLabel::ReadyForAgent),
+                LabelOperation::Remove(ManagedLabel::DependencyBlocked),
+            ]
         );
     }
 }

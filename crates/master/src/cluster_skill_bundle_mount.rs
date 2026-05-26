@@ -42,10 +42,24 @@ pub struct BundleMountSpec {
 /// pointer is intentionally not consulted — operators may use it for
 /// master-side selection, but the resolved container mount source is
 /// always the immutable selected-hash directory.
+///
+/// Defense-in-depth: the hex segment is validated as exactly 64 ASCII
+/// hexadecimal characters before being joined to the path. `BundleHash`
+/// derives `Deserialize` (so malformed durable rows or stage outputs
+/// could in principle round-trip an invalid hash), and
+/// `from_sha256_hex` only `debug_assert!`s in release builds — the
+/// assertion here makes path-escape (`..`, `/`, NUL) impossible no
+/// matter how the `BundleHash` was constructed.
 pub fn resolve_publish_path(spec: &BundleMountSpec) -> PathBuf {
-    spec.shared_root
-        .join(PUBLISH_PATH_PREFIX)
-        .join(spec.selected_hash.hex())
+    let hex = spec.selected_hash.hex();
+    assert!(
+        hex.len() == 64
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "BundleHash hex must be exactly 64 lowercase ASCII hex chars; got {hex:?}"
+    );
+    spec.shared_root.join(PUBLISH_PATH_PREFIX).join(hex)
 }
 
 /// Build the read-only bind mount the agent container will receive.
@@ -84,7 +98,19 @@ pub fn apply_bundle_mount_to_host_config(
     };
     let mount = build_bundle_mount(spec);
     match host_config.mounts.as_mut() {
-        Some(existing) => existing.push(mount),
+        Some(existing) => {
+            // Idempotent: if some other code path has already attached a
+            // mount targeting `CONTAINER_BUNDLE_MOUNT_PATH`, skip the
+            // append. Docker rejects duplicate mount targets at
+            // container-create time; the master should never construct
+            // that failure mode itself.
+            if !existing
+                .iter()
+                .any(|m| m.target.as_deref() == Some(CONTAINER_BUNDLE_MOUNT_PATH))
+            {
+                existing.push(mount);
+            }
+        }
         None => host_config.mounts = Some(vec![mount]),
     }
     host_config
@@ -99,6 +125,58 @@ mod tests {
             selected_hash: BundleHash::from_sha256_hex("a".repeat(64)),
             shared_root: PathBuf::from("/srv/overmind/shared"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "BundleHash hex must be exactly 64 lowercase ASCII hex chars")]
+    fn resolve_publish_path_panics_on_path_traversal_hex() {
+        // Defense-in-depth: a `BundleHash` constructed via serde with a
+        // path-traversal payload (e.g., from a tampered DB row) must NOT
+        // be allowed to escape the shared root. The assertion in
+        // `resolve_publish_path` is the trust boundary.
+        let malicious: BundleHash = serde_json::from_str("\"sha256:../../../etc/passwd\"")
+            .expect("deserialize raw");
+        let spec = BundleMountSpec {
+            selected_hash: malicious,
+            shared_root: PathBuf::from("/srv/overmind/shared"),
+        };
+        let _ = resolve_publish_path(&spec);
+    }
+
+    #[test]
+    #[should_panic(expected = "BundleHash hex must be exactly 64 lowercase ASCII hex chars")]
+    fn resolve_publish_path_panics_on_uppercase_hex() {
+        // Reject uppercase too — the canonical wire form is lowercase
+        // (per #116's `hex_lower` helper); mixed case would let two
+        // distinct strings name the same bundle on case-insensitive
+        // filesystems.
+        let mixed: BundleHash = serde_json::from_str(&format!(
+            "\"sha256:{}\"",
+            "A".repeat(64)
+        ))
+        .expect("deserialize raw");
+        let spec = BundleMountSpec {
+            selected_hash: mixed,
+            shared_root: PathBuf::from("/srv/overmind/shared"),
+        };
+        let _ = resolve_publish_path(&spec);
+    }
+
+    #[test]
+    fn apply_bundle_mount_is_idempotent_on_duplicate_target() {
+        // If a caller (e.g. a retry path) attempts to add the bundle
+        // mount twice, the second call must be a no-op rather than
+        // pushing a second entry that would then crash container-create.
+        let original = HostConfig::default();
+        let first = apply_bundle_mount_to_host_config(original, Some(&sample_spec()));
+        assert_eq!(first.mounts.as_ref().expect("mounts").len(), 1);
+        let second = apply_bundle_mount_to_host_config(first.clone(), Some(&sample_spec()));
+        assert_eq!(
+            second.mounts.as_ref().expect("mounts").len(),
+            1,
+            "apply must be idempotent on the same target"
+        );
+        assert_eq!(second, first, "byte-identical HostConfig on idempotent re-apply");
     }
 
     #[test]

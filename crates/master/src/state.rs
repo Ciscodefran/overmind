@@ -3035,13 +3035,8 @@ impl StateStore {
         let pool = self.pool.clone();
         let pin = pin.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let families_json = serde_json::to_string(
-                &pin.required_output_families
-                    .iter()
-                    .map(|f| f.as_wire_str().to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .context("serializing required_output_families")?;
+            let families_json = serde_json::to_string(&pin.required_output_families)
+                .context("serializing required_output_families")?;
             let contract_wire = serde_json::to_string(&pin.manifest_contract_version)
                 .context("serializing manifest_contract_version")?;
             // Strip JSON-quoted "v1" → v1 for human-readable column value.
@@ -3122,16 +3117,10 @@ impl StateStore {
                 .ok_or_else(|| anyhow::anyhow!("bundle_hash missing sha256: prefix"))?
                 .to_string();
             let contract_version: SkillContractVersion =
-                serde_json::from_str(&format!("\"{}\"", contract))
+                serde_json::from_value(serde_json::Value::String(contract))
                     .context("parsing manifest_contract_version")?;
-            let family_wires: Vec<String> = serde_json::from_str(&families_json)
+            let families: Vec<OutputFamily> = serde_json::from_str(&families_json)
                 .context("parsing required_output_families")?;
-            let mut families: Vec<OutputFamily> = Vec::with_capacity(family_wires.len());
-            for w in family_wires {
-                let f: OutputFamily = serde_json::from_str(&format!("\"{}\"", w))
-                    .with_context(|| format!("unknown output_family wire: {w}"))?;
-                families.push(f);
-            }
             Ok(Some(BundlePinRecord {
                 job_id: id,
                 bundle_hash: BundleHash::from_sha256_hex(hex),

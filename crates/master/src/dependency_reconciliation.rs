@@ -253,14 +253,49 @@ pub async fn apply_dependency_resolution(
                 anyhow::bail!("unknown label_decision wire in cache row: {other}");
             }
         }
-        let ops = decode_label_ops_json(&row.last_label_ops_json)?;
+        let ops = match decode_label_ops_json(&row.last_label_ops_json) {
+            Ok(ops) => ops,
+            Err(e) => {
+                tracing::warn!(
+                    repo = %repo,
+                    issue,
+                    err = %e,
+                    "decode label ops json failed; skipping label apply",
+                );
+                s.failed += 1;
+                // Still upsert attention note for attention rows even if
+                // label decode broke — operators still need the explanation.
+                if row.label_decision == "attention" {
+                    let note = compose_attention_note(row);
+                    if let Err(ne) =
+                        note_writer.upsert_attention_note(repo, issue, &note).await
+                    {
+                        tracing::warn!(
+                            repo = %repo,
+                            issue,
+                            err = %ne,
+                            "attention note upsert failed",
+                        );
+                    } else {
+                        s.attention_notes_upserted += 1;
+                    }
+                }
+                continue;
+            }
+        };
         let mut row_failed = false;
         if !ops.is_empty() {
             match label_applier.apply_label_ops(repo, issue, &ops).await {
                 Ok(()) => {
                     s.label_ops_applied += ops.len() as u32;
                 }
-                Err(_) => {
+                Err(e) => {
+                    tracing::warn!(
+                        repo = %repo,
+                        issue,
+                        err = %e,
+                        "label apply failed",
+                    );
                     row_failed = true;
                 }
             }
@@ -274,7 +309,13 @@ pub async fn apply_dependency_resolution(
                 Ok(()) => {
                     s.attention_notes_upserted += 1;
                 }
-                Err(_) => {
+                Err(e) => {
+                    tracing::warn!(
+                        repo = %repo,
+                        issue,
+                        err = %e,
+                        "attention note upsert failed",
+                    );
                     row_failed = true;
                 }
             }
@@ -384,8 +425,12 @@ impl LabelApplier for GhLabelApplier {
 }
 
 /// Production `AttentionNoteWriter`. Finds the existing
-/// `## Dependency Attention` comment via `gh issue view --json comments`
-/// and edits it; else creates a new comment via `gh issue comment`.
+/// `## Dependency Attention` comment via `gh issue view --json comments`.
+/// If one exists, it is updated in place by PATCHing
+/// `/repos/{owner}/{name}/issues/comments/{id}` via `gh api` (which
+/// targets that specific comment ID — `--edit-last` would clobber a
+/// later, unrelated master comment). Otherwise a NEW comment is created
+/// via `gh issue comment --body-file`.
 pub struct GhAttentionNoteWriter;
 
 impl GhAttentionNoteWriter {
@@ -452,36 +497,69 @@ impl AttentionNoteWriter for GhAttentionNoteWriter {
                 .find(|c| c.body.starts_with(ATTENTION_HEADING))
                 .map(|c| c.id);
 
-            // Write the note body to a tempfile (matches the pr_lifecycle
-            // pattern of avoiding shell-quoted bodies).
-            use std::io::Write as _;
-            let mut tmp = tempfile::NamedTempFile::new().context("attention note tempfile")?;
-            tmp.write_all(body.as_bytes())
-                .context("write attention note body")?;
-            tmp.flush().context("flush attention note body")?;
-
-            let mut args: Vec<String> = vec![
-                "issue".into(),
-                "comment".into(),
-                issue_number.to_string(),
-                "--repo".into(),
-                repo_arg.clone(),
-                "--body-file".into(),
-                tmp.path().display().to_string(),
-            ];
             if let Some(id) = existing_id {
-                args.push("--edit-last".into());
-                let _ = id; // gh CLI doesn't accept comment-id directly; use --edit-last
-            }
-            let out = std::process::Command::new("gh")
-                .args(&args)
-                .output()
-                .context("spawn gh issue comment")?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "gh issue comment failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+                // PATCH the specific comment by ID so we cannot accidentally
+                // edit a later, unrelated master comment (which `--edit-last`
+                // would do if it was posted after our attention note).
+                let (owner, name) = repo_arg.split_once('/').ok_or_else(|| {
+                    anyhow::anyhow!("repo slug missing `/`: {repo_arg}")
+                })?;
+                let endpoint = format!("/repos/{owner}/{name}/issues/comments/{id}");
+                let payload = serde_json::json!({ "body": body });
+                let payload_str = serde_json::to_string(&payload)
+                    .context("serialize attention note patch")?;
+                use std::io::Write as _;
+                use std::process::Stdio;
+                let mut child = std::process::Command::new("gh")
+                    .args(["api", "-X", "PATCH", &endpoint, "--input", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .context("spawn gh api PATCH comment")?;
+                child
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("gh api stdin not piped"))?
+                    .write_all(payload_str.as_bytes())
+                    .context("write gh api PATCH stdin")?;
+                let out = child
+                    .wait_with_output()
+                    .context("wait gh api PATCH comment")?;
+                if !out.status.success() {
+                    anyhow::bail!(
+                        "gh api PATCH issue comment failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            } else {
+                // No existing attention comment — create a new one via
+                // `gh issue comment --body-file <tmp>` (matches the
+                // pr_lifecycle pattern of avoiding shell-quoted bodies).
+                use std::io::Write as _;
+                let mut tmp = tempfile::NamedTempFile::new()
+                    .context("attention note tempfile")?;
+                tmp.write_all(body.as_bytes())
+                    .context("write attention note body")?;
+                tmp.flush().context("flush attention note body")?;
+                let out = std::process::Command::new("gh")
+                    .args([
+                        "issue",
+                        "comment",
+                        &issue_number.to_string(),
+                        "--repo",
+                        &repo_arg,
+                        "--body-file",
+                        &tmp.path().display().to_string(),
+                    ])
+                    .output()
+                    .context("spawn gh issue comment")?;
+                if !out.status.success() {
+                    anyhow::bail!(
+                        "gh issue comment failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
             }
             Ok(())
         })
@@ -707,25 +785,25 @@ mod tests {
         let rows = rows_map(vec![ignored_row(200)]);
         let s = apply_dependency_resolution("r", &rows, &labels, &notes).await.unwrap();
         assert_eq!(s.ignored, 1);
-        // ignored rows carry an empty `last_label_ops_json`; the applier
-        // is still called (empty ops are a no-op for gh) but we MUST count
-        // label_ops_applied=0.
+        // ignored rows carry an empty `last_label_ops_json`; the empty-ops
+        // short-circuit in `apply_dependency_resolution` skips the applier
+        // entirely, so `label_ops_applied` must remain 0.
         assert_eq!(s.label_ops_applied, 0);
         assert_eq!(notes.upsert_count_for("r", 200), 0);
     }
 
     #[tokio::test]
-    async fn apply_attention_idempotent_second_call_still_one_upsert_per_issue() {
-        // Two issues both in attention. Each gets exactly one upsert per call.
+    async fn apply_attention_each_call_upserts_once_per_issue() {
+        // Each invocation of `apply_dependency_resolution` upserts exactly
+        // one attention note per attention row — not two within a single
+        // call. (Re-running reconciliation N times yields N upserts here
+        // because the fake writer counts every call, but the production
+        // writer is idempotent by edit-existing-comment semantics.)
         let labels = FakeLabelApplier::new();
         let notes = FakeAttentionNoteWriter::new();
         let rows = rows_map(vec![attention_row(132, "self_dependency")]);
         apply_dependency_resolution("r", &rows, &labels, &notes).await.unwrap();
         apply_dependency_resolution("r", &rows, &labels, &notes).await.unwrap();
-        // The fake writer counts every call, so 2 is expected here — but the
-        // PRODUCTION writer is idempotent by edit-existing-comment semantics.
-        // We just assert the entrypoint did not double-upsert in a single call.
-        // (Operator may re-run reconciliation periodically.)
         assert_eq!(notes.upsert_count_for("r", 132), 2);
     }
 
@@ -754,6 +832,32 @@ mod tests {
         assert_eq!(s.failed, 1);
         // The note still got upserted.
         assert_eq!(notes.upsert_count_for("r", 132), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_decode_failure_does_not_abandon_later_rows() {
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        // Row 130 has a malformed last_label_ops_json. Row 131 is a normal ready.
+        let mut broken = ready_row(130);
+        broken.last_label_ops_json = "not json".into();
+        let rows = rows_map(vec![broken, ready_row(131)]);
+        let s = apply_dependency_resolution("r", &rows, &labels, &notes).await.unwrap();
+        // 130 failed; 131 succeeded.
+        assert_eq!(s.failed, 1);
+        assert_eq!(s.ready, 2); // both still counted as ready by decision wire
+        assert_eq!(labels.calls_for(131).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn apply_iterates_issues_in_ascending_order() {
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        // Insert in reverse order.
+        let rows = rows_map(vec![ready_row(200), ready_row(100), ready_row(150)]);
+        apply_dependency_resolution("r", &rows, &labels, &notes).await.unwrap();
+        let issue_order: Vec<u64> = labels.calls().iter().map(|(_r, n, _ops)| *n).collect();
+        assert_eq!(issue_order, vec![100, 150, 200]);
     }
 
     use crate::dependency_source::{FakeIssueSource, IssueLifecycleState, PersistedIssue};

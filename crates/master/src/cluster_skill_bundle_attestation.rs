@@ -83,6 +83,25 @@ pub fn render_pr_body_section_markdown(pin: &BundlePinRecord) -> String {
     )
 }
 
+/// Compose all four attestation projections for a pinned bundle.
+///
+/// `None` (ordinary implementation job: no pin row) returns `None` —
+/// callers (the future Stage Output / Workpad / PR Body wiring) MUST NOT
+/// emit any attestation surface for ordinary jobs.
+///
+/// `Some(pin)` returns all four projections in one struct so the caller
+/// can route each to its own surface without re-invoking individual
+/// renderers.
+pub fn attestation_for_pin(pin: Option<&BundlePinRecord>) -> Option<BundleAttestationProjections> {
+    let pin = pin?;
+    Some(BundleAttestationProjections {
+        stage_output_evidence_line: render_stage_output_evidence_line(pin),
+        workpad_short_text: render_workpad_short_text(pin),
+        workpad_json: render_workpad_json(pin),
+        pr_body_section_markdown: render_pr_body_section_markdown(pin),
+    })
+}
+
 fn sorted_family_wires(pin: &BundlePinRecord) -> Vec<&'static str> {
     let mut wires: Vec<&'static str> = pin
         .required_output_families
@@ -204,5 +223,22 @@ mod tests {
         // Trailing newline so concatenation into a larger PR body inserts
         // a clean blank line before whatever follows.
         assert!(md.ends_with('\n'));
+    }
+
+    #[test]
+    fn attestation_for_pin_none_returns_none_for_ordinary_jobs() {
+        assert!(attestation_for_pin(None).is_none());
+    }
+
+    #[test]
+    fn attestation_for_pin_some_returns_all_four_projections() {
+        let pin = sample_pin();
+        let p = attestation_for_pin(Some(&pin)).expect("Some for graph-producing");
+        // Spot-check each projection — exhaustive content is covered by the
+        // per-render-fn tests above.
+        assert!(p.stage_output_evidence_line.starts_with("skill-bundle sha256:"));
+        assert!(p.workpad_short_text.starts_with("Bundle: sha256:"));
+        assert_eq!(p.workpad_json.as_object().expect("object").len(), 3);
+        assert!(p.pr_body_section_markdown.starts_with("### Cluster Skill Bundle Attestation"));
     }
 }

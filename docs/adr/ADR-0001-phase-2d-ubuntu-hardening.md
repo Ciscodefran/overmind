@@ -259,3 +259,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeping #122 as a pure acceptance slice mirrors the Phase 2d #104 discipline — the production wiring (the master actually calls these substrates at dispatch time) is a separate Phase 2e Slice 2+ effort that builds on the now-frozen substrates without re-litigating any wire string.
 
 **Out of scope for #122:** any production wiring of the substrates into `claim.rs` / `dispatch.rs` / `lane.rs`, any change to Stage Output / Workpad / PR Body schemas, any new Reason Code beyond `invalid_skill_bundle`, any GitHub or Docker interaction.
+
+## Phase 2e Slice 2 — Dependency Block Parser and Graph Classifier (Issue #130) Addendum
+
+**Disposition:** Issue #130 opens Phase 2e Slice 2 (Dependency-Aware Issue Scheduling) by landing the pure parser + in-memory graph classifier substrate that #131..#135 will compose. The new module `crates/master/src/dependency_graph.rs` exposes `parse_dependency_block` (returns `DependencyBlockParseOutcome::Root` / `Blockers` / `Malformed`) and `classify_dependency_graph` (returns per-issue `IssueDependencyClassification::Root` / `HasBlockers` / `InvalidLocal` / `UntrustedUpstream`), plus the closed `DependencyReasonCode` vocabulary from PRD #114 with all 10 wire strings frozen at module-load time.
+
+**Why split here:** mirroring the Phase 2e Slice 1 discipline (`#116..#122` each landed a single self-contained substrate before the acceptance composite), #130 lands the parser/graph layer with full unit-test coverage but ZERO GitHub I/O, ZERO label mutation, and ZERO dispatch wiring. The persisted source seam (#132), label decision engine (#131), GitHub label reconciliation + Dependency Attention note (#133), dispatch preflight (#134), and reconciliation triggers + opt-in smoke (#135) all build on the now-frozen `DependencyReasonCode` strings and the `IssueDependencyClassification` shape without re-litigating either.
+
+**Out of scope for #130:** any GitHub source seam, any label or comment write, any change to Stage Output / Workpad / PR Body schemas, any change to `dispatch.rs` (`CandidateDisposition::DependencyUnresolved` stays the defensive/fallback branch per PRD #114), any closed-blocker resolution (`open` / `completed` / `not_planned` / `duplicate` is #131+#132), any cross-repo readability check (that is #132 via the new GitHub source seam).

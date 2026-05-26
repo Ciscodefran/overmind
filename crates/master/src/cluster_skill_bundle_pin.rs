@@ -94,6 +94,59 @@ pub fn render_skill_bundle_artifact_bytes(artifact: &SkillBundleArtifact) -> Vec
     bytes
 }
 
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Filesystem seam used by future slices (#119/#120/#121/#122) to write
+/// the `.overmind/skill-bundle.json` artifact. Kept publicly accessible
+/// (NOT `#[cfg(test)]`) so integration tests in separate test crates can
+/// construct `FakeBundlePinArtifactWriter` — matches the Phase 2d
+/// fake-seam discipline.
+pub trait BundlePinArtifactWriter {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), BundlePinArtifactError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundlePinArtifactError {
+    Io(String),
+}
+
+impl BundlePinArtifactError {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Io(msg) => format!("skill-bundle.json write failed: {msg}"),
+        }
+    }
+}
+
+/// In-memory `BundlePinArtifactWriter` for tests. Records every
+/// `(path, bytes)` write in order; the snapshot reveals later writes
+/// without collapsing them so tests can assert duplicate-write semantics.
+#[derive(Debug, Default)]
+pub struct FakeBundlePinArtifactWriter {
+    writes: Mutex<Vec<(std::path::PathBuf, Vec<u8>)>>,
+}
+
+impl FakeBundlePinArtifactWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        self.writes.lock().expect("lock not poisoned").clone()
+    }
+}
+
+impl BundlePinArtifactWriter for FakeBundlePinArtifactWriter {
+    fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), BundlePinArtifactError> {
+        self.writes
+            .lock()
+            .expect("lock not poisoned")
+            .push((path.to_path_buf(), bytes.to_vec()));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +248,44 @@ mod tests {
         assert_eq!(a.manifest_version, r.manifest_version);
         assert_eq!(a.entrypoint, r.pinned_entrypoint);
         assert_eq!(a.required_output_families, r.required_output_families);
+    }
+
+    #[test]
+    fn fake_artifact_writer_records_exact_bytes_and_path() {
+        let v = validated();
+        let r = BundlePinRecord::from_validated_bundle(
+            "job-9".into(),
+            &v,
+            "to-issues".into(),
+            "2026-05-26T07:00:00.000Z".into(),
+        );
+        let artifact = SkillBundleArtifact::from_pin(&r);
+        let bytes = render_skill_bundle_artifact_bytes(&artifact);
+        let writer = FakeBundlePinArtifactWriter::new();
+        writer
+            .write(
+                std::path::Path::new("/tmp/lane-9/.overmind/skill-bundle.json"),
+                &bytes,
+            )
+            .expect("write");
+        let recorded = writer.snapshot();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].0,
+            std::path::PathBuf::from("/tmp/lane-9/.overmind/skill-bundle.json")
+        );
+        assert_eq!(recorded[0].1, bytes);
+    }
+
+    #[test]
+    fn fake_artifact_writer_replays_on_duplicate_write_to_same_path() {
+        let writer = FakeBundlePinArtifactWriter::new();
+        let p = std::path::Path::new("/tmp/x.json");
+        writer.write(p, b"first").expect("w1");
+        writer.write(p, b"second").expect("w2");
+        let snap = writer.snapshot();
+        assert_eq!(snap.len(), 2, "writer records every write, not just the last");
+        assert_eq!(snap[1].1, b"second".to_vec());
     }
 
     #[test]

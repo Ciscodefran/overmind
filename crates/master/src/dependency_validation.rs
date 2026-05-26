@@ -723,6 +723,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_records_persisted_hash_even_when_caller_expected_differs() {
+        // The caller's "draft" was `agent body`; GitHub actually persisted
+        // `real body`. The cache must record the hash of the persisted body
+        // (what we just re-read), NOT of the draft. Since the entrypoint
+        // does not accept a "draft" parameter at all, the discipline is
+        // enforced by construction — we assert the hash matches the
+        // persisted body via the public surface.
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        let persisted_body = "## Blocked by\n\n- #99\n";
+        source.insert_ok(pissue(repo, 130, persisted_body, &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(pissue(repo, 99, "x", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&130).unwrap().body_hash, compute_body_hash(persisted_body));
+        // The wrong (draft) hash MUST NOT appear.
+        assert_ne!(rows.get(&130).unwrap().body_hash, compute_body_hash("agent body"));
+    }
+
+    #[tokio::test]
     async fn validate_does_not_roll_back_when_one_issue_unreadable() {
         // The PRD says "Does not roll back already-created issues when
         // validation fails." Our cache writer also must persist successful

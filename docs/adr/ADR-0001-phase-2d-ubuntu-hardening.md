@@ -243,3 +243,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the decision logic + operator-facing detail rendering reviewable in isolation, freezes the single Reason Code wire string (`invalid_skill_bundle`) for #121's PR Body / Workpad / Stage Output renderers, and lets #122's smoke build on a stable preflight Result shape without re-litigating Reason Code splits.
 
 **Out of scope for #120:** any dispatch / `claim.rs` mutation, any Workpad State / new Reason Code (other than `invalid_skill_bundle` itself) / Dispatch Verdict change, any PR Body Evidence change, any container or filesystem interaction.
+
+## Phase 2e Slice 1 — Bundle Attestation Rendering (Issue #121) Addendum
+
+**Disposition:** Issue #121 lands the pure rendering substrate (`BundleAttestationProjections`, `attestation_for_pin`, `render_stage_output_evidence_line`, `render_workpad_short_text`, `render_workpad_json`, `render_pr_body_section_markdown`). The actual wiring into `stage.rs` (Stage Output evidence append), `workpad.rs` (body + JSON field), and `pr_lifecycle.rs` (PR Body section append) lands in #122 smoke.
+
+**Why split here:** keeps the four wire forms reviewable in isolation, freezes the evidence-line / workpad-short-text / workpad-json / PR-body-markdown shapes for #122 to wire additively, and avoids touching the frozen Stage Output schema or the #88 8-section PR Body shape in this PR.
+
+**Out of scope for #121:** any `stage.rs` / `workpad.rs` / `pr_lifecycle.rs` mutation, any Stage Output schema change, any PR Body Evidence section reordering, any change to Workpad State / Reason Code / Dispatch Verdict, any filesystem or GitHub interaction.

@@ -125,4 +125,64 @@ mod tests {
         assert_eq!(summary.attention, 0);
         assert_eq!(summary.attention_notes_upserted, 0, "blocked rows do not emit comments");
     }
+
+    #[tokio::test]
+    async fn acceptance_closing_root_promotes_downstream_to_ready() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        // First pass: 200 open, 201 blocked.
+        source.insert_ok(issue(repo, 200, "x", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(issue(
+            repo,
+            201,
+            "## Blocked by\n\n- #200\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        lister.seed(repo, vec![200, 201]);
+        let first = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+        assert_eq!(first.blocked, 1);
+
+        // Now close 200 as Completed (the operator merged the PR). 201
+        // should promote to ready on the next preflight.
+        source.insert_ok(issue(
+            repo,
+            200,
+            "x",
+            &["afk-slice"],
+            IssueLifecycleState::Closed,
+            Some(crate::dependency_source::IssueStateReason::Completed),
+        ));
+        // 200 is no longer "open afk-slice", so the lister returns just 201.
+        lister.seed(repo, vec![201]);
+        let second = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(second.ready, 1, "201 is now ready after 200 completed");
+        assert_eq!(second.blocked, 0);
+        assert_eq!(second.attention, 0);
+
+        // The second call should include Remove(DependencyBlocked) + Add(ReadyForAgent)
+        // for 201 (the existing labels need not be tracked by the fake — the engine
+        // emits both ops regardless).
+        let calls_201_second_pass: Vec<_> = labels
+            .calls()
+            .into_iter()
+            .filter(|(_, n, _)| *n == 201)
+            .collect();
+        // Two calls total for 201 across the two passes; the second pass must
+        // include the ready-for-agent add.
+        assert!(calls_201_second_pass.len() >= 2);
+        let last_ops = &calls_201_second_pass.last().unwrap().2;
+        assert!(last_ops.contains(&LabelOperation::Add(ManagedLabel::ReadyForAgent)));
+    }
 }

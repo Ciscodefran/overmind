@@ -217,7 +217,7 @@ fn ac4_agent_container_mount_is_only_selected_hash_directory() {
     // Source path MUST NOT contain the master-only `current` pointer
     // and MUST NOT mount the wider shared store.
     assert!(!src.contains("/current"));
-    assert!(!src.ends_with("/skill-bundles/"));
+    assert!(!src.ends_with("/skill-bundles") && !src.ends_with("/skill-bundles/"));
     assert!(!src.contains("/repo-skills/"));
     assert!(!src.contains("/overrides/"));
 }

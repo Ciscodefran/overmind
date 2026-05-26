@@ -15,6 +15,7 @@ pub mod daemon;
 pub mod dependency_graph;
 pub mod dependency_label_decision;
 pub mod dependency_source;
+pub mod dependency_validation;
 pub mod disk_build_cache_cleanup;
 pub mod disk_pressure_guard;
 pub mod dispatch;

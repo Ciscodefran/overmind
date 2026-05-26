@@ -113,7 +113,7 @@ impl OpenAfkSliceLister for GhOpenAfkSliceLister {
                     "--state",
                     "open",
                     "--limit",
-                    "200",
+                    "1000",
                     "--json",
                     "number",
                 ])
@@ -131,7 +131,14 @@ impl OpenAfkSliceLister for GhOpenAfkSliceLister {
             }
             let rows: Vec<Row> = serde_json::from_slice(&out.stdout)
                 .context("parse gh issue list afk-slice json")?;
-            Ok(rows.into_iter().map(|r| r.number).collect())
+            let result: Vec<u64> = rows.into_iter().map(|r| r.number).collect();
+            if result.len() == 1000 {
+                tracing::warn!(
+                    repo = %repo_arg,
+                    "gh issue list afk-slice returned the --limit 1000 cap; later issues may be silently truncated this cycle"
+                );
+            }
+            Ok(result)
         })
         .await
         .context("gh issue list join")?
@@ -404,19 +411,24 @@ mod tests {
         // Structural assertion: the preflight module is a thin orchestration
         // layer over IssueSource + LabelApplier + AttentionNoteWriter +
         // the dependency cache. It must NOT pull in dispatch / claim / lane /
-        // worker-recovery surfaces. We test this by walking the public
-        // dependency graph at compile time — if a future change adds e.g.
-        // an import of `dispatch::dispatch_once` to this module, this test
-        // will not catch it, but the `git diff --stat origin/main --
-        // crates/master/src/dispatch.rs` invariant in the plan WILL.
-        //
-        // The plan also asserts at PR-review time that this module's source
-        // file contains no imports of `dispatch` / `claim` / `lane` /
-        // `worker_recovery` from `crate`.
-        //
-        // The assertion here is therefore a documentation marker (and a
-        // place to grep for).
-        let module_path = file!();
-        assert!(module_path.ends_with("dependency_preflight.rs"));
+        // worker-recovery surfaces. This test grep-asserts the imports at
+        // compile time by scanning the module's own source for line-start
+        // `use` items only (so the assertion strings in this very test do
+        // not self-match).
+        let src = include_str!("dependency_preflight.rs");
+        let forbidden_modules = ["dispatch", "claim", "lane", "worker_recovery"];
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("use ") {
+                continue;
+            }
+            for m in forbidden_modules {
+                let needle = format!("crate::{m}");
+                assert!(
+                    !trimmed.contains(&needle),
+                    "preflight module imports forbidden surface `{m}`: {line}"
+                );
+            }
+        }
     }
 }

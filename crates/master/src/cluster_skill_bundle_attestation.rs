@@ -53,6 +53,36 @@ pub fn render_workpad_short_text(pin: &BundlePinRecord) -> String {
     )
 }
 
+/// Render the Workpad JSON field. The shape is operator-facing
+/// `{ bundle_hash, entrypoint, required_output_families }` — manifest
+/// version is intentionally omitted; auditors read the durable pin row
+/// for the full identity.
+pub fn render_workpad_json(pin: &BundlePinRecord) -> serde_json::Value {
+    let families: Vec<&'static str> = sorted_family_wires(pin);
+    serde_json::json!({
+        "bundle_hash": pin.bundle_hash.as_wire_str(),
+        "entrypoint": pin.pinned_entrypoint,
+        "required_output_families": families,
+    })
+}
+
+/// Render the PR Body Evidence markdown section. Self-contained `###`
+/// heading + three bullets. Trailing newline so concatenation into a
+/// larger PR body inserts a clean blank line before whatever follows.
+pub fn render_pr_body_section_markdown(pin: &BundlePinRecord) -> String {
+    let families = sorted_family_wires(pin).join(",");
+    format!(
+        "### Cluster Skill Bundle Attestation\n\
+         \n\
+         - Bundle hash: `{}`\n\
+         - Entrypoint: `{}`\n\
+         - Required output families: `{}`\n",
+        pin.bundle_hash.as_wire_str(),
+        pin.pinned_entrypoint,
+        families,
+    )
+}
+
 fn sorted_family_wires(pin: &BundlePinRecord) -> Vec<&'static str> {
     let mut wires: Vec<&'static str> = pin
         .required_output_families
@@ -139,5 +169,40 @@ mod tests {
         );
         assert!(s.contains("entrypoint: to-issues"));
         assert!(s.contains("family: issue_dependency_graph.v1"));
+    }
+
+    #[test]
+    fn workpad_json_is_object_with_three_fields() {
+        let pin = sample_pin();
+        let v = render_workpad_json(&pin);
+        let obj = v.as_object().expect("object");
+        assert_eq!(obj.len(), 3);
+        assert_eq!(
+            obj.get("bundle_hash").and_then(|v| v.as_str()).unwrap(),
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(
+            obj.get("entrypoint").and_then(|v| v.as_str()).unwrap(),
+            "to-issues"
+        );
+        let families = obj
+            .get("required_output_families")
+            .and_then(|v| v.as_array())
+            .expect("array");
+        assert_eq!(families.len(), 1);
+        assert_eq!(families[0].as_str().unwrap(), "issue_dependency_graph.v1");
+    }
+
+    #[test]
+    fn pr_body_section_markdown_has_heading_and_three_bullets() {
+        let pin = sample_pin();
+        let md = render_pr_body_section_markdown(&pin);
+        assert!(md.starts_with("### Cluster Skill Bundle Attestation\n"));
+        assert!(md.contains(&format!("- Bundle hash: `sha256:{}`", "a".repeat(64))));
+        assert!(md.contains("- Entrypoint: `to-issues`"));
+        assert!(md.contains("- Required output families: `issue_dependency_graph.v1`"));
+        // Trailing newline so concatenation into a larger PR body inserts
+        // a clean blank line before whatever follows.
+        assert!(md.ends_with('\n'));
     }
 }

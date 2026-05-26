@@ -48,6 +48,14 @@ pub enum OutputFamily {
     IssueDependencyGraphV1,
 }
 
+impl OutputFamily {
+    pub fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::IssueDependencyGraphV1 => "issue_dependency_graph.v1",
+        }
+    }
+}
+
 /// Closed enum of agent container runtimes compatible with a bundle.
 /// Wire strings: `lane_ubuntu_24_04`.
 ///
@@ -60,6 +68,14 @@ pub enum OutputFamily {
 pub enum CompatibleRunner {
     #[serde(rename = "lane_ubuntu_24_04")]
     LaneUbuntu2404,
+}
+
+impl CompatibleRunner {
+    pub fn as_wire_str(&self) -> &'static str {
+        match self {
+            Self::LaneUbuntu2404 => "lane_ubuntu_24_04",
+        }
+    }
 }
 
 /// Cluster Skill Bundle content hash, rendered as `sha256:<hex64>`.
@@ -225,19 +241,17 @@ pub fn validate_manifest(
         .required_output_families
         .contains(&req.required_output_family)
     {
-        return Err(BundleValidationFailure::UnsupportedOutputFamily(format!(
-            "{:?}",
-            req.required_output_family
-        )));
+        return Err(BundleValidationFailure::UnsupportedOutputFamily(
+            req.required_output_family.as_wire_str().to_string(),
+        ));
     }
     if !manifest
         .compatible_runners
         .contains(&req.required_runner)
     {
-        return Err(BundleValidationFailure::IncompatibleRunner(format!(
-            "{:?}",
-            req.required_runner
-        )));
+        return Err(BundleValidationFailure::IncompatibleRunner(
+            req.required_runner.as_wire_str().to_string(),
+        ));
     }
     Ok(())
 }
@@ -289,6 +303,14 @@ pub fn read_bundle_files(
 ) -> Result<Vec<ReferencedFile>, BundleValidationFailure> {
     let mut out = Vec::new();
     for entry in fs.list_entries()? {
+        // The manifest is fed into the bundle hash separately via
+        // `compute_canonical_manifest_bytes`. A real filesystem will list
+        // `manifest.json` as a regular entry; skip it here so the hash is
+        // independent of the manifest's on-disk filename and is never
+        // double-counted.
+        if entry.relative_path == "manifest.json" {
+            continue;
+        }
         if is_excluded_cache_path(&entry.relative_path) {
             continue;
         }
@@ -339,12 +361,20 @@ impl FakeBundleFilesystem {
         Self::default()
     }
 
-    /// Record the canonical manifest bytes for `manifest_bytes()` accessor use.
-    /// Does **not** enumerate `manifest.json` as a discoverable bundle entry;
-    /// the high-level [`validate_bundle`] supplies the manifest separately so
-    /// the hash pre-image stays decoupled from filesystem layout choices.
+    /// Record the canonical manifest bytes for `manifest_bytes()` accessor use
+    /// and enumerate `manifest.json` as a regular bundle entry so the fake
+    /// mirrors the on-disk layout of a real publish. `read_bundle_files`
+    /// explicitly skips `manifest.json`, so the bundle hash is independent
+    /// of whether the manifest is listed; this makes the fake-vs-real-FS
+    /// behavior provably identical.
     pub fn with_manifest(mut self, manifest: &ClusterSkillBundleManifest) -> Self {
         self.manifest_bytes = compute_canonical_manifest_bytes(manifest);
+        self.entries.push(BundleEntry {
+            relative_path: "manifest.json".into(),
+            kind: BundleFileKind::Regular,
+        });
+        self.contents
+            .insert("manifest.json".into(), self.manifest_bytes.clone());
         self
     }
 
@@ -610,6 +640,44 @@ mod tests {
         let mut req = validation_request_for_graph_work();
         req.expected_hash = Some(actual.clone());
         assert!(validate_manifest_and_hash(&m, &actual, &req).is_ok());
+    }
+
+    #[test]
+    fn validate_manifest_failure_messages_use_wire_strings() {
+        let mut m = sample_manifest();
+        m.required_output_families.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        match err {
+            BundleValidationFailure::UnsupportedOutputFamily(ref s) => {
+                assert_eq!(s, "issue_dependency_graph.v1");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+        let mut m2 = sample_manifest();
+        m2.compatible_runners.clear();
+        let err2 = validate_manifest(&m2, &validation_request_for_graph_work()).unwrap_err();
+        match err2 {
+            BundleValidationFailure::IncompatibleRunner(ref s) => {
+                assert_eq!(s, "lane_ubuntu_24_04");
+            }
+            other => panic!("unexpected failure: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_bundle_files_skips_manifest_json_entry() {
+        // The manifest is hashed separately via `compute_canonical_manifest_bytes`;
+        // listing `manifest.json` as a regular file (as a real publish would)
+        // must not produce a second hash contribution.
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&sample_manifest())
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n");
+        let files = read_bundle_files(&fs).expect("read");
+        assert!(
+            files.iter().all(|f| f.relative_path != "manifest.json"),
+            "manifest.json must not appear in the hashed file set"
+        );
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

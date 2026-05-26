@@ -18,6 +18,8 @@ use crate::dependency_label_decision::BlockerClosureState;
 use crate::dependency_source::{
     IssueFetchError, IssueLifecycleState, IssueStateReason, PersistedIssue,
 };
+use anyhow::{Context, Result};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -98,6 +100,93 @@ pub struct DependencyResolutionCacheRow {
     /// JSON array of `{op,label}` records.
     pub last_label_ops_json: String,
     pub check_time: String,
+}
+
+/// Upsert a single cache row. Uses `INSERT OR REPLACE` semantics; the
+/// primary key is `issue_number`. Same-issue subsequent calls overwrite.
+pub fn upsert_dependency_resolution_cache_row(
+    conn: &Connection,
+    row: &DependencyResolutionCacheRow,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO dependency_resolution_cache (
+            issue_number, repo, body_hash, parse_status, parse_reason,
+            blockers_json, classification, classification_reason,
+            upstream_states_json, label_decision, label_decision_reason,
+            last_label_ops_json, check_time
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        rusqlite::params![
+            row.issue_number as i64,
+            row.repo,
+            row.body_hash,
+            row.parse_status,
+            row.parse_reason,
+            row.blockers_json,
+            row.classification,
+            row.classification_reason,
+            row.upstream_states_json,
+            row.label_decision,
+            row.label_decision_reason,
+            row.last_label_ops_json,
+            row.check_time,
+        ],
+    )
+    .context("upserting dependency_resolution_cache row")?;
+    Ok(())
+}
+
+/// Load the cache row for `issue_number`, or `None` if no row exists.
+pub fn load_dependency_resolution_cache_row(
+    conn: &Connection,
+    issue_number: u64,
+) -> Result<Option<DependencyResolutionCacheRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT issue_number, repo, body_hash, parse_status, parse_reason,
+                    blockers_json, classification, classification_reason,
+                    upstream_states_json, label_decision, label_decision_reason,
+                    last_label_ops_json, check_time
+             FROM dependency_resolution_cache
+             WHERE issue_number = ?1",
+        )
+        .context("preparing load_dependency_resolution_cache_row")?;
+    let mut rows = stmt
+        .query(rusqlite::params![issue_number as i64])
+        .context("querying load_dependency_resolution_cache_row")?;
+    let Some(r) = rows.next().context("stepping cache row")? else {
+        return Ok(None);
+    };
+    let row = DependencyResolutionCacheRow {
+        issue_number: r.get::<_, i64>(0)? as u64,
+        repo: r.get(1)?,
+        body_hash: r.get(2)?,
+        parse_status: r.get(3)?,
+        parse_reason: r.get(4)?,
+        blockers_json: r.get(5)?,
+        classification: r.get(6)?,
+        classification_reason: r.get(7)?,
+        upstream_states_json: r.get(8)?,
+        label_decision: r.get(9)?,
+        label_decision_reason: r.get(10)?,
+        last_label_ops_json: r.get(11)?,
+        check_time: r.get(12)?,
+    };
+    Ok(Some(row))
+}
+
+/// `true` when the cache row should be refreshed from GitHub before
+/// trusting it for dispatch eligibility. An unparseable `check_time` is
+/// conservatively stale (fail-closed).
+pub fn is_cache_row_stale(
+    row: &DependencyResolutionCacheRow,
+    now: chrono::DateTime<chrono::Utc>,
+    max_age: chrono::Duration,
+) -> bool {
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&row.check_time) else {
+        return true;
+    };
+    let parsed = parsed.with_timezone(&chrono::Utc);
+    now.signed_duration_since(parsed) > max_age
 }
 
 #[cfg(test)]
@@ -224,5 +313,84 @@ mod tests {
     fn closure_unfetched_is_missing_ref() {
         let s = derive_blocker_closure_state(None, None);
         assert_eq!(s, BlockerClosureState::MissingRef);
+    }
+
+    fn sample_row(n: u64) -> DependencyResolutionCacheRow {
+        DependencyResolutionCacheRow {
+            issue_number: n,
+            repo: "Ciscodefran/overmind".into(),
+            body_hash: compute_body_hash("body"),
+            parse_status: "root".into(),
+            parse_reason: None,
+            blockers_json: "[]".into(),
+            classification: "root".into(),
+            classification_reason: None,
+            upstream_states_json: "{}".into(),
+            label_decision: "ready".into(),
+            label_decision_reason: None,
+            last_label_ops_json: "[]".into(),
+            check_time: "2026-05-26T13:00:00Z".into(),
+        }
+    }
+
+    fn fresh_conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::state::run_migrations(&mut c).unwrap();
+        c
+    }
+
+    #[test]
+    fn cache_row_round_trips_via_upsert_and_load() {
+        let conn = fresh_conn();
+        let row = sample_row(130);
+        upsert_dependency_resolution_cache_row(&conn, &row).unwrap();
+        let loaded = load_dependency_resolution_cache_row(&conn, 130).unwrap();
+        assert_eq!(loaded.as_ref(), Some(&row));
+    }
+
+    #[test]
+    fn cache_row_upsert_overwrites_existing() {
+        let conn = fresh_conn();
+        let row_v1 = sample_row(130);
+        upsert_dependency_resolution_cache_row(&conn, &row_v1).unwrap();
+        let mut row_v2 = row_v1.clone();
+        row_v2.body_hash = "new".repeat(8);
+        upsert_dependency_resolution_cache_row(&conn, &row_v2).unwrap();
+        let loaded = load_dependency_resolution_cache_row(&conn, 130).unwrap().unwrap();
+        assert_eq!(loaded.body_hash, row_v2.body_hash);
+    }
+
+    #[test]
+    fn cache_row_load_missing_returns_none() {
+        let conn = fresh_conn();
+        let loaded = load_dependency_resolution_cache_row(&conn, 9999).unwrap();
+        assert_eq!(loaded, None);
+    }
+
+    #[test]
+    fn is_cache_row_stale_within_max_age_is_false() {
+        let row = sample_row(130);
+        // check_time is 2026-05-26T13:00:00Z; now is 30s later, max 60s.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-05-26T13:00:30Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(!is_cache_row_stale(&row, now, chrono::Duration::seconds(60)));
+    }
+
+    #[test]
+    fn is_cache_row_stale_past_max_age_is_true() {
+        let row = sample_row(130);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-05-26T13:01:01Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(is_cache_row_stale(&row, now, chrono::Duration::seconds(60)));
+    }
+
+    #[test]
+    fn is_cache_row_stale_unparseable_check_time_is_true_fail_closed() {
+        let mut row = sample_row(130);
+        row.check_time = "not a date".into();
+        let now = chrono::Utc::now();
+        assert!(is_cache_row_stale(&row, now, chrono::Duration::seconds(60)));
     }
 }

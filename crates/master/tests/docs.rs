@@ -1113,3 +1113,51 @@ fn context_defines_cluster_skill_bundle_attestation_after_invalid_skill_bundle_r
         );
     }
 }
+
+#[test]
+fn context_defines_phase_2e_slice_1_acceptance_smoke_after_cluster_skill_bundle_attestation() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md readable");
+    let prior = s
+        .find("**Cluster Skill Bundle Attestation**:")
+        .expect("Cluster Skill Bundle Attestation term must exist");
+    let new_term = s
+        .find("**Phase 2e Slice 1 Cluster Skill Bundle Acceptance Smoke**:")
+        .expect("Phase 2e Slice 1 Cluster Skill Bundle Acceptance Smoke term must exist");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("Duplicate-Dispatch Guard term must exist");
+    assert!(
+        prior < new_term && new_term < ddg,
+        "ordering: prior={prior} new={new_term} ddg={ddg}"
+    );
+    let section = &s[new_term..];
+    let avoid = section.find("_Avoid_:").expect("term carries _Avoid_:");
+    assert!(
+        avoid < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid})"
+    );
+    let body = &section[..avoid];
+    for needle in [
+        "phase_2e_slice_1_acceptance",
+        "slice122_e2e.sh",
+        "OVERMIND_E2E",
+        "FakeBundleFilesystem",
+        "FakeBundlePinArtifactWriter",
+        "ac1_graph_producing_with_valid_bundle_allows_dispatch_and_emits_attestation",
+        "ac5_publish_after_claim_does_not_mutate_running_jobs_pin_or_attestation",
+        "composite_full_pipeline_graph_producing_issue_runs_attests_and_isolates",
+    ] {
+        assert!(
+            body.contains(needle),
+            "term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn adr_0001_includes_phase_2e_slice_1_closing_addendum() {
+    let s = std::fs::read_to_string("../../docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md")
+        .expect("ADR-0001 readable");
+    assert!(s.contains("## Phase 2e Slice 1 — End-to-End Smoke (Issue #122) Addendum"));
+    assert!(s.contains("Phase 2e Slice 1 (Cluster Skill Bundle + Attestation) is complete"));
+}

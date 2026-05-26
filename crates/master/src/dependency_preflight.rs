@@ -194,6 +194,52 @@ pub async fn run_dispatch_preflight(
     .with_context(|| format!("preflight: validate+reconcile for {repo}"))
 }
 
+/// Issue-event entrypoint: validates ONE issue (and its blockers, fetched
+/// transitively via `IssueSource`) and applies the resulting label +
+/// attention plan. Webhook handlers should call this from the
+/// `issues.opened` / `issues.edited` / `issues.closed` event flows.
+///
+/// Same fail-closed semantics as `run_dispatch_preflight`: per-issue
+/// label-apply / note-write failures are tolerated; infra failures
+/// (`IssueSource` down, DB failure) propagate as `Err`.
+pub async fn reconcile_for_issue_event(
+    repo: &str,
+    issue_number: u64,
+    source: &dyn IssueSource,
+    conn: &Connection,
+    label_applier: &dyn LabelApplier,
+    note_writer: &dyn AttentionNoteWriter,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<DependencyReconciliationSummary> {
+    validate_and_reconcile_after_create(
+        repo,
+        &[issue_number],
+        source,
+        conn,
+        label_applier,
+        note_writer,
+        now,
+    )
+    .await
+    .with_context(|| format!("reconcile_for_issue_event(repo={repo}, issue={issue_number})"))
+}
+
+/// Periodic-sweep entrypoint: an alias of `run_dispatch_preflight` named
+/// for the cron/sweep caller's clarity. The dispatcher itself uses
+/// `run_dispatch_preflight`; cron callers should use this name to make
+/// log lines self-describing.
+pub async fn reconcile_for_periodic_sweep(
+    repo: &str,
+    lister: &dyn OpenAfkSliceLister,
+    source: &dyn IssueSource,
+    conn: &Connection,
+    label_applier: &dyn LabelApplier,
+    note_writer: &dyn AttentionNoteWriter,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<DependencyReconciliationSummary> {
+    run_dispatch_preflight(repo, lister, source, conn, label_applier, note_writer, now).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +476,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_for_issue_event_validates_single_issue_and_its_blockers() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 200, "x", &["afk-slice"], IssueLifecycleState::Open));
+        source.insert_ok(pissue(repo, 201, "## Blocked by\n\n- #200\n", &["afk-slice"], IssueLifecycleState::Open));
+
+        let s = reconcile_for_issue_event(repo, 201, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        // Just 201 is validated (the entrypoint is single-issue).
+        assert_eq!(s.blocked, 1);
+        assert_eq!(s.ready, 0); // 200 was not in the input slice
+        assert!(!labels.calls_for(201).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_for_periodic_sweep_is_alias_of_run_dispatch_preflight() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 200, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open));
+        lister.seed(repo, vec![200]);
+
+        let a = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+        let b = reconcile_for_periodic_sweep(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+        assert_eq!(a.ready, b.ready);
+        assert_eq!(a.blocked, b.blocked);
+        assert_eq!(a.attention, b.attention);
     }
 }

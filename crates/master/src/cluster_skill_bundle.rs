@@ -1,0 +1,89 @@
+//! Phase 2e Slice 1 (#116) Cluster Skill Bundle manifest + hash validator.
+//!
+//! PRD parent: #113 (Phase 2e PRD: Cluster Skill Bundle + Attestation).
+//! ADR: `docs/adr/ADR-0001-phase-2d-ubuntu-hardening.md` Phase 2e Slice 1 addendum.
+//!
+//! Strictly additive over Phase 2d. No new Workpad State / Reason Code /
+//! Dispatch Verdict; those land in #120 (`invalid_skill_bundle`).
+
+use serde::{Deserialize, Serialize};
+
+/// Closed shape of a Cluster Skill Bundle manifest declared at publish time.
+///
+/// `bundle_name` + `version` identify the bundle; `contract_version` pins the
+/// manifest schema; `entrypoints` enumerate the named skill entry markdown
+/// files (relative paths inside the bundle root); `required_output_families`
+/// declares which output families this bundle can satisfy (graph-producing
+/// work checks `IssueDependencyGraphV1`); `compatible_runners` declares which
+/// agent container runtimes can mount it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSkillBundleManifest {
+    pub bundle_name: String,
+    pub version: String,
+    pub contract_version: SkillContractVersion,
+    pub entrypoints: Vec<ManifestEntrypoint>,
+    pub required_output_families: Vec<OutputFamily>,
+    pub compatible_runners: Vec<CompatibleRunner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestEntrypoint {
+    pub name: String,
+    pub path: String,
+}
+
+/// Closed enum of supported manifest schema versions.
+/// Wire strings are the lowercase variant names (`v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillContractVersion {
+    V1,
+}
+
+/// Closed enum of output families a bundle can declare.
+/// Wire strings: `issue_dependency_graph.v1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputFamily {
+    #[serde(rename = "issue_dependency_graph.v1")]
+    IssueDependencyGraphV1,
+}
+
+/// Closed enum of agent container runtimes compatible with a bundle.
+/// Wire strings: `lane_ubuntu_24_04`.
+///
+/// We use an explicit `rename` (not `rename_all = "snake_case"`) because
+/// serde's snake_case converter does not insert underscores at digit
+/// boundaries — `LaneUbuntu2404` would otherwise serialize to
+/// `lane_ubuntu2404`. The same explicit-rename pattern is used by
+/// `OutputFamily::IssueDependencyGraphV1 → "issue_dependency_graph.v1"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompatibleRunner {
+    #[serde(rename = "lane_ubuntu_24_04")]
+    LaneUbuntu2404,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_round_trips_via_serde_json() {
+        let m = ClusterSkillBundleManifest {
+            bundle_name: "cluster-skills".into(),
+            version: "0.1.0".into(),
+            contract_version: SkillContractVersion::V1,
+            entrypoints: vec![ManifestEntrypoint {
+                name: "to-issues".into(),
+                path: "skills/to-issues/SKILL.md".into(),
+            }],
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            compatible_runners: vec![CompatibleRunner::LaneUbuntu2404],
+        };
+        let json = serde_json::to_string(&m).expect("serialize");
+        let back: ClusterSkillBundleManifest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, m);
+        assert!(json.contains("\"v1\""));
+        assert!(json.contains("\"issue_dependency_graph.v1\""));
+        assert!(json.contains("\"lane_ubuntu_24_04\""));
+    }
+}

@@ -251,3 +251,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the four wire forms reviewable in isolation, freezes the evidence-line / workpad-short-text / workpad-json / PR-body-markdown shapes for #122 to wire additively, and avoids touching the frozen Stage Output schema or the #88 8-section PR Body shape in this PR.
 
 **Out of scope for #121:** any `stage.rs` / `workpad.rs` / `pr_lifecycle.rs` mutation, any Stage Output schema change, any PR Body Evidence section reordering, any change to Workpad State / Reason Code / Dispatch Verdict, any filesystem or GitHub interaction.
+
+## Phase 2e Slice 1 — End-to-End Smoke (Issue #122) Addendum
+
+**Disposition:** Issue #122 lands the acceptance smoke that composes #116..#121 end-to-end via their public fake seams. The smoke does NOT mutate `claim.rs` / `dispatch.rs` / `lane.rs`. With #122 merged, **Phase 2e Slice 1 (Cluster Skill Bundle + Attestation) is complete**: the cluster-only Cluster Skill Bundle contract, the graph-producing preflight, the claim-time pin + artifact, the read-only selected-hash mount, the single `invalid_skill_bundle` Reason Code, and the four operator-facing attestation projections are all locked.
+
+**Why split here:** keeping #122 as a pure acceptance slice mirrors the Phase 2d #104 discipline — the production wiring (the master actually calls these substrates at dispatch time) is a separate Phase 2e Slice 2+ effort that builds on the now-frozen substrates without re-litigating any wire string.
+
+**Out of scope for #122:** any production wiring of the substrates into `claim.rs` / `dispatch.rs` / `lane.rs`, any change to Stage Output / Workpad / PR Body schemas, any new Reason Code beyond `invalid_skill_bundle`, any GitHub or Docker interaction.

@@ -3020,6 +3020,121 @@ impl StateStore {
         .await
         .context("spawn_blocking list_reconciliation_decisions")?
     }
+
+    /// Issue #118 (Phase 2e Slice 1.3): persist (INSERT OR REPLACE) the
+    /// claim-time Cluster Skill Bundle pin for `pin.job_id`. The bundle
+    /// hash is the durable authority; `manifest_*` columns are audit-only
+    /// identity (no publish path is persisted). The PK on `job_id`
+    /// enforces 1:1 with a job — ordinary implementation jobs simply have
+    /// no row, and `load_bundle_pin` returns `Ok(None)` for them.
+    pub async fn persist_bundle_pin(
+        &self,
+        pin: &crate::cluster_skill_bundle_pin::BundlePinRecord,
+    ) -> Result<()> {
+        use rusqlite::params;
+        let pool = self.pool.clone();
+        let pin = pin.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let families_json = serde_json::to_string(&pin.required_output_families)
+                .context("serializing required_output_families")?;
+            let contract_wire = serde_json::to_string(&pin.manifest_contract_version)
+                .context("serializing manifest_contract_version")?;
+            // Strip JSON-quoted "v1" → v1 for human-readable column value.
+            let contract = contract_wire.trim_matches('"').to_string();
+            let conn = pool.lock().expect("state store mutex poisoned");
+            conn.execute(
+                "INSERT OR REPLACE INTO cluster_skill_bundle_pins (
+                     job_id, bundle_hash, manifest_bundle_name, manifest_version,
+                     manifest_contract_version, pinned_entrypoint,
+                     required_output_families, pinned_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    pin.job_id,
+                    pin.bundle_hash.as_wire_str(),
+                    pin.manifest_bundle_name,
+                    pin.manifest_version,
+                    contract,
+                    pin.pinned_entrypoint,
+                    families_json,
+                    pin.pinned_at,
+                ],
+            )
+            .context("inserting cluster_skill_bundle_pins row")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking persist_bundle_pin")?
+    }
+
+    /// Issue #118: load the claim-time pin for `job_id`. Returns
+    /// `Ok(None)` for ordinary implementation jobs that have no pin row.
+    pub async fn load_bundle_pin(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<crate::cluster_skill_bundle_pin::BundlePinRecord>> {
+        use crate::cluster_skill_bundle::{BundleHash, OutputFamily, SkillContractVersion};
+        use crate::cluster_skill_bundle_pin::BundlePinRecord;
+        let pool = self.pool.clone();
+        let id = job_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Option<BundlePinRecord>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT bundle_hash, manifest_bundle_name, manifest_version,
+                            manifest_contract_version, pinned_entrypoint,
+                            required_output_families, pinned_at
+                     FROM cluster_skill_bundle_pins WHERE job_id = ?1",
+                )
+                .context("preparing load_bundle_pin")?;
+            let row = stmt
+                .query_row(rusqlite::params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                })
+                .optional()
+                .context("querying cluster_skill_bundle_pins")?;
+            let Some((
+                bundle_hash_wire,
+                bundle_name,
+                version,
+                contract,
+                entrypoint,
+                families_json,
+                pinned_at,
+            )) = row
+            else {
+                return Ok(None);
+            };
+            let hex = bundle_hash_wire
+                .strip_prefix("sha256:")
+                .ok_or_else(|| anyhow::anyhow!("bundle_hash missing sha256: prefix"))?
+                .to_string();
+            let contract_version: SkillContractVersion =
+                serde_json::from_value(serde_json::Value::String(contract))
+                    .context("parsing manifest_contract_version")?;
+            let families: Vec<OutputFamily> = serde_json::from_str(&families_json)
+                .context("parsing required_output_families")?;
+            Ok(Some(BundlePinRecord {
+                job_id: id,
+                bundle_hash: BundleHash::from_sha256_hex(hex),
+                manifest_bundle_name: bundle_name,
+                manifest_version: version,
+                manifest_contract_version: contract_version,
+                pinned_entrypoint: entrypoint,
+                required_output_families: families,
+                pinned_at,
+            }))
+        })
+        .await
+        .context("spawn_blocking load_bundle_pin")?
+    }
 }
 
 /// Linear migration set. Each tuple is `(target_version, SQL)`. The
@@ -3273,6 +3388,30 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX reconciliation_decisions_job_idx ON reconciliation_decisions(job_id);",
     ),
+    (
+        9,
+        // Issue #118 (Phase 2e Slice 1.3): claim-time Cluster Skill Bundle
+        // pin durability. ADDITIVE ONLY — no ALTER of `jobs` or any prior
+        // table (the #59 D4 / #60 D6 / #61 v6 / #63 v7 / #71 v8 precedent).
+        // The PK on `job_id` enforces 1:1 with a job; ordinary
+        // implementation jobs have no row (load_bundle_pin returns
+        // Ok(None)) and stay free of bundle state. The bundle hash IS
+        // authority — `manifest_*` columns are audit-only identity, and
+        // no publish path is persisted (mutable paths must never be the
+        // authority — see ADR Phase 2e Slice 1 #116 Addendum).
+        "CREATE TABLE cluster_skill_bundle_pins (
+             job_id                      TEXT NOT NULL PRIMARY KEY,
+             bundle_hash                 TEXT NOT NULL,
+             manifest_bundle_name        TEXT NOT NULL,
+             manifest_version            TEXT NOT NULL,
+             manifest_contract_version   TEXT NOT NULL,
+             pinned_entrypoint           TEXT NOT NULL,
+             required_output_families    TEXT NOT NULL,
+             pinned_at                   TEXT NOT NULL
+         );
+         CREATE INDEX cluster_skill_bundle_pins_bundle_hash_idx
+           ON cluster_skill_bundle_pins(bundle_hash);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -3348,7 +3487,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8, "fresh DB ends at v8");
+        assert_eq!(version, 9, "fresh DB ends at v9");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -3386,7 +3525,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8, "re-running migrations stays at v8");
+        assert_eq!(version, 9, "re-running migrations stays at v9");
     }
 
     #[test]
@@ -3416,7 +3555,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -3528,6 +3667,75 @@ mod v3_tests {
         assert!(err.is_err(), "updating a non-existent job must fail loudly");
     }
 
+    #[tokio::test]
+    async fn cluster_skill_bundle_pin_round_trips() {
+        use crate::cluster_skill_bundle::{BundleHash, OutputFamily, SkillContractVersion};
+        use crate::cluster_skill_bundle_pin::BundlePinRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        assert_eq!(store.load_bundle_pin("job-X").await.expect("load"), None);
+        let pin = BundlePinRecord {
+            job_id: "job-X".into(),
+            bundle_hash: BundleHash::from_sha256_hex("a".repeat(64)),
+            manifest_bundle_name: "cluster-skills".into(),
+            manifest_version: "0.1.0".into(),
+            manifest_contract_version: SkillContractVersion::V1,
+            pinned_entrypoint: "to-issues".into(),
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            pinned_at: "2026-05-26T07:00:00.000Z".into(),
+        };
+        store.persist_bundle_pin(&pin).await.expect("persist");
+        let back = store
+            .load_bundle_pin("job-X")
+            .await
+            .expect("load")
+            .expect("present");
+        assert_eq!(back, pin);
+    }
+
+    #[tokio::test]
+    async fn cluster_skill_bundle_pin_publishing_newer_hash_does_not_mutate_claim_time_pin() {
+        use crate::cluster_skill_bundle::{BundleHash, OutputFamily, SkillContractVersion};
+        use crate::cluster_skill_bundle_pin::BundlePinRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = StateStore::open(&url).await.unwrap();
+        let pin = BundlePinRecord {
+            job_id: "job-Y".into(),
+            bundle_hash: BundleHash::from_sha256_hex("a".repeat(64)),
+            manifest_bundle_name: "cluster-skills".into(),
+            manifest_version: "0.1.0".into(),
+            manifest_contract_version: SkillContractVersion::V1,
+            pinned_entrypoint: "to-issues".into(),
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            pinned_at: "2026-05-26T07:00:00.000Z".into(),
+        };
+        store.persist_bundle_pin(&pin).await.expect("persist");
+        // Simulate publishing a newer bundle hash for a *different* job —
+        // this MUST NOT mutate job-Y's claim-time pin row.
+        let pin2 = BundlePinRecord {
+            job_id: "job-Z".into(),
+            bundle_hash: BundleHash::from_sha256_hex("b".repeat(64)),
+            manifest_bundle_name: "cluster-skills".into(),
+            manifest_version: "0.2.0".into(),
+            manifest_contract_version: SkillContractVersion::V1,
+            pinned_entrypoint: "to-issues".into(),
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            pinned_at: "2026-05-26T08:00:00.000Z".into(),
+        };
+        store.persist_bundle_pin(&pin2).await.expect("persist 2");
+        let back_y = store
+            .load_bundle_pin("job-Y")
+            .await
+            .expect("load")
+            .expect("Y present");
+        assert_eq!(
+            back_y, pin,
+            "job-Y pin must be byte-identical after job-Z publish"
+        );
+    }
+
     #[test]
     fn migration_v4_creates_phase2b_tables() {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -3540,8 +3748,8 @@ mod v3_tests {
             )
             .unwrap();
         assert_eq!(
-            version, 8,
-            "fresh DB ends at v8 (Phase 2c reconciliation state)"
+            version, 9,
+            "fresh DB ends at v9 (Phase 2e claim-time bundle pin)"
         );
         for t in [
             "accounts",
@@ -3578,7 +3786,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -3610,7 +3818,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -3657,7 +3865,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
         // new table present
         let h: i64 = conn
             .query_row(
@@ -3709,7 +3917,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
         // both new tables present and empty
         for t in ["reconciliation_state", "reconciliation_decisions"] {
             let n: i64 = conn
@@ -3785,7 +3993,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "re-running migrations stays at v8");
+        assert_eq!(v, 9, "re-running migrations stays at v9");
     }
 
     #[test]
@@ -3847,7 +4055,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "v7 DB upgraded to v8");
+        assert_eq!(v, 9, "v7 DB upgraded to v9");
         // Every seeded old row still readable.
         let (jstate, jstage): (String, String) = conn
             .query_row(

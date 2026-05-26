@@ -886,4 +886,34 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn classify_self_dependency_prefers_self_dependency_over_dependency_cycle() {
+        // PRD #114 lists `self_dependency` and `dependency_cycle` as DISTINCT
+        // reason codes. A self-edge MUST use `SelfDependency` so operators
+        // see the more specific cause; `DependencyCycle` is reserved for
+        // multi-node cycles.
+        let out = classify(vec![blockers_input(130, &[130])]);
+        match out.get(&130).unwrap() {
+            IssueDependencyClassification::InvalidLocal { reason, .. } => {
+                assert_eq!(*reason, DependencyReasonCode::SelfDependency);
+            }
+            other => panic!("expected InvalidLocal{{SelfDependency}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_downstream_of_self_dependency_is_untrusted_upstream() {
+        // 130 self-depends; 131 depends on 130 — 131 must be untrusted.
+        let out = classify(vec![
+            blockers_input(130, &[130]),
+            blockers_input(131, &[130]),
+        ]);
+        assert!(matches!(
+            out.get(&131),
+            Some(IssueDependencyClassification::UntrustedUpstream {
+                offending_upstream: 130
+            })
+        ));
+    }
 }

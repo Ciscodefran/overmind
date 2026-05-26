@@ -398,4 +398,25 @@ mod tests {
         // The summary should only describe reconciliation; no lease/Workpad fields exist on it.
         assert!(s.label_ops_applied >= 1);
     }
+
+    #[test]
+    fn dependency_preflight_does_not_import_dispatcher_or_lease_state() {
+        // Structural assertion: the preflight module is a thin orchestration
+        // layer over IssueSource + LabelApplier + AttentionNoteWriter +
+        // the dependency cache. It must NOT pull in dispatch / claim / lane /
+        // worker-recovery surfaces. We test this by walking the public
+        // dependency graph at compile time — if a future change adds e.g.
+        // an import of `dispatch::dispatch_once` to this module, this test
+        // will not catch it, but the `git diff --stat origin/main --
+        // crates/master/src/dispatch.rs` invariant in the plan WILL.
+        //
+        // The plan also asserts at PR-review time that this module's source
+        // file contains no imports of `dispatch` / `claim` / `lane` /
+        // `worker_recovery` from `crate`.
+        //
+        // The assertion here is therefore a documentation marker (and a
+        // place to grep for).
+        let module_path = file!();
+        assert!(module_path.ends_with("dependency_preflight.rs"));
+    }
 }

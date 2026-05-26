@@ -48,6 +48,22 @@ pub fn resolve_publish_path(spec: &BundleMountSpec) -> PathBuf {
         .join(spec.selected_hash.hex())
 }
 
+/// Build the read-only bind mount the agent container will receive.
+/// Source = `resolve_publish_path(spec)`, target = `CONTAINER_BUNDLE_MOUNT_PATH`,
+/// type = BIND, read_only = true. The agent CANNOT write into this path.
+pub fn build_bundle_mount(spec: &BundleMountSpec) -> Mount {
+    let source = resolve_publish_path(spec)
+        .to_string_lossy()
+        .into_owned();
+    Mount {
+        target: Some(CONTAINER_BUNDLE_MOUNT_PATH.to_string()),
+        source: Some(source),
+        typ: Some(MountTypeEnum::BIND),
+        read_only: Some(true),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +120,28 @@ mod tests {
             !as_str.contains("current"),
             "publish path must not contain the master-only `current` pointer; got {as_str:?}"
         );
+    }
+
+    #[test]
+    fn build_bundle_mount_is_read_only_bind_to_stable_container_path() {
+        let s = sample_spec();
+        let m = build_bundle_mount(&s);
+        assert_eq!(m.typ, Some(MountTypeEnum::BIND));
+        assert_eq!(m.target.as_deref(), Some("/overmind/skill-bundle"));
+        assert_eq!(m.read_only, Some(true));
+        let src = m.source.expect("source");
+        assert!(src.starts_with("/srv/overmind/shared/skill-bundles/sha256/"));
+        assert!(src.ends_with(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn build_bundle_mount_source_uses_full_hex() {
+        let s = BundleMountSpec {
+            selected_hash: BundleHash::from_sha256_hex("d".repeat(64)),
+            shared_root: PathBuf::from("/mnt/share"),
+        };
+        let m = build_bundle_mount(&s);
+        let src = m.source.expect("source");
+        assert_eq!(src, format!("/mnt/share/skill-bundles/sha256/{}", "d".repeat(64)));
     }
 }

@@ -135,9 +135,39 @@ fn compute_decision(input: &IssueLabelDecisionInput<'_>) -> IssueLabelDecision {
 }
 
 fn decide_has_blockers(states: &[(DependencyRef, BlockerClosureState)]) -> IssueLabelDecision {
-    // Placeholder for Task 4. Task 4 lands the closure-state walk + precedence.
-    let _ = states;
-    IssueLabelDecision::Blocked
+    // Precedence order is fixed (see plan/Task 4 doc-comment block above):
+    // 1. MissingRef                 -> MissingDependencyRef
+    // 2. UnreadableRef              -> UnreadableDependencyRef
+    // 3. ClosedNotPlanned           -> NotPlannedDependency
+    // 4. ClosedDuplicateAmbiguous   -> AmbiguousDuplicateDependency
+    // 5. Open or ClosedDuplicateStillOpen -> Blocked
+    // 6. else -> Ready
+    let any = |needle: BlockerClosureState| states.iter().any(|(_, s)| *s == needle);
+
+    if any(BlockerClosureState::MissingRef) {
+        return IssueLabelDecision::Attention {
+            reason: DependencyReasonCode::MissingDependencyRef,
+        };
+    }
+    if any(BlockerClosureState::UnreadableRef) {
+        return IssueLabelDecision::Attention {
+            reason: DependencyReasonCode::UnreadableDependencyRef,
+        };
+    }
+    if any(BlockerClosureState::ClosedNotPlanned) {
+        return IssueLabelDecision::Attention {
+            reason: DependencyReasonCode::NotPlannedDependency,
+        };
+    }
+    if any(BlockerClosureState::ClosedDuplicateAmbiguous) {
+        return IssueLabelDecision::Attention {
+            reason: DependencyReasonCode::AmbiguousDuplicateDependency,
+        };
+    }
+    if any(BlockerClosureState::Open) || any(BlockerClosureState::ClosedDuplicateStillOpen) {
+        return IssueLabelDecision::Blocked;
+    }
+    IssueLabelDecision::Ready
 }
 
 fn plan_label_ops(target: Option<ManagedLabel>, existing: &HashSet<String>) -> Vec<LabelOperation> {
@@ -293,5 +323,203 @@ mod tests {
         let (d, ops) = decide_issue_labels(&inp);
         assert_eq!(d, IssueLabelDecision::Attention { reason: DependencyReasonCode::UntrustedUpstreamGraph });
         assert_eq!(ops, vec![LabelOperation::Add(ManagedLabel::DependencyAttention)]);
+    }
+
+    fn blockers(refs: &[u64]) -> Vec<DependencyRef> {
+        refs.iter().map(|n| DependencyRef::SameRepo { issue_number: *n }).collect()
+    }
+
+    fn states_for(refs: &[u64], states: &[BlockerClosureState]) -> Vec<(DependencyRef, BlockerClosureState)> {
+        assert_eq!(refs.len(), states.len());
+        refs.iter()
+            .zip(states.iter())
+            .map(|(n, s)| (DependencyRef::SameRepo { issue_number: *n }, *s))
+            .collect()
+    }
+
+    fn has_blockers_input<'a>(
+        issue: u64,
+        refs: &[u64],
+        states: &[BlockerClosureState],
+        labels: &'a HashSet<String>,
+    ) -> IssueLabelDecisionInput<'a> {
+        IssueLabelDecisionInput {
+            issue_number: issue,
+            afk_slice: true,
+            classification: IssueDependencyClassification::HasBlockers {
+                blockers: blockers(refs),
+            },
+            blocker_states: states_for(refs, states),
+            existing_labels: labels,
+        }
+    }
+
+    #[test]
+    fn decide_blockers_all_completed_is_ready() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::ClosedCompleted], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Ready);
+    }
+
+    #[test]
+    fn decide_blockers_open_is_blocked() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::Open], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Blocked);
+    }
+
+    #[test]
+    fn decide_blockers_one_open_one_completed_is_blocked() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::ClosedCompleted, BlockerClosureState::Open],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Blocked);
+    }
+
+    #[test]
+    fn decide_blockers_duplicate_resolved_is_ready() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::ClosedDuplicateResolved], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Ready);
+    }
+
+    #[test]
+    fn decide_blockers_duplicate_still_open_is_blocked() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::ClosedDuplicateStillOpen], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(d, IssueLabelDecision::Blocked);
+    }
+
+    #[test]
+    fn decide_blockers_not_planned_is_attention_not_planned_dep() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::ClosedNotPlanned], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::NotPlannedDependency }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_duplicate_ambiguous_is_attention_ambiguous() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::ClosedDuplicateAmbiguous], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::AmbiguousDuplicateDependency }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_missing_ref_is_attention_missing() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::MissingRef], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::MissingDependencyRef }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_unreadable_is_attention_unreadable() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(131, &[130], &[BlockerClosureState::UnreadableRef], &labels);
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::UnreadableDependencyRef }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_precedence_missing_wins_over_open() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::Open, BlockerClosureState::MissingRef],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::MissingDependencyRef }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_precedence_missing_wins_over_unreadable() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::UnreadableRef, BlockerClosureState::MissingRef],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::MissingDependencyRef }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_precedence_unreadable_wins_over_not_planned() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::ClosedNotPlanned, BlockerClosureState::UnreadableRef],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::UnreadableDependencyRef }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_precedence_not_planned_wins_over_ambiguous() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::ClosedDuplicateAmbiguous, BlockerClosureState::ClosedNotPlanned],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::NotPlannedDependency }
+        );
+    }
+
+    #[test]
+    fn decide_blockers_precedence_ambiguous_wins_over_open() {
+        let labels = empty_labels();
+        let inp = has_blockers_input(
+            132,
+            &[130, 131],
+            &[BlockerClosureState::Open, BlockerClosureState::ClosedDuplicateAmbiguous],
+            &labels,
+        );
+        let (d, _) = decide_issue_labels(&inp);
+        assert_eq!(
+            d,
+            IssueLabelDecision::Attention { reason: DependencyReasonCode::AmbiguousDuplicateDependency }
+        );
     }
 }

@@ -16,6 +16,7 @@ pub mod dependency_graph;
 pub mod dependency_label_decision;
 pub mod dependency_preflight;
 pub mod dependency_reconciliation;
+pub mod dependency_smoke;
 pub mod dependency_source;
 pub mod dependency_validation;
 pub mod disk_build_cache_cleanup;

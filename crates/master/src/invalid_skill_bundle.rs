@@ -162,4 +162,118 @@ mod tests {
         );
         assert_eq!(out, SkillBundlePreflightOutcome::Allow);
     }
+
+    fn graph_producing_v1() -> GraphProducingClassification {
+        GraphProducingClassification::GraphProducing {
+            families: vec![OutputFamily::IssueDependencyGraphV1],
+        }
+    }
+
+    #[test]
+    fn evaluate_blocks_when_graph_producing_with_no_validation() {
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), None);
+        match out {
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { operator_detail } => {
+                assert!(operator_detail.contains("no Cluster Skill Bundle"));
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_blocks_on_missing_field_failure() {
+        let validation = SkillBundleValidation::Failed(BundleValidationFailure::MissingField(
+            "bundle_name".into(),
+        ));
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        match out {
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { operator_detail } => {
+                assert!(operator_detail.contains("bundle_name"));
+                assert!(operator_detail.contains("missing"));
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_blocks_on_hash_mismatch_failure() {
+        let validation = SkillBundleValidation::Failed(BundleValidationFailure::HashMismatch {
+            expected: BundleHash::from_sha256_hex("0".repeat(64)),
+            actual: BundleHash::from_sha256_hex("a".repeat(64)),
+        });
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        match out {
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { operator_detail } => {
+                assert!(operator_detail.contains("hash mismatch"));
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_blocks_on_symlink_failure() {
+        let validation = SkillBundleValidation::Failed(BundleValidationFailure::ContainsSymlink(
+            "skills/evil.md".into(),
+        ));
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        assert!(matches!(
+            out,
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_blocks_on_path_escape_failure() {
+        let validation = SkillBundleValidation::Failed(BundleValidationFailure::PathEscape(
+            "../escape.md".into(),
+        ));
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        assert!(matches!(
+            out,
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_blocks_on_unsupported_output_family_failure() {
+        let validation = SkillBundleValidation::Failed(
+            BundleValidationFailure::UnsupportedOutputFamily("issue_dependency_graph.v1".into()),
+        );
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        assert!(matches!(
+            out,
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_blocks_on_incompatible_runner_failure() {
+        let validation = SkillBundleValidation::Failed(BundleValidationFailure::IncompatibleRunner(
+            "lane_ubuntu_24_04".into(),
+        ));
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        assert!(matches!(
+            out,
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_blocks_when_validated_bundle_does_not_declare_required_family() {
+        // Construct a `Validated` bundle whose manifest does NOT include
+        // `IssueDependencyGraphV1`. (Hard to do today since the only
+        // OutputFamily variant IS that one; simulate by clearing the manifest
+        // families list and verify the mismatch check fires.)
+        let mut v = sample_validated();
+        v.manifest.required_output_families.clear();
+        let validation = SkillBundleValidation::Validated(v);
+        let out = evaluate_skill_bundle_preflight(&graph_producing_v1(), Some(&validation));
+        match out {
+            SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { operator_detail } => {
+                assert!(operator_detail.contains("issue_dependency_graph.v1"));
+                assert!(operator_detail.contains("required output family"));
+            }
+            other => panic!("expected blocked, got {other:?}"),
+        }
+    }
 }

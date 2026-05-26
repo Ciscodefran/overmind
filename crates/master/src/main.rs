@@ -304,6 +304,25 @@ enum Commands {
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },
+    /// Phase 2e Slice 2 (#135): manual dependency reconciliation pass for one
+    /// GitHub repo. Lists every open `afk-slice` issue, re-reads persisted
+    /// bodies + labels, validates the dependency graph (#130/#131/#132),
+    /// applies the resulting label plan + one `## Dependency Attention` note
+    /// per attention case (#133), and prints a sanitized summary. Does NOT
+    /// acquire leases, start workers, or mutate Workpads (#134's preflight
+    /// invariant). Exit 0 on a clean pass (failed-count may be > 0 for
+    /// per-issue gh failures, surfaced in the summary), 2 on infra/config
+    /// failure (matches the codebase's exit-2 convention), 1 on runtime/DB
+    /// infra error.
+    ReconcileDependencies {
+        /// GitHub repo slug, e.g. `owner/name`. Required.
+        #[arg(long, value_name = "OWNER/NAME")]
+        repo: String,
+        /// Prepared local repo (used to resolve the state DB path the same
+        /// way the sibling Phase-2 verbs do). Default: current directory.
+        #[arg(long, value_name = "PATH", default_value = ".")]
+        repo_path: std::path::PathBuf,
+    },
     /// Phase 2c (#74): worker container & session interruption recovery
     /// — run a lane-liveness recovery pass over every non-terminal job
     /// BEFORE normal dispatch. Classifies worker-restart / stale-heartbeat
@@ -465,6 +484,9 @@ fn main() -> ExitCode {
         }
         Some(Commands::RecoverRestart { repo_path }) => {
             run_recover_restart(&cli.config, &repo_path)
+        }
+        Some(Commands::ReconcileDependencies { repo, repo_path }) => {
+            run_reconcile_dependencies(&cli.config, &repo, &repo_path)
         }
         Some(Commands::RecoverWorkers { repo_path }) => {
             run_recover_workers(&cli.config, &repo_path)
@@ -1508,6 +1530,89 @@ fn run_reconcile_dispatch(
             }
         }
     })
+}
+
+fn run_reconcile_dependencies(
+    config_path: &std::path::Path,
+    repo: &str,
+    repo_path: &std::path::Path,
+) -> ExitCode {
+    use overmind::dependency_preflight::{run_dispatch_preflight, GhOpenAfkSliceLister};
+    use overmind::dependency_reconciliation::{GhAttentionNoteWriter, GhLabelApplier};
+    use overmind::dependency_source::GhIssueSource;
+
+    let cfg = match overmind::config::load_from_path(config_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let _ = repo_path; // reserved for future per-repo state-db routing; not used in Slice-2 v1
+    let db_path = match overmind::state::resolve_sqlite_path(&cfg.master.database_url) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(
+                io::stderr(),
+                "reconcile-dependencies: resolve state db path failed: {e:#}"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let mut conn = match rusqlite::Connection::open(&db_path) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(
+                io::stderr(),
+                "reconcile-dependencies: open state db at {} failed: {e:#}",
+                db_path.display()
+            );
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = overmind::state::run_migrations(&mut conn) {
+        let _ = writeln!(
+            io::stderr(),
+            "reconcile-dependencies: state migration failed: {e:#}"
+        );
+        return ExitCode::from(1);
+    }
+    let lister = GhOpenAfkSliceLister::new();
+    let source = GhIssueSource::new();
+    let labels = GhLabelApplier::new();
+    let notes = GhAttentionNoteWriter::new();
+    let now = chrono::Utc::now();
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "overmind: tokio runtime build failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let summary_result = rt.block_on(run_dispatch_preflight(
+        repo, &lister, &source, &conn, &labels, &notes, now,
+    ));
+    let s = match summary_result {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "reconcile-dependencies: preflight failed: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
+    println!(
+        "reconcile-dependencies: repo={repo} ready={r} blocked={b} attention={a} ignored={i} label_ops_applied={lo} attention_notes_upserted={n} failed={f}",
+        r = s.ready,
+        b = s.blocked,
+        a = s.attention,
+        i = s.ignored,
+        lo = s.label_ops_applied,
+        n = s.attention_notes_upserted,
+        f = s.failed,
+    );
+    ExitCode::SUCCESS
 }
 
 fn run_recover_restart(config_path: &std::path::Path, repo_path: &std::path::Path) -> ExitCode {

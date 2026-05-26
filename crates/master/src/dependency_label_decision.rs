@@ -54,6 +54,47 @@ closed_enum!(BlockerClosureState {
     UnreadableRef            => "unreadable_ref",
 });
 
+/// Closed per-issue decision produced by [`decide_issue_labels`].
+///
+/// `Ready` ⇒ resolved root or all-completed blockers (afk-slice).
+/// `Blocked` ⇒ at least one open blocker, no higher-severity reason.
+/// `Attention { reason }` ⇒ malformed / cyclic / not-planned / unreadable /
+/// missing / duplicate-ambiguous / untrusted-upstream.
+/// `IgnoredNonAfk` ⇒ the issue is not `afk-slice` and the engine emits no
+/// managed-label ops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueLabelDecision {
+    Ready,
+    Blocked,
+    Attention { reason: DependencyReasonCode },
+    IgnoredNonAfk,
+}
+
+/// Closed mutation primitive over the three master-owned labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelOperation {
+    Add(ManagedLabel),
+    Remove(ManagedLabel),
+}
+
+/// Per-issue input to [`decide_issue_labels`].
+///
+/// `existing_labels` is the SET of label names currently on the issue (any
+/// case-sensitive string GitHub returned). The engine only inspects it to
+/// (a) decide if a managed label needs to be added (skip `Add` if already
+/// present) and (b) emit `Remove` for stale managed labels. Triage/type/
+/// operator labels in this set are NEVER mutated.
+#[derive(Debug, Clone)]
+pub struct IssueLabelDecisionInput<'a> {
+    pub issue_number: u64,
+    pub afk_slice: bool,
+    pub classification: IssueDependencyClassification,
+    /// Aligned with `IssueDependencyClassification::HasBlockers.blockers`.
+    /// For other classification variants this can be empty.
+    pub blocker_states: Vec<(DependencyRef, BlockerClosureState)>,
+    pub existing_labels: &'a HashSet<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +130,32 @@ mod tests {
             assert_eq!(code.as_str(), *wire);
             assert_eq!(BlockerClosureState::parse(wire), Some(*code));
         }
+    }
+
+    #[test]
+    fn issue_label_decision_variants_construct_and_clone() {
+        let decisions = [
+            IssueLabelDecision::Ready,
+            IssueLabelDecision::Blocked,
+            IssueLabelDecision::Attention {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+            },
+            IssueLabelDecision::IgnoredNonAfk,
+        ];
+        for d in &decisions {
+            assert_eq!(d.clone(), *d);
+        }
+    }
+
+    #[test]
+    fn label_operation_variants_construct_and_eq() {
+        assert_eq!(
+            LabelOperation::Add(ManagedLabel::ReadyForAgent),
+            LabelOperation::Add(ManagedLabel::ReadyForAgent),
+        );
+        assert_ne!(
+            LabelOperation::Add(ManagedLabel::ReadyForAgent),
+            LabelOperation::Remove(ManagedLabel::ReadyForAgent),
+        );
     }
 }

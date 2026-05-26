@@ -20,6 +20,7 @@ pub mod follow_up_issue_creation;
 pub mod follow_up_validation;
 pub mod graph_producing_preflight;
 pub mod heartbeat;
+pub mod invalid_skill_bundle;
 pub mod job_transport;
 pub mod lane;
 pub mod lane_resource_isolation;

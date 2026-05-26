@@ -1035,3 +1035,42 @@ fn context_defines_cluster_skill_bundle_mount_after_claim_time_bundle_pin() {
     }
 }
 
+#[test]
+fn context_defines_invalid_skill_bundle_reason_code_after_cluster_skill_bundle_mount() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md readable");
+    let prior = s
+        .find("**Cluster Skill Bundle Mount**:")
+        .expect("Cluster Skill Bundle Mount term must exist");
+    let new_term = s
+        .find("**invalid_skill_bundle Reason Code**:")
+        .expect("invalid_skill_bundle Reason Code term must exist");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("Duplicate-Dispatch Guard term must exist");
+    assert!(
+        prior < new_term && new_term < ddg,
+        "ordering: prior={prior} new={new_term} ddg={ddg}"
+    );
+    let section = &s[new_term..];
+    let avoid = section.find("_Avoid_:").expect("term carries _Avoid_:");
+    assert!(
+        avoid < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid})"
+    );
+    let body = &section[..avoid];
+    for needle in [
+        "evaluate_skill_bundle_preflight",
+        "GraphProducingClassification",
+        "ValidatedBundle",
+        "BundleValidationFailure",
+        "operator-facing detail",
+        "before agent execution",
+        "ordinary implementation jobs",
+    ] {
+        assert!(
+            body.to_lowercase().contains(&needle.to_lowercase()),
+            "term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+

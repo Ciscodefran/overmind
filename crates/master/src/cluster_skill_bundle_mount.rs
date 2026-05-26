@@ -36,6 +36,18 @@ pub struct BundleMountSpec {
     pub shared_root: PathBuf,
 }
 
+/// Resolve the selected bundle's publish path under the shared root.
+///
+/// Layout: `<shared_root>/skill-bundles/sha256/<hex64>/`. The `current`
+/// pointer is intentionally not consulted — operators may use it for
+/// master-side selection, but the resolved container mount source is
+/// always the immutable selected-hash directory.
+pub fn resolve_publish_path(spec: &BundleMountSpec) -> PathBuf {
+    spec.shared_root
+        .join(PUBLISH_PATH_PREFIX)
+        .join(spec.selected_hash.hex())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +74,35 @@ mod tests {
         let s = sample_spec();
         let cloned = s.clone();
         assert_eq!(cloned, s);
+    }
+
+    #[test]
+    fn resolve_publish_path_uses_sha256_hex_subdir() {
+        let s = sample_spec();
+        let p = resolve_publish_path(&s);
+        assert_eq!(p, PathBuf::from("/srv/overmind/shared/skill-bundles/sha256/").join("a".repeat(64)));
+    }
+
+    #[test]
+    fn resolve_publish_path_keeps_full_64_char_hex() {
+        let s = BundleMountSpec {
+            selected_hash: BundleHash::from_sha256_hex("c".repeat(64)),
+            shared_root: PathBuf::from("/var/skills"),
+        };
+        let p = resolve_publish_path(&s);
+        let leaf = p.file_name().expect("leaf").to_string_lossy().to_string();
+        assert_eq!(leaf.len(), 64);
+        assert!(leaf.chars().all(|c| c == 'c'));
+    }
+
+    #[test]
+    fn resolve_publish_path_never_contains_current_pointer() {
+        let s = sample_spec();
+        let p = resolve_publish_path(&s);
+        let as_str = p.to_string_lossy().to_string();
+        assert!(
+            !as_str.contains("current"),
+            "publish path must not contain the master-only `current` pointer; got {as_str:?}"
+        );
     }
 }

@@ -74,7 +74,6 @@ pub fn classify_issue_body(
 const SECTION_HEADING: &str = "## Required Output Families";
 
 fn extract_required_output_families_section(body: &str) -> Option<&str> {
-    let mut lines = body.lines().enumerate();
     let mut start_byte: Option<usize> = None;
     let mut end_byte: Option<usize> = None;
     let mut byte_cursor: usize = 0;
@@ -84,7 +83,7 @@ fn extract_required_output_families_section(body: &str) -> Option<&str> {
         .chain(body.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
 
-    while let Some((idx, raw)) = lines.next() {
+    for (idx, raw) in body.lines().enumerate() {
         let trimmed = raw.trim_end_matches([' ', '\t']);
         if start_byte.is_none() {
             if trimmed.trim_start() == SECTION_HEADING {
@@ -311,5 +310,52 @@ mod tests {
         let body = "## Required Output Families\n\nThis section requires:\n- issue_dependency_graph.v1\n";
         let err = classify_issue_body(body).unwrap_err();
         assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_ignores_title_like_first_line() {
+        // A body whose first line LOOKS like a title — but the function does
+        // not treat any line as a title. Section detection still requires the
+        // canonical `## Required Output Families` heading.
+        let body = "Required Output Families\n\n- issue_dependency_graph.v1\n";
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::Ordinary,
+            "a plain-text 'Required Output Families' line (no `## ` prefix) must not trigger graph classification"
+        );
+    }
+
+    #[test]
+    fn classify_rejects_section_inside_code_fence_via_closing_backticks() {
+        // This slice does NOT special-case fenced code blocks. A `## Required
+        // Output Families` heading inside a code fence still triggers section
+        // detection (no fence-aware skipping), but the closing ``` line is
+        // neither a `#` heading (so it does not terminate the section) nor a
+        // valid `- <wire>` bullet — the strict grammar fails closed.
+        //
+        // Operator contract: keep the section unfenced. The test locks in
+        // that wrapping the section in a code fence produces a typed
+        // SectionMalformed rather than degrading to a silent classification.
+        let body = "```\n## Required Output Families\n\n- issue_dependency_graph.v1\n```\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(
+            matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)),
+            "closing ``` inside the section body must fail closed; got {err:?}"
+        );
+    }
+
+    #[test]
+    fn classify_first_matching_heading_wins() {
+        // Two `## Required Output Families` headings is an authoring bug; the
+        // first one defines the section, the second is treated as a new
+        // heading that terminates the first section's body.
+        let body = "## Required Output Families\n\n- issue_dependency_graph.v1\n\n## Required Output Families\n\n- issue_dependency_graph.v1\n";
+        assert_eq!(
+            classify_issue_body(body).expect("ok"),
+            GraphProducingClassification::GraphProducing {
+                families: vec![OutputFamily::IssueDependencyGraphV1],
+            },
+            "second heading terminates the first section; second body is ignored"
+        );
     }
 }

@@ -132,3 +132,36 @@ fn ac1_graph_producing_with_valid_bundle_allows_dispatch_and_emits_attestation()
         .pr_body_section_markdown
         .starts_with("### Cluster Skill Bundle Attestation"));
 }
+
+#[test]
+fn ac2_invalid_bundle_blocks_dispatch_with_invalid_skill_bundle_reason() {
+    let classification = classify_issue_body(GRAPH_PRODUCING_BODY).expect("classify");
+    let manifest = sample_manifest();
+    // Tamper the bundle filesystem so validation fails: drop the
+    // referenced entrypoint file so the manifest validation succeeds
+    // but `read_bundle_files` produces a different hash than expected.
+    let fs = FakeBundleFilesystem::new()
+        .with_manifest(&manifest)
+        .with_file("skills/to-issues/SKILL.md", b"# to-issues skill\n");
+    let mut req = validation_request_for_graph_work();
+    req.expected_hash = Some(BundleHash::from_sha256_hex("0".repeat(64)));
+    let err = validate_bundle(&fs, &manifest, &req).expect_err("hash mismatch");
+
+    let validation = SkillBundleValidation::Failed(err);
+    let outcome = evaluate_skill_bundle_preflight(&classification, Some(&validation));
+    match outcome {
+        SkillBundlePreflightOutcome::BlockedInvalidSkillBundle { operator_detail } => {
+            assert!(
+                operator_detail.contains("hash mismatch"),
+                "operator detail must describe failure; got {operator_detail:?}"
+            );
+        }
+        other => panic!("expected BlockedInvalidSkillBundle, got {other:?}"),
+    }
+    // The wire string is the single Reason Code added by Phase 2e Slice 1.
+    assert_eq!(INVALID_SKILL_BUNDLE_REASON, "invalid_skill_bundle");
+
+    // The blocked outcome must produce NO attestation projections.
+    // (Attestation is gated on Some(pin); a blocked job has no pin.)
+    assert!(attestation_for_pin(None).is_none());
+}

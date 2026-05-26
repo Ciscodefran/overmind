@@ -165,3 +165,59 @@ fn ac2_invalid_bundle_blocks_dispatch_with_invalid_skill_bundle_reason() {
     // (Attestation is gated on Some(pin); a blocked job has no pin.)
     assert!(attestation_for_pin(None).is_none());
 }
+
+#[test]
+fn ac3_ordinary_implementation_issue_dispatches_without_bundle_state() {
+    // Ordinary issue (no `## Required Output Families` section) →
+    // classifier returns Ordinary.
+    let classification = classify_issue_body(ORDINARY_BODY).expect("classify");
+    assert_eq!(classification, GraphProducingClassification::Ordinary);
+
+    // Preflight allows even with no bundle supplied.
+    let outcome = evaluate_skill_bundle_preflight(&classification, None);
+    assert_eq!(outcome, SkillBundlePreflightOutcome::Allow);
+
+    // No pin → no attestation.
+    assert!(attestation_for_pin(None).is_none());
+
+    // Mount projection MUST be byte-unchanged HostConfig (the
+    // ordinary-job contract).
+    let original = HostConfig {
+        auto_remove: Some(true),
+        ..Default::default()
+    };
+    let after = apply_bundle_mount_to_host_config(original.clone(), None);
+    assert_eq!(after, original);
+    // Specifically: no mounts vec means the agent container does NOT
+    // see `/overmind/skill-bundle`.
+    assert!(after.mounts.is_none());
+}
+
+#[test]
+fn ac4_agent_container_mount_is_only_selected_hash_directory() {
+    let manifest = sample_manifest();
+    let fs = valid_bundle_filesystem(&manifest);
+    let validated = validate_bundle(&fs, &manifest, &validation_request_for_graph_work())
+        .expect("validate");
+    let mount_spec = BundleMountSpec {
+        selected_hash: validated.hash.clone(),
+        shared_root: PathBuf::from("/srv/overmind/shared"),
+    };
+    let host_config = apply_bundle_mount_to_host_config(HostConfig::default(), Some(&mount_spec));
+    let mounts = host_config.mounts.expect("mounts present");
+    assert_eq!(mounts.len(), 1, "agent must see exactly one bundle mount");
+    let m = &mounts[0];
+    assert_eq!(m.target.as_deref(), Some(CONTAINER_BUNDLE_MOUNT_PATH));
+    assert_eq!(m.read_only, Some(true));
+    assert_eq!(m.typ, Some(MountTypeEnum::BIND));
+    let src = m.source.as_deref().expect("source");
+    // Source path MUST be the selected-hash sha256 dir.
+    assert!(src.starts_with("/srv/overmind/shared/skill-bundles/sha256/"));
+    assert!(src.ends_with(validated.hash.hex()));
+    // Source path MUST NOT contain the master-only `current` pointer
+    // and MUST NOT mount the wider shared store.
+    assert!(!src.contains("/current"));
+    assert!(!src.ends_with("/skill-bundles/"));
+    assert!(!src.contains("/repo-skills/"));
+    assert!(!src.contains("/overrides/"));
+}

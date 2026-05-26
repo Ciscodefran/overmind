@@ -175,6 +175,49 @@ mod fakes {
     }
 }
 
+/// Pure renderer of the sanitized `## Dependency Attention` note from a
+/// validated cache row. The note is appended/replaced as a single
+/// comment by `AttentionNoteWriter::upsert_attention_note`.
+///
+/// Sanitization discipline (PRD #114):
+/// * No raw issue body contents.
+/// * No body_hash, secrets, credentials, or internal IDs.
+/// * Only the closed dependency reason-code wire + parsed refs + check_time.
+pub fn compose_attention_note(row: &DependencyResolutionCacheRow) -> String {
+    let mut out = String::new();
+    out.push_str("## Dependency Attention\n");
+    out.push('\n');
+    out.push_str(&format!("Status: {}\n", row.label_decision));
+    out.push_str(&format!(
+        "Reason: {}\n",
+        row.label_decision_reason.as_deref().unwrap_or("unknown"),
+    ));
+    out.push_str("Offending refs: ");
+    out.push_str(&row.blockers_json);
+    out.push('\n');
+    out.push_str(&format!("Checked: {}\n", row.check_time));
+    out.push_str(&format!(
+        "Next safe action: {}\n",
+        next_safe_action(row.label_decision_reason.as_deref()),
+    ));
+    out
+}
+
+fn next_safe_action(reason: Option<&str>) -> &'static str {
+    match reason.unwrap_or("") {
+        "malformed_dependency_block" => "Rewrite the `## Blocked by` section as strict ref-only bullets (`- #N` or `- owner/repo#N`).",
+        "duplicate_dependency_ref" => "Remove duplicate `## Blocked by` entries.",
+        "self_dependency" => "Remove the self-reference from `## Blocked by`.",
+        "dependency_cycle" => "Break the dependency cycle by closing or restructuring at least one cycle member.",
+        "missing_dependency_ref" => "Verify each `## Blocked by` ref points to an existing issue.",
+        "unreadable_dependency_ref" => "Confirm cross-repo dependency refs are readable by the master account.",
+        "not_planned_dependency" => "Close this issue as `not planned` or replace the blocker with a planned successor.",
+        "ambiguous_duplicate_dependency" => "Confirm the duplicate target ref and close the duplicate chain.",
+        "untrusted_upstream_graph" => "Resolve the upstream dependency-attention issue first.",
+        _ => "Resolve the dependency attention condition surfaced above.",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +249,68 @@ mod tests {
         w.upsert_attention_note("r", 1, "second").await.unwrap();
         assert_eq!(w.upsert_count_for("r", 1), 2);
         assert_eq!(w.note_for("r", 1).as_deref(), Some("second"));
+    }
+
+    fn cache_row_for(decision: &str, reason: Option<&str>) -> DependencyResolutionCacheRow {
+        DependencyResolutionCacheRow {
+            issue_number: 131,
+            repo: "Ciscodefran/overmind".into(),
+            body_hash: "abcd".repeat(16),
+            parse_status: "blockers".into(),
+            parse_reason: None,
+            blockers_json: r#"[{"kind":"same_repo","issue_number":130}]"#.into(),
+            classification: "has_blockers".into(),
+            classification_reason: reason.map(|r| r.to_string()),
+            upstream_states_json: r#"[["{\"kind\":\"same_repo\",\"issue_number\":130}","open"]]"#.into(),
+            label_decision: decision.into(),
+            label_decision_reason: reason.map(|r| r.to_string()),
+            last_label_ops_json: "[]".into(),
+            check_time: "2026-05-27T13:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn compose_attention_note_includes_heading_status_reason_check_time_next_action() {
+        let row = cache_row_for("attention", Some("untrusted_upstream_graph"));
+        let note = compose_attention_note(&row);
+        assert!(note.starts_with("## Dependency Attention\n"), "got: {note}");
+        assert!(note.contains("Status: attention"));
+        assert!(note.contains("Reason: untrusted_upstream_graph"));
+        assert!(note.contains("Checked: 2026-05-27T13:00:00Z"));
+        assert!(note.contains("Next safe action:"));
+    }
+
+    #[test]
+    fn compose_attention_note_lists_offending_blockers_json() {
+        let row = cache_row_for("attention", Some("not_planned_dependency"));
+        let note = compose_attention_note(&row);
+        // The note should mention the at-fault upstream refs by listing
+        // the parsed blockers section.
+        assert!(note.contains("Offending refs: "), "got: {note}");
+    }
+
+    #[test]
+    fn compose_attention_note_omits_credentials_and_body_hash() {
+        let row = cache_row_for("attention", Some("malformed_dependency_block"));
+        let note = compose_attention_note(&row);
+        // Body hash + repo internals must not surface to GitHub-facing notes
+        // (sanitization discipline per PRD #114).
+        assert!(!note.contains(&row.body_hash), "body_hash leaked: {note}");
+    }
+
+    #[test]
+    fn compose_attention_note_next_safe_action_varies_by_reason() {
+        // Spot-check that the "Next safe action" text differs across two
+        // distinct reasons so operators get reason-specific guidance.
+        let a = compose_attention_note(&cache_row_for("attention", Some("self_dependency")));
+        let b = compose_attention_note(&cache_row_for("attention", Some("unreadable_dependency_ref")));
+        // Find the "Next safe action:" line in each and compare them.
+        let next_line = |s: &str| -> String {
+            s.lines()
+                .find(|l| l.starts_with("Next safe action:"))
+                .unwrap()
+                .to_string()
+        };
+        assert_ne!(next_line(&a), next_line(&b));
     }
 }

@@ -44,7 +44,11 @@ pub fn render_stage_output_evidence_line(pin: &BundlePinRecord) -> String {
 /// `workflow_ref` 7-hex convention in `claim.rs`). Multi-family pins
 /// render the family list as `family: a, b` (sorted).
 pub fn render_workpad_short_text(pin: &BundlePinRecord) -> String {
-    let hex7 = &pin.bundle_hash.hex()[..7];
+    let hex = pin.bundle_hash.hex();
+    // Defense-in-depth: a tampered `BundleHash` deserialized from a
+    // foreign source could be shorter than 7 chars. `get` falls back to
+    // the full string rather than panicking.
+    let hex7 = hex.get(..7).unwrap_or(hex);
     let families = sorted_family_wires(pin);
     format!(
         "Bundle: sha256:{hex7}… (entrypoint: {}, family: {})",
@@ -109,6 +113,11 @@ fn sorted_family_wires(pin: &BundlePinRecord) -> Vec<&'static str> {
         .map(OutputFamily::as_wire_str)
         .collect();
     wires.sort();
+    // A malformed pin (e.g., a hand-tampered DB row) could carry
+    // duplicate families. `dedup` after `sort` removes consecutive
+    // duplicates, matching the plan's "must not accept duplicates"
+    // contract.
+    wires.dedup();
     wires
 }
 
@@ -146,6 +155,50 @@ mod tests {
         let pin = sample_pin();
         assert_eq!(pin.bundle_hash.hex().len(), 64);
         assert!(pin.bundle_hash.as_wire_str().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn workpad_short_text_does_not_panic_on_short_hash() {
+        // A `BundleHash` deserialized via serde from a tampered source
+        // could in principle carry fewer than 7 hex chars after the
+        // `sha256:` prefix. The renderer must fall back to the full
+        // string rather than panicking.
+        let short: BundleHash =
+            serde_json::from_str("\"sha256:abc\"").expect("deserialize short hash");
+        let pin = BundlePinRecord {
+            bundle_hash: short,
+            ..sample_pin()
+        };
+        let s = render_workpad_short_text(&pin);
+        assert!(
+            s.starts_with("Bundle: sha256:abc…"),
+            "must fall back to full short hex; got {s:?}"
+        );
+    }
+
+    #[test]
+    fn sorted_family_wires_deduplicates_a_malformed_pin() {
+        // A hand-tampered DB row could materialize a pin with duplicate
+        // output families. The sort+dedup contract ensures the operator
+        // surfaces never include a duplicate entry.
+        let pin = BundlePinRecord {
+            required_output_families: vec![
+                OutputFamily::IssueDependencyGraphV1,
+                OutputFamily::IssueDependencyGraphV1,
+            ],
+            ..sample_pin()
+        };
+        let line = render_stage_output_evidence_line(&pin);
+        assert!(
+            !line.contains(","),
+            "duplicates must be removed before joining; got {line:?}"
+        );
+        let json = render_workpad_json(&pin);
+        let families = json
+            .get("required_output_families")
+            .and_then(|v| v.as_array())
+            .expect("array");
+        assert_eq!(families.len(), 1, "duplicates removed in Workpad JSON");
     }
 
     #[test]

@@ -291,3 +291,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** the reconciliation layer needs to be testable end-to-end via fakes (no real gh) before the dispatch preflight in #134 can rely on it. Splitting `apply_dependency_resolution` from `validate_persisted_dependency_graph` lets #134 invoke EITHER the full chain OR just the validate-cache step. The CLI summary surface is also kept here so #135 only adds the wiring.
 
 **Out of scope for #133:** dispatch preflight wiring (#134); CLI command + opt-in OVERMIND_E2E smoke (#135); editing comments authored by other accounts (master-only); closing or locking other comments; cleaning up older attention notes that pre-date this slice (operator-driven).
+
+## Phase 2e Slice 2 — Dependency Preflight Before Dispatch (Issue #134) Addendum
+
+**Disposition:** Issue #134 wires #132 + #133 into the dispatcher's frontend without touching `dispatch.rs`. The new `crates/master/src/dependency_preflight.rs` exposes `OpenAfkSliceLister` (production `GhOpenAfkSliceLister` + `FakeOpenAfkSliceLister`) and the `run_dispatch_preflight` entrypoint. The preflight enumerates the repo's open `afk-slice` issues, drives the validate+reconcile chain, and returns the summary; the existing label-driven dispatcher consumes the corrected `ready-for-agent` labels with no source change. `CandidateDisposition::DependencyUnresolved` stays the defensive/fallback branch.
+
+**Why split here:** keeping the dispatcher byte-unchanged honors the PRD's "dependency-aware scheduling stays label-driven; the dependency preflight reconciles labels before the existing dispatch candidate listing runs" rule. The preflight's input/output contract is small enough that the smoke harness in #135 can compose it end-to-end without a Phase 2e Slice 3 substrate. Per-issue label-apply / note-write failures stay tolerated inside #133's failure counter; only infra-level failures (lister down, DB unavailable, source seam down) propagate as `Err`, so the production dispatcher's caller can fail-closed and skip `dispatch-once` for the cycle.
+
+**Out of scope for #134:** any change to `dispatch.rs` / `claim.rs` / `lane.rs` / `worker_recovery.rs`; any new SQLite migration; any CLI verb (#135); the opt-in OVERMIND_E2E smoke (#135).

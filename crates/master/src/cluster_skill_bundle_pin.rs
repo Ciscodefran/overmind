@@ -10,7 +10,7 @@
 //! dispatch wiring, no `claim.rs` mutation — wiring lands in #120.
 
 use crate::cluster_skill_bundle::{
-    BundleHash, ClusterSkillBundleManifest, OutputFamily, SkillContractVersion, ValidatedBundle,
+    BundleHash, OutputFamily, SkillContractVersion, ValidatedBundle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -97,7 +97,7 @@ pub fn render_skill_bundle_artifact_bytes(artifact: &SkillBundleArtifact) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster_skill_bundle::ManifestEntrypoint;
+    use crate::cluster_skill_bundle::{ClusterSkillBundleManifest, ManifestEntrypoint};
 
     fn sample_manifest() -> ClusterSkillBundleManifest {
         ClusterSkillBundleManifest {

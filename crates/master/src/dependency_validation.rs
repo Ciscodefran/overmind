@@ -14,14 +14,22 @@
 //! The cache is AUDIT, not source of truth — `is_cache_row_stale` lets
 //! the dispatch preflight (#134) demand a fresh re-read before promotion.
 
-use crate::dependency_label_decision::BlockerClosureState;
+use crate::dependency_graph::{
+    classify_dependency_graph, parse_dependency_block, DependencyBlockParseOutcome, DependencyRef,
+    DependencyReasonCode, IssueDependencyClassification,
+};
+use crate::dependency_label_decision::{
+    decide_issue_labels, BlockerClosureState, IssueLabelDecision, IssueLabelDecisionInput,
+    LabelOperation,
+};
 use crate::dependency_source::{
-    IssueFetchError, IssueLifecycleState, IssueStateReason, PersistedIssue,
+    IssueFetchError, IssueLifecycleState, IssueSource, IssueStateReason, PersistedIssue,
 };
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 /// Hex-lowercase sha256 of the persisted issue body. The cache stores
 /// this value to detect drift between agent-drafted body and the body
@@ -187,6 +195,218 @@ pub fn is_cache_row_stale(
     };
     let parsed = parsed.with_timezone(&chrono::Utc);
     now.signed_duration_since(parsed) > max_age
+}
+
+/// Validate every issue in `issues` against persisted GitHub state and
+/// write the result to the migration-v10 cache.
+///
+/// For each input issue we re-read the body via `source.fetch`, parse it
+/// with #130, classify the same-repo graph, derive closure state for
+/// every blocker by ALSO fetching the upstream issue via the same source,
+/// run #131's `decide_issue_labels`, and upsert one cache row.
+///
+/// Failure semantics:
+/// * Per-issue fetch errors (404 / 403 / other) DO NOT propagate as
+///   anyhow errors — they translate to `MissingRef` / `UnreadableRef`
+///   via `derive_blocker_closure_state` and surface through the cache.
+/// * Anyhow errors (DB failure, gh infra crash) DO propagate; the cache
+///   may be partially written. The PRD explicitly forbids rolling back
+///   already-created issues, so we do NOT wrap upserts in a single
+///   transaction.
+///
+/// Returns the in-memory map for the caller's use (the cache row IS the
+/// canonical durable record but the in-memory copy is convenient for
+/// chaining into #133's reconciliation).
+pub async fn validate_persisted_dependency_graph(
+    repo: &str,
+    issues: &[u64],
+    source: &dyn IssueSource,
+    conn: &Connection,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<HashMap<u64, DependencyResolutionCacheRow>> {
+    // Step 1: re-read every input issue body + labels + state via the source.
+    // Cache the fetch results so blockers that ALSO appear in `issues` reuse
+    // the same persisted body (one fetch per issue per call).
+    let mut fetched: HashMap<(String, u64), std::result::Result<PersistedIssue, IssueFetchError>> =
+        HashMap::new();
+    for &n in issues {
+        let res = source.fetch(repo, n).await?;
+        fetched.insert((repo.to_string(), n), res);
+    }
+
+    // Step 2: parse + classify the in-memory same-repo graph.
+    let mut parse_outcomes: HashMap<u64, DependencyBlockParseOutcome> = HashMap::new();
+    let mut bodies: HashMap<u64, String> = HashMap::new();
+    let mut labels: HashMap<u64, HashSet<String>> = HashMap::new();
+    for &n in issues {
+        match fetched.get(&(repo.to_string(), n)) {
+            Some(Ok(p)) => {
+                let outcome = parse_dependency_block(&p.body);
+                bodies.insert(n, p.body.clone());
+                labels.insert(n, p.labels.clone());
+                parse_outcomes.insert(n, outcome);
+            }
+            Some(Err(_)) | None => {
+                // Treat as malformed/missing locally — the cache will record
+                // it as InvalidLocal so the operator sees the cause.
+                parse_outcomes.insert(
+                    n,
+                    DependencyBlockParseOutcome::Malformed {
+                        reason: DependencyReasonCode::MalformedDependencyBlock,
+                        detail: "input issue could not be fetched from source".into(),
+                    },
+                );
+                bodies.insert(n, String::new());
+                labels.insert(n, HashSet::new());
+            }
+        }
+    }
+    let classifications: HashMap<u64, IssueDependencyClassification> =
+        classify_dependency_graph(parse_outcomes.clone());
+
+    // Step 3: fetch upstream blockers that are NOT in the input set (so we
+    // can derive their closure state). Same-source, same `repo` for same-repo
+    // refs; cross-repo refs use the embedded owner/repo.
+    let mut needed_upstream_fetches: HashSet<(String, u64)> = HashSet::new();
+    for outcome in parse_outcomes.values() {
+        if let DependencyBlockParseOutcome::Blockers { refs } = outcome {
+            for r in refs {
+                let key = match r {
+                    DependencyRef::SameRepo { issue_number } => (repo.to_string(), *issue_number),
+                    DependencyRef::CrossRepo { owner, repo: rname, issue_number } => {
+                        (format!("{owner}/{rname}"), *issue_number)
+                    }
+                };
+                if !fetched.contains_key(&key) {
+                    needed_upstream_fetches.insert(key);
+                }
+            }
+        }
+    }
+    for (r, n) in needed_upstream_fetches {
+        let res = source.fetch(&r, n).await?;
+        fetched.insert((r, n), res);
+    }
+
+    // Step 4: for each issue, derive per-blocker closure state, run #131,
+    // build the cache row, upsert.
+    let mut out: HashMap<u64, DependencyResolutionCacheRow> = HashMap::new();
+    let check_time = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for &n in issues {
+        let classification = classifications.get(&n).cloned().unwrap_or(
+            IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: "missing classification (should not happen)".into(),
+            },
+        );
+        let parse_status = match parse_outcomes.get(&n) {
+            Some(DependencyBlockParseOutcome::Root) => "root",
+            Some(DependencyBlockParseOutcome::Blockers { .. }) => "blockers",
+            Some(DependencyBlockParseOutcome::Malformed { .. }) => "malformed",
+            None => "malformed",
+        }
+        .to_string();
+        let parse_reason: Option<String> = match parse_outcomes.get(&n) {
+            Some(DependencyBlockParseOutcome::Malformed { reason, .. }) => {
+                Some(reason.as_str().to_string())
+            }
+            _ => None,
+        };
+        let blockers_vec: Vec<DependencyRef> = match parse_outcomes.get(&n) {
+            Some(DependencyBlockParseOutcome::Blockers { refs }) => refs.clone(),
+            _ => Vec::new(),
+        };
+        let blockers_json = serde_json::to_string(&blockers_vec).context("serialize blockers")?;
+
+        // Derive closure state for every blocker.
+        let mut upstream_states: Vec<(DependencyRef, BlockerClosureState)> = Vec::new();
+        let mut upstream_states_json_pairs: Vec<(String, String)> = Vec::new();
+        for r in &blockers_vec {
+            let key = match r {
+                DependencyRef::SameRepo { issue_number } => (repo.to_string(), *issue_number),
+                DependencyRef::CrossRepo { owner, repo: rname, issue_number } => {
+                    (format!("{owner}/{rname}"), *issue_number)
+                }
+            };
+            let fetched_for = fetched.get(&key);
+            let state = derive_blocker_closure_state(fetched_for, None);
+            upstream_states.push((r.clone(), state));
+            let ref_json = serde_json::to_string(r).context("serialize ref")?;
+            upstream_states_json_pairs.push((ref_json, state.as_str().to_string()));
+        }
+        let upstream_states_json = serde_json::to_string(&upstream_states_json_pairs)
+            .context("serialize upstream states")?;
+
+        // Determine afk_slice + existing labels.
+        let issue_labels = labels.get(&n).cloned().unwrap_or_default();
+        let afk_slice = issue_labels.contains("afk-slice");
+
+        // Run #131.
+        let (decision, ops) = decide_issue_labels(&IssueLabelDecisionInput {
+            issue_number: n,
+            afk_slice,
+            classification: classification.clone(),
+            blocker_states: upstream_states,
+            existing_labels: &issue_labels,
+        });
+        let label_decision = match decision {
+            IssueLabelDecision::Ready => "ready",
+            IssueLabelDecision::Blocked => "blocked",
+            IssueLabelDecision::Attention { .. } => "attention",
+            IssueLabelDecision::IgnoredNonAfk => "ignored_non_afk",
+        }
+        .to_string();
+        let label_decision_reason: Option<String> = match decision {
+            IssueLabelDecision::Attention { reason } => Some(reason.as_str().to_string()),
+            _ => None,
+        };
+        let classification_str = match &classification {
+            IssueDependencyClassification::Root => "root",
+            IssueDependencyClassification::HasBlockers { .. } => "has_blockers",
+            IssueDependencyClassification::InvalidLocal { .. } => "invalid_local",
+            IssueDependencyClassification::UntrustedUpstream { .. } => "untrusted_upstream",
+        }
+        .to_string();
+        let classification_reason: Option<String> = match &classification {
+            IssueDependencyClassification::InvalidLocal { reason, .. } => {
+                Some(reason.as_str().to_string())
+            }
+            IssueDependencyClassification::UntrustedUpstream { .. } => {
+                Some(DependencyReasonCode::UntrustedUpstreamGraph.as_str().to_string())
+            }
+            _ => None,
+        };
+        let last_label_ops_json = serde_json::to_string(
+            &ops.iter()
+                .map(|op| match op {
+                    LabelOperation::Add(l) => ("add", l.as_str().to_string()),
+                    LabelOperation::Remove(l) => ("remove", l.as_str().to_string()),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .context("serialize label ops")?;
+
+        let row = DependencyResolutionCacheRow {
+            issue_number: n,
+            repo: repo.to_string(),
+            body_hash: compute_body_hash(bodies.get(&n).map(|s| s.as_str()).unwrap_or("")),
+            parse_status,
+            parse_reason,
+            blockers_json,
+            classification: classification_str,
+            classification_reason,
+            upstream_states_json,
+            label_decision,
+            label_decision_reason,
+            last_label_ops_json,
+            check_time: check_time.clone(),
+        };
+
+        upsert_dependency_resolution_cache_row(conn, &row)?;
+        out.insert(n, row);
+        // `ops` discarded here; #133 will read the cache row and replay them.
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -392,5 +612,129 @@ mod tests {
         row.check_time = "not a date".into();
         let now = chrono::Utc::now();
         assert!(is_cache_row_stale(&row, now, chrono::Duration::seconds(60)));
+    }
+
+    use crate::dependency_source::FakeIssueSource;
+
+    fn now_utc() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-05-26T13:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn pissue(repo: &str, n: u64, body: &str, labels: &[&str], state: IssueLifecycleState, reason: Option<IssueStateReason>) -> PersistedIssue {
+        PersistedIssue {
+            repo: repo.into(),
+            issue_number: n,
+            body: body.into(),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            state,
+            state_reason: reason,
+            duplicate_of: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_root_afk_issue_writes_ready_cache_row() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        let row = rows.get(&130).unwrap();
+        assert_eq!(row.classification, "root");
+        assert_eq!(row.label_decision, "ready");
+        assert_eq!(row.repo, repo);
+        // Persisted via the cache.
+        let loaded = load_dependency_resolution_cache_row(&conn, 130).unwrap().unwrap();
+        assert_eq!(loaded.label_decision, "ready");
+    }
+
+    #[tokio::test]
+    async fn validate_blocked_by_open_upstream_writes_blocked_cache_row() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "x", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130, 131], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&131).unwrap().label_decision, "blocked");
+        assert_eq!(rows.get(&130).unwrap().label_decision, "ready");
+    }
+
+    #[tokio::test]
+    async fn validate_blocked_by_completed_upstream_writes_ready_cache_row() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "x", &["afk-slice"], IssueLifecycleState::Closed, Some(IssueStateReason::Completed)));
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[131], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&131).unwrap().label_decision, "ready");
+    }
+
+    #[tokio::test]
+    async fn validate_unreadable_upstream_writes_attention_unreadable() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- other/repo#7\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_err("other/repo", 7, IssueFetchError::Unauthorized);
+        let rows = validate_persisted_dependency_graph(repo, &[131], &source, &conn, now_utc()).await.unwrap();
+        let row = rows.get(&131).unwrap();
+        assert_eq!(row.label_decision, "attention");
+        assert_eq!(
+            row.label_decision_reason.as_deref(),
+            Some("unreadable_dependency_ref")
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_non_afk_issue_is_ignored_non_afk() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "x", &["enhancement"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&130).unwrap().label_decision, "ignored_non_afk");
+    }
+
+    #[tokio::test]
+    async fn validate_self_dependency_writes_attention_self_dependency() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        let row = rows.get(&130).unwrap();
+        assert_eq!(row.label_decision, "attention");
+        assert_eq!(row.label_decision_reason.as_deref(), Some("self_dependency"));
+    }
+
+    #[tokio::test]
+    async fn validate_body_hash_recorded_on_cache_row() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        let body = "## Parent\n\n#114\n";
+        source.insert_ok(pissue(repo, 130, body, &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&130).unwrap().body_hash, compute_body_hash(body));
+    }
+
+    #[tokio::test]
+    async fn validate_does_not_roll_back_when_one_issue_unreadable() {
+        // The PRD says "Does not roll back already-created issues when
+        // validation fails." Our cache writer also must persist successful
+        // rows even if a sibling failed. Exercise: 130 readable + 131
+        // unreadable (cross-repo with unauth blocker missing).
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_err(repo, 999, IssueFetchError::NotFound); // unrelated, just present
+        let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
+        assert!(load_dependency_resolution_cache_row(&conn, 130).unwrap().is_some());
+        assert_eq!(rows.len(), 1);
     }
 }

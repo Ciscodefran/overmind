@@ -956,3 +956,44 @@ fn context_defines_required_output_families_section_after_cluster_skill_bundle_m
     }
 }
 
+#[test]
+fn context_defines_claim_time_bundle_pin_after_required_output_families_section() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md readable");
+    let prior = s
+        .find("**Required Output Families Section**:")
+        .expect("Required Output Families Section term must exist");
+    let new_term = s
+        .find("**Claim-Time Bundle Pin**:")
+        .expect("Claim-Time Bundle Pin term must exist");
+    let ddg = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("Duplicate-Dispatch Guard term must exist");
+    assert!(
+        prior < new_term && new_term < ddg,
+        "ordering: prior={prior} new={new_term} ddg={ddg}"
+    );
+    let section = &s[new_term..];
+    let avoid = section.find("_Avoid_:").expect("term carries _Avoid_:");
+    assert!(
+        avoid < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid})"
+    );
+    let body = &section[..avoid];
+    for needle in [
+        "cluster_skill_bundle_pins",
+        "BundlePinRecord",
+        "SkillBundleArtifact",
+        ".overmind/skill-bundle.json",
+        "manifest_bundle_name",
+        "manifest_version",
+        "manifest_contract_version",
+        "ordinary implementation jobs",
+        "no row",
+    ] {
+        assert!(
+            body.contains(needle),
+            "term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+

@@ -219,3 +219,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the body grammar reviewable in isolation, freezes the `## Required Output Families` heading + strict bullet shape for #114 (Strict to-issues Dependency Contract) to reuse, and lets #120 build the `invalid_skill_bundle` preflight on top of a stable `Result<GraphProducingClassification, RequiredOutputFamiliesParseError>` shape.
 
 **Out of scope for #117:** any dispatcher, Workpad State, Reason Code, or Dispatch Verdict change; any GitHub API read of comments / labels / title; any natural-language inference; any container or bundle wiring; cross-repo dependency parsing.
+
+## Phase 2e Slice 1 — Claim-Time Bundle Pin (Issue #118) Addendum
+
+**Disposition:** Issue #118 lands the durable pin substrate (`BundlePinRecord`, `SkillBundleArtifact`, `render_skill_bundle_artifact_bytes`, DB migration v9 `cluster_skill_bundle_pins`, `StateStore::persist_bundle_pin` / `load_bundle_pin`, `BundlePinArtifactWriter` trait + `FakeBundlePinArtifactWriter`). Dispatch wiring (the master calls `persist_bundle_pin` + writes the artifact at claim time) lands in #120 together with the `invalid_skill_bundle` block. Container mount lands in #119; attestation rendering in #121; smoke in #122.
+
+**Why split here:** keeps the DB row shape + artifact JSON shape reviewable in isolation, freezes the wire form of `cluster_skill_bundle_pins` columns and the artifact byte layout for #121's Stage Output / Workpad / PR Body Evidence wiring, and lets #119/#120 build on a stable persistence contract without re-litigating durable shape.
+
+**Out of scope for #118:** any mutation of `claim.rs`, dispatch, Workpad State, Reason Code, Dispatch Verdict, or PR Body Evidence; any GitHub or container interaction; any mutation of the `jobs` table (additive `cluster_skill_bundle_pins` only).

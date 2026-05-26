@@ -151,6 +151,118 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Caller-provided contract the master enforces against a manifest before
+/// dispatching graph-producing work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleValidationRequest {
+    pub required_entrypoint: String,
+    pub required_output_family: OutputFamily,
+    pub required_runner: CompatibleRunner,
+    /// If present, the recomputed bundle hash must equal this value.
+    pub expected_hash: Option<BundleHash>,
+}
+
+/// Typed validation failure reasons surfaced to the master. The operator
+/// string is built by `display()` for log/Workpad rendering in later slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundleValidationFailure {
+    ManifestParse(String),
+    MissingField(String),
+    MissingEntrypoint(String),
+    UnsupportedOutputFamily(String),
+    IncompatibleRunner(String),
+    HashMismatch { expected: BundleHash, actual: BundleHash },
+    ContainsSymlink(String),
+    PathEscape(String),
+}
+
+impl BundleValidationFailure {
+    pub fn display(&self) -> String {
+        match self {
+            Self::ManifestParse(msg) => format!("manifest parse error: {msg}"),
+            Self::MissingField(field) => format!("missing required field: {field}"),
+            Self::MissingEntrypoint(name) => format!("missing required entrypoint: {name}"),
+            Self::UnsupportedOutputFamily(name) => {
+                format!("manifest does not declare required output family: {name}")
+            }
+            Self::IncompatibleRunner(name) => {
+                format!("manifest is not compatible with required runner: {name}")
+            }
+            Self::HashMismatch { expected, actual } => format!(
+                "bundle hash mismatch: expected {} actual {}",
+                expected.as_wire_str(),
+                actual.as_wire_str()
+            ),
+            Self::ContainsSymlink(path) => format!("bundle contains symlink: {path}"),
+            Self::PathEscape(path) => format!("bundle entry escapes root: {path}"),
+        }
+    }
+}
+
+/// Pure validation of the manifest contents against the caller's contract.
+/// Hash equality is checked separately by `validate_manifest_and_hash` so
+/// the bundle-files snapshot does not need to be re-read here.
+pub fn validate_manifest(
+    manifest: &ClusterSkillBundleManifest,
+    req: &BundleValidationRequest,
+) -> Result<(), BundleValidationFailure> {
+    if manifest.bundle_name.is_empty() {
+        return Err(BundleValidationFailure::MissingField("bundle_name".into()));
+    }
+    if manifest.version.is_empty() {
+        return Err(BundleValidationFailure::MissingField("version".into()));
+    }
+    if !manifest
+        .entrypoints
+        .iter()
+        .any(|e| e.name == req.required_entrypoint)
+    {
+        return Err(BundleValidationFailure::MissingEntrypoint(
+            req.required_entrypoint.clone(),
+        ));
+    }
+    if !manifest
+        .required_output_families
+        .iter()
+        .any(|f| *f == req.required_output_family)
+    {
+        return Err(BundleValidationFailure::UnsupportedOutputFamily(format!(
+            "{:?}",
+            req.required_output_family
+        )));
+    }
+    if !manifest
+        .compatible_runners
+        .iter()
+        .any(|r| *r == req.required_runner)
+    {
+        return Err(BundleValidationFailure::IncompatibleRunner(format!(
+            "{:?}",
+            req.required_runner
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the manifest and (if `expected_hash` is set) compare it to the
+/// recomputed bundle hash. Used by I/O wrapper in Task 6.
+pub fn validate_manifest_and_hash(
+    manifest: &ClusterSkillBundleManifest,
+    actual_hash: &BundleHash,
+    req: &BundleValidationRequest,
+) -> Result<(), BundleValidationFailure> {
+    validate_manifest(manifest, req)?;
+    if let Some(expected) = &req.expected_hash {
+        if expected != actual_hash {
+            return Err(BundleValidationFailure::HashMismatch {
+                expected: expected.clone(),
+                actual: actual_hash.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +387,81 @@ mod tests {
         let h1 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m1), &f);
         let h2 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m2), &f);
         assert_ne!(h1, h2);
+    }
+
+    fn validation_request_for_graph_work() -> BundleValidationRequest {
+        BundleValidationRequest {
+            required_entrypoint: "to-issues".into(),
+            required_output_family: OutputFamily::IssueDependencyGraphV1,
+            required_runner: CompatibleRunner::LaneUbuntu2404,
+            expected_hash: None,
+        }
+    }
+
+    #[test]
+    fn validate_manifest_accepts_well_formed_graph_bundle() {
+        let m = sample_manifest();
+        let req = validation_request_for_graph_work();
+        assert!(validate_manifest(&m, &req).is_ok());
+    }
+
+    #[test]
+    fn validate_manifest_rejects_missing_entrypoint() {
+        let mut m = sample_manifest();
+        m.entrypoints.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::MissingEntrypoint(ref name) if name == "to-issues"));
+    }
+
+    #[test]
+    fn validate_manifest_rejects_unsupported_output_family() {
+        let mut m = sample_manifest();
+        m.required_output_families.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::UnsupportedOutputFamily(_)));
+    }
+
+    #[test]
+    fn validate_manifest_rejects_incompatible_runner() {
+        let mut m = sample_manifest();
+        m.compatible_runners.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::IncompatibleRunner(_)));
+    }
+
+    #[test]
+    fn validate_manifest_rejects_empty_bundle_name() {
+        let mut m = sample_manifest();
+        m.bundle_name.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::MissingField(ref f) if f == "bundle_name"));
+    }
+
+    #[test]
+    fn validate_manifest_rejects_empty_version() {
+        let mut m = sample_manifest();
+        m.version.clear();
+        let err = validate_manifest(&m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::MissingField(ref f) if f == "version"));
+    }
+
+    #[test]
+    fn validate_manifest_rejects_hash_mismatch() {
+        let m = sample_manifest();
+        let mut req = validation_request_for_graph_work();
+        req.expected_hash = Some(BundleHash::from_sha256_hex("0".repeat(64)));
+        let actual = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &sample_files());
+        let err = validate_manifest_and_hash(&m, &actual, &req).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::HashMismatch { .. }));
+    }
+
+    #[test]
+    fn validate_manifest_accepts_hash_match() {
+        let m = sample_manifest();
+        let f = sample_files();
+        let actual = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f);
+        let mut req = validation_request_for_graph_work();
+        req.expected_hash = Some(actual.clone());
+        assert!(validate_manifest_and_hash(&m, &actual, &req).is_ok());
     }
 }

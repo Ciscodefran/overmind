@@ -128,63 +128,71 @@ fn extract_blocked_by_section(body: &str) -> Option<&str> {
 }
 
 fn parse_section_bullets(section: &str) -> DependencyBlockParseOutcome {
-    // Placeholder until Task 4 lands the strict bullet rules.
-    // Task 4's tests will replace this with the real implementation.
     let mut refs: Vec<DependencyRef> = Vec::new();
     for raw in section.lines() {
+        // Indented bullets are out-of-scope: the PRD lists checklist /
+        // prose / URL / comma / explanatory text as the only rejections,
+        // but indented bullets are an obvious smell — they parse as
+        // continuation lines in some Markdown renderers. Reject them
+        // explicitly so the rule cannot drift later.
+        if raw != raw.trim_start_matches([' ', '\t']) && !raw.trim().is_empty() {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("indented bullet: {raw:?}"),
+            };
+        }
         let line = raw.trim_end_matches([' ', '\t']);
         if line.trim().is_empty() {
             continue;
         }
+        // Reject numbered list / `*` bullets / anything not `- ` at column 0.
         let Some(rest) = line.strip_prefix("- ") else {
             return DependencyBlockParseOutcome::Malformed {
                 reason: DependencyReasonCode::MalformedDependencyBlock,
                 detail: format!("non-dash bullet: {raw:?}"),
             };
         };
-        // Same-repo `#N`
-        if let Some(num_str) = rest.strip_prefix('#') {
-            match num_str.parse::<u64>() {
-                Ok(n) => refs.push(DependencyRef::SameRepo { issue_number: n }),
-                Err(_) => {
-                    return DependencyBlockParseOutcome::Malformed {
-                        reason: DependencyReasonCode::MalformedDependencyBlock,
-                        detail: format!("not a same-repo issue number: {raw:?}"),
-                    };
-                }
+        // Checklist bullets (`- [ ]`, `- [x]`).
+        if rest.starts_with("[ ]") || rest.starts_with("[x]") || rest.starts_with("[X]") {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("checklist bullet: {raw:?}"),
+            };
+        }
+        // The whole bullet body MUST be exactly one ref token. Reject if
+        // there is any whitespace after the ref, any comma, any URL prefix,
+        // any explanatory text. We enforce this by requiring `rest` to
+        // contain no whitespace and no comma at all.
+        if rest.contains(' ') || rest.contains('\t') || rest.contains(',') {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("bullet body has trailing prose / comma: {raw:?}"),
+            };
+        }
+        // Reject URL refs explicitly so the operator detail is clearer than
+        // "not a same-repo issue number".
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("URL bullet: {raw:?}"),
+            };
+        }
+        let parsed_ref = match parse_ref_token(rest) {
+            Ok(r) => r,
+            Err(detail) => {
+                return DependencyBlockParseOutcome::Malformed {
+                    reason: DependencyReasonCode::MalformedDependencyBlock,
+                    detail: format!("{detail}: {raw:?}"),
+                };
             }
-            continue;
-        }
-        // Cross-repo `owner/repo#N`
-        let Some((owner_repo, num_str)) = rest.split_once('#') else {
-            return DependencyBlockParseOutcome::Malformed {
-                reason: DependencyReasonCode::MalformedDependencyBlock,
-                detail: format!("bullet missing `#`: {raw:?}"),
-            };
         };
-        let Some((owner, repo)) = owner_repo.split_once('/') else {
+        if refs.contains(&parsed_ref) {
             return DependencyBlockParseOutcome::Malformed {
-                reason: DependencyReasonCode::MalformedDependencyBlock,
-                detail: format!("cross-repo bullet missing `/`: {raw:?}"),
-            };
-        };
-        let Ok(n) = num_str.parse::<u64>() else {
-            return DependencyBlockParseOutcome::Malformed {
-                reason: DependencyReasonCode::MalformedDependencyBlock,
-                detail: format!("cross-repo bullet has non-numeric issue: {raw:?}"),
-            };
-        };
-        if owner.is_empty() || repo.is_empty() {
-            return DependencyBlockParseOutcome::Malformed {
-                reason: DependencyReasonCode::MalformedDependencyBlock,
-                detail: format!("cross-repo owner or repo empty: {raw:?}"),
+                reason: DependencyReasonCode::DuplicateDependencyRef,
+                detail: format!("duplicate ref: {raw:?}"),
             };
         }
-        refs.push(DependencyRef::CrossRepo {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-            issue_number: n,
-        });
+        refs.push(parsed_ref);
     }
     if refs.is_empty() {
         return DependencyBlockParseOutcome::Malformed {
@@ -193,6 +201,35 @@ fn parse_section_bullets(section: &str) -> DependencyBlockParseOutcome {
         };
     }
     DependencyBlockParseOutcome::Blockers { refs }
+}
+
+fn parse_ref_token(token: &str) -> Result<DependencyRef, String> {
+    if let Some(num_str) = token.strip_prefix('#') {
+        let n = num_str
+            .parse::<u64>()
+            .map_err(|_| "not a same-repo issue number".to_string())?;
+        if num_str.is_empty() {
+            return Err("empty same-repo number".into());
+        }
+        return Ok(DependencyRef::SameRepo { issue_number: n });
+    }
+    let (owner_repo, num_str) = token
+        .split_once('#')
+        .ok_or_else(|| "bullet missing `#`".to_string())?;
+    let (owner, repo) = owner_repo
+        .split_once('/')
+        .ok_or_else(|| "cross-repo bullet missing `/`".to_string())?;
+    if owner.is_empty() || repo.is_empty() {
+        return Err("cross-repo owner or repo empty".into());
+    }
+    let n = num_str
+        .parse::<u64>()
+        .map_err(|_| "cross-repo bullet has non-numeric issue".to_string())?;
+    Ok(DependencyRef::CrossRepo {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        issue_number: n,
+    })
 }
 
 #[cfg(test)]
@@ -331,5 +368,94 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn assert_malformed(body: &str, expected_reason: DependencyReasonCode) {
+        match parse_dependency_block(body) {
+            DependencyBlockParseOutcome::Malformed { reason, .. } => {
+                assert_eq!(reason, expected_reason, "body: {body:?}");
+            }
+            other => panic!("expected Malformed({expected_reason:?}), got {other:?} for {body:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_rejects_checklist_bullet() {
+        assert_malformed(
+            "## Blocked by\n\n- [ ] #42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+        assert_malformed(
+            "## Blocked by\n\n- [x] #42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_prose_bullet() {
+        assert_malformed(
+            "## Blocked by\n\n- waiting on the API spec to land\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_url_bullet() {
+        assert_malformed(
+            "## Blocked by\n\n- https://github.com/Ciscodefran/overmind/issues/42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_comma_separated_refs() {
+        assert_malformed(
+            "## Blocked by\n\n- #42, #43\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_ref_with_explanatory_text() {
+        assert_malformed(
+            "## Blocked by\n\n- #42 (the parser slice)\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+        assert_malformed(
+            "## Blocked by\n\n- #42 — needed for hashing\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_same_repo_ref() {
+        assert_malformed(
+            "## Blocked by\n\n- #42\n- #42\n",
+            DependencyReasonCode::DuplicateDependencyRef,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_cross_repo_ref() {
+        assert_malformed(
+            "## Blocked by\n\n- Ciscodefran/overmind#7\n- Ciscodefran/overmind#7\n",
+            DependencyReasonCode::DuplicateDependencyRef,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_numbered_list_instead_of_dash() {
+        assert_malformed(
+            "## Blocked by\n\n1. #42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_indented_bullet() {
+        assert_malformed(
+            "## Blocked by\n\n  - #42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
     }
 }

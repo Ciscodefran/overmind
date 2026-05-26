@@ -211,3 +211,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the hash contract reviewable in isolation, lets #117 build the persisted-issue-body preflight on top of a frozen `OutputFamily::IssueDependencyGraphV1` wire string, and lets #118+ rely on a stable `BundleHash` wire form (`sha256:<hex64>`) without re-litigating canonical-bytes design.
 
 **Out of scope for #116:** any change to the dispatcher, Workpad State, Reason Code, Dispatch Verdict, or PR Body Evidence; any I/O outside the bundle filesystem trait seam; any cross-repo / repo-override behavior.
+
+## Phase 2e Slice 1 — Graph-Producing Preflight (Issue #117) Addendum
+
+**Disposition:** Issue #117 lands the pure persisted-issue-body classifier only (`GraphProducingClassification`, `RequiredOutputFamiliesParseError`, `classify_issue_body`). Dispatch wiring lands in #120; bundle pinning + container mount + attestation in #118/#119/#121; smoke in #122.
+
+**Why split here:** keeps the body grammar reviewable in isolation, freezes the `## Required Output Families` heading + strict bullet shape for #114 (Strict to-issues Dependency Contract) to reuse, and lets #120 build the `invalid_skill_bundle` preflight on top of a stable `Result<GraphProducingClassification, RequiredOutputFamiliesParseError>` shape.
+
+**Out of scope for #117:** any dispatcher, Workpad State, Reason Code, or Dispatch Verdict change; any GitHub API read of comments / labels / title; any natural-language inference; any container or bundle wiring; cross-repo dependency parsing.

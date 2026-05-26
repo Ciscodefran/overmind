@@ -105,6 +105,52 @@ pub fn compute_canonical_manifest_bytes(manifest: &ClusterSkillBundleManifest) -
     serde_json::to_vec(manifest).expect("manifest serialization is infallible for closed shapes")
 }
 
+/// Compute the deterministic Cluster Skill Bundle hash from canonical
+/// manifest bytes plus a snapshot of referenced regular files.
+///
+/// Pre-image layout (sorted by relative path, byte-wise comparison):
+///
+/// ```text
+///   manifest_canonical_bytes
+///   "\0FILE\0"
+///   <rel_path_1_utf8> "\0" <bytes_1>
+///   "\0FILE\0"
+///   <rel_path_2_utf8> "\0" <bytes_2>
+///   ...
+/// ```
+///
+/// Mtimes, absolute paths, owner/group, and the bundle root location are
+/// never fed into the hasher — only canonical manifest bytes, relative
+/// paths, and file contents.
+pub fn compute_bundle_hash_pure(
+    manifest_bytes: &[u8],
+    files: &[ReferencedFile],
+) -> BundleHash {
+    use sha2::{Digest as _, Sha256};
+    let mut sorted: Vec<&ReferencedFile> = files.iter().collect();
+    sorted.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
+    let mut hasher = Sha256::new();
+    hasher.update(manifest_bytes);
+    for f in sorted {
+        hasher.update(b"\0FILE\0");
+        hasher.update(f.relative_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&f.bytes);
+    }
+    let digest = hasher.finalize();
+    BundleHash::from_sha256_hex(hex_lower(&digest))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +199,81 @@ mod tests {
     fn bundle_hash_renders_sha256_prefix() {
         let h = BundleHash::from_sha256_hex("a".repeat(64));
         assert_eq!(h.as_wire_str(), format!("sha256:{}", "a".repeat(64)));
+    }
+
+    fn sample_manifest() -> ClusterSkillBundleManifest {
+        ClusterSkillBundleManifest {
+            bundle_name: "cluster-skills".into(),
+            version: "0.1.0".into(),
+            contract_version: SkillContractVersion::V1,
+            entrypoints: vec![ManifestEntrypoint {
+                name: "to-issues".into(),
+                path: "skills/to-issues/SKILL.md".into(),
+            }],
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            compatible_runners: vec![CompatibleRunner::LaneUbuntu2404],
+        }
+    }
+
+    fn sample_files() -> Vec<ReferencedFile> {
+        vec![
+            ReferencedFile {
+                relative_path: "skills/to-issues/SKILL.md".into(),
+                bytes: b"# to-issues\n".to_vec(),
+            },
+            ReferencedFile {
+                relative_path: "skills/to-issues/references/example.md".into(),
+                bytes: b"example".to_vec(),
+            },
+        ]
+    }
+
+    #[test]
+    fn compute_bundle_hash_is_deterministic_across_calls() {
+        let m = sample_manifest();
+        let f = sample_files();
+        let h1 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f);
+        let h2 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f);
+        assert_eq!(h1, h2);
+        assert!(h1.as_wire_str().starts_with("sha256:"));
+        assert_eq!(h1.hex().len(), 64);
+    }
+
+    #[test]
+    fn compute_bundle_hash_is_insensitive_to_input_file_order() {
+        let m = sample_manifest();
+        let mut f1 = sample_files();
+        let mut f2 = sample_files();
+        f2.reverse();
+        let h1 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f1);
+        let h2 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f2);
+        assert_eq!(h1, h2);
+        f1.push(ReferencedFile {
+            relative_path: "skills/to-issues/extra.md".into(),
+            bytes: b"x".to_vec(),
+        });
+        let h3 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f1);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn compute_bundle_hash_diverges_when_a_file_byte_changes() {
+        let m = sample_manifest();
+        let mut f = sample_files();
+        let h1 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f);
+        f[0].bytes.push(b'!');
+        let h2 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m), &f);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn compute_bundle_hash_diverges_when_manifest_field_changes() {
+        let m1 = sample_manifest();
+        let mut m2 = sample_manifest();
+        m2.version = "0.2.0".into();
+        let f = sample_files();
+        let h1 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m1), &f);
+        let h2 = compute_bundle_hash_pure(&compute_canonical_manifest_bytes(&m2), &f);
+        assert_ne!(h1, h2);
     }
 }

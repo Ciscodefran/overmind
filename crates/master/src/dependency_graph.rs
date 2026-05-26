@@ -14,6 +14,7 @@
 //! `ReasonCode` family so the two never collide via accidental serde reuse.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 // Local copy of the `closed_enum!` macro from `dispatch.rs` line 17. We keep
 // the macro local to the module rather than promoting it cross-module —
@@ -113,10 +114,13 @@ fn extract_blocked_by_section(body: &str) -> Option<&str> {
             continue;
         }
         // The PRD says the section runs until the next top-level `## ` heading.
-        // A line starting with `#` that is NOT a heading (e.g. an issue ref
-        // `#42`) appears only inside bullets, never at column 0 outside one,
-        // so a leading `#` at column 0 is sufficient to terminate.
-        if trimmed.starts_with('#') {
+        // Tighten the sentinel so a bare ref-only line like `#42` (which is
+        // NOT a heading — it should surface as a malformed non-dash bullet)
+        // does not silently terminate the section. `"##"` with no trailing
+        // content still parses as a heading line in CommonMark; `"# "` single-
+        // hash top-level headings are non-canonical in GitHub-issue bodies and
+        // are intentionally not treated as terminators here.
+        if trimmed.starts_with("## ") || trimmed == "##" {
             end_byte = Some(line_offsets[idx]);
             break;
         }
@@ -208,9 +212,6 @@ fn parse_ref_token(token: &str) -> Result<DependencyRef, String> {
         let n = num_str
             .parse::<u64>()
             .map_err(|_| "not a same-repo issue number".to_string())?;
-        if num_str.is_empty() {
-            return Err("empty same-repo number".into());
-        }
         return Ok(DependencyRef::SameRepo { issue_number: n });
     }
     let (owner_repo, num_str) = token
@@ -231,8 +232,6 @@ fn parse_ref_token(token: &str) -> Result<DependencyRef, String> {
         issue_number: n,
     })
 }
-
-use std::collections::{HashMap, HashSet};
 
 /// Per-issue classification produced by `classify_dependency_graph`.
 ///
@@ -365,9 +364,30 @@ pub fn classify_dependency_graph(
     // is fine for the dispatcher's expected graph size (low hundreds).
     let mut out: HashMap<u64, IssueDependencyClassification> = HashMap::new();
     for &issue in &nodes {
-        // Local invalid wins first (cycle takes priority over Malformed when
-        // both apply, because cycle membership is structurally worse and
-        // operator-facing reason should reflect that).
+        // Precedence (highest → lowest):
+        //   1. SelfDependency        (most-specific operator-facing cause —
+        //                             must win even when the same issue also
+        //                             participates in a multi-node cycle via
+        //                             its non-self edges)
+        //   2. DependencyCycle       (via cycle_members from the DFS)
+        //   3. Other local_invalid   (MalformedDependencyBlock,
+        //                             DuplicateDependencyRef, …)
+        //   4. UntrustedUpstream     (transitive walk to any invalid ancestor)
+        //   5. HasBlockers / Root    (trusted shapes)
+        if matches!(
+            local_invalid.get(&issue),
+            Some((DependencyReasonCode::SelfDependency, _))
+        ) {
+            let (reason, detail) = local_invalid.get(&issue).expect("checked just above");
+            out.insert(
+                issue,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: *reason,
+                    detail: detail.clone(),
+                },
+            );
+            continue;
+        }
         if cycle_members.contains(&issue) {
             out.insert(
                 issue,
@@ -421,7 +441,12 @@ fn find_invalid_ancestor(
     edges: &HashMap<u64, Vec<u64>>,
     invalid: &HashSet<u64>,
 ) -> Option<u64> {
-    let mut stack: Vec<u64> = edges.get(&start).cloned().unwrap_or_default();
+    let mut stack: Vec<u64> = {
+        let mut v = edges.get(&start).cloned().unwrap_or_default();
+        v.sort_unstable();
+        v.reverse();
+        v
+    };
     let mut visited: HashSet<u64> = HashSet::new();
     visited.insert(start);
     // BFS-ish; stop at first invalid we find. Deterministic via sorted
@@ -673,7 +698,21 @@ mod tests {
         );
     }
 
-    use std::collections::HashMap;
+    #[test]
+    fn parse_does_not_terminate_section_on_bare_hash_ref_line() {
+        // A bare `#42` line inside the section is NOT a heading; it must
+        // surface as a malformed (non-dash) bullet, not silently terminate
+        // the section as if the rest of the block were empty.
+        let body = "## Blocked by\n\n#42\n\n## Acceptance criteria\n";
+        let r = parse_dependency_block(body);
+        assert!(matches!(
+            r,
+            DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                ..
+            }
+        ));
+    }
 
     fn root_input(issue: u64) -> (u64, DependencyBlockParseOutcome) {
         (issue, DependencyBlockParseOutcome::Root)
@@ -900,6 +939,31 @@ mod tests {
             }
             other => panic!("expected InvalidLocal{{SelfDependency}}, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn classify_self_dependency_wins_over_mixed_multi_node_cycle() {
+        // 130 has blockers [130, 131] AND 131 has blockers [130]. The self
+        // edge AND the 130<->131 cycle both apply. SelfDependency must win
+        // over DependencyCycle so the operator sees the more specific cause.
+        let out = classify(vec![
+            blockers_input(130, &[130, 131]),
+            blockers_input(131, &[130]),
+        ]);
+        match out.get(&130).unwrap() {
+            IssueDependencyClassification::InvalidLocal { reason, .. } => {
+                assert_eq!(*reason, DependencyReasonCode::SelfDependency);
+            }
+            other => panic!("expected SelfDependency, got {other:?}"),
+        }
+        // 131 was a real cycle member with no self-edge: keep DependencyCycle.
+        assert!(matches!(
+            out.get(&131),
+            Some(IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::DependencyCycle,
+                ..
+            })
+        ));
     }
 
     #[test]

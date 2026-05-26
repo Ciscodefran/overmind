@@ -11,9 +11,13 @@
 //! `ready-for-human`, `needs-triage`, `agent-*`) are NEVER mutated.
 
 use crate::dependency_label_decision::{LabelOperation, ManagedLabel};
-use crate::dependency_validation::DependencyResolutionCacheRow;
+use crate::dependency_source::IssueSource;
+use crate::dependency_validation::{
+    validate_persisted_dependency_graph, DependencyResolutionCacheRow,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use rusqlite::Connection;
 
 #[async_trait]
 pub trait LabelApplier: Send + Sync {
@@ -280,6 +284,22 @@ pub async fn apply_dependency_resolution(
         }
     }
     Ok(s)
+}
+
+/// Combined entrypoint for graph-producing issue creation flows: re-read
+/// persisted bodies via the source seam, validate via #132, then apply
+/// the resulting label + attention plan.
+pub async fn validate_and_reconcile_after_create(
+    repo: &str,
+    issues: &[u64],
+    source: &dyn IssueSource,
+    conn: &Connection,
+    label_applier: &dyn LabelApplier,
+    note_writer: &dyn AttentionNoteWriter,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<DependencyReconciliationSummary> {
+    let rows = validate_persisted_dependency_graph(repo, issues, source, conn, now).await?;
+    apply_dependency_resolution(repo, &rows, label_applier, note_writer).await
 }
 
 fn next_safe_action(reason: Option<&str>) -> &'static str {
@@ -561,5 +581,63 @@ mod tests {
         assert_eq!(s.failed, 1);
         // The note still got upserted.
         assert_eq!(notes.upsert_count_for("r", 132), 1);
+    }
+
+    use crate::dependency_source::{FakeIssueSource, IssueLifecycleState, PersistedIssue};
+
+    fn now_utc() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-05-27T13:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    fn fresh_conn() -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::state::run_migrations(&mut c).unwrap();
+        c
+    }
+
+    fn pissue(repo: &str, n: u64, body: &str, labels: &[&str], state: IssueLifecycleState) -> PersistedIssue {
+        PersistedIssue {
+            repo: repo.into(),
+            issue_number: n,
+            body: body.into(),
+            labels: labels.iter().map(|s| (*s).to_string()).collect(),
+            state,
+            state_reason: None,
+            duplicate_of: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_and_reconcile_after_create_full_chain_root_ready() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 130, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open));
+        let s = validate_and_reconcile_after_create(repo, &[130], &source, &conn, &labels, &notes, now_utc()).await.unwrap();
+        assert_eq!(s.ready, 1);
+        assert_eq!(s.attention_notes_upserted, 0);
+        // The applier was called once with the Ready label add.
+        let calls = labels.calls_for(130);
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn validate_and_reconcile_after_create_full_chain_attention_emits_note() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+        // 130 self-depends → InvalidLocal(SelfDependency).
+        source.insert_ok(pissue(repo, 130, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open));
+        let s = validate_and_reconcile_after_create(repo, &[130], &source, &conn, &labels, &notes, now_utc()).await.unwrap();
+        assert_eq!(s.attention, 1);
+        assert_eq!(s.attention_notes_upserted, 1);
+        let note = notes.note_for(repo, 130).unwrap();
+        assert!(note.contains("self_dependency"), "note: {note}");
     }
 }

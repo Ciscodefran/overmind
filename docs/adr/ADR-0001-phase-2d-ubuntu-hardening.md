@@ -227,3 +227,11 @@ criteria, the next addendum to ADR-0001 should:
 **Why split here:** keeps the DB row shape + artifact JSON shape reviewable in isolation, freezes the wire form of `cluster_skill_bundle_pins` columns and the artifact byte layout for #121's Stage Output / Workpad / PR Body Evidence wiring, and lets #119/#120 build on a stable persistence contract without re-litigating durable shape.
 
 **Out of scope for #118:** any mutation of `claim.rs`, dispatch, Workpad State, Reason Code, Dispatch Verdict, or PR Body Evidence; any GitHub or container interaction; any mutation of the `jobs` table (additive `cluster_skill_bundle_pins` only).
+
+## Phase 2e Slice 1 — Selected-Hash Read-Only Mount (Issue #119) Addendum
+
+**Disposition:** Issue #119 lands the pure mount substrate (`BundleMountSpec`, `resolve_publish_path`, `build_bundle_mount`, `apply_bundle_mount_to_host_config`, the `CONTAINER_BUNDLE_MOUNT_PATH` / `PUBLISH_PATH_PREFIX` constants). Dispatch / `lane.rs` wiring (calling `apply_bundle_mount_to_host_config` inside `build_host_config` for graph-producing jobs) lands in #120 together with the `invalid_skill_bundle` block.
+
+**Why split here:** keeps the bollard `Mount` shape and the publish-path layout reviewable in isolation, freezes the read-only-bind invariant for #122's smoke, and lets #120 build on a stable `HostConfig` projection without re-litigating mount placement.
+
+**Out of scope for #119:** any `lane.rs` mutation, any Docker API call, any filesystem I/O, any `current` pointer or repo-override behavior, any change to Workpad / Reason Code / Dispatch Verdict / PR Body Evidence.

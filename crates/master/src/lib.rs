@@ -7,6 +7,7 @@ pub mod auto_merge_dry_run;
 pub mod bootstrap;
 pub mod claim;
 pub mod cluster_skill_bundle;
+pub mod cluster_skill_bundle_mount;
 pub mod cluster_skill_bundle_pin;
 pub mod config;
 pub mod daemon;

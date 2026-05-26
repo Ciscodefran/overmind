@@ -310,16 +310,19 @@ enum Commands {
     /// applies the resulting label plan + one `## Dependency Attention` note
     /// per attention case (#133), and prints a sanitized summary. Does NOT
     /// acquire leases, start workers, or mutate Workpads (#134's preflight
-    /// invariant). Exit 0 on a clean pass (failed-count may be > 0 for
-    /// per-issue gh failures, surfaced in the summary), 2 on infra/config
-    /// failure (matches the codebase's exit-2 convention), 1 on runtime/DB
+    /// invariant). Exit 0 on a clean reconciliation pass even when the
+    /// summary reports `failed > 0` (per-issue gh failures are surfaced in
+    /// the printed `failed=` count for the operator to parse — the summary
+    /// line is the canonical signal); exit 2 on infra/config failure
+    /// (matches the codebase's exit-2 convention); exit 1 on runtime/DB
     /// infra error.
     ReconcileDependencies {
         /// GitHub repo slug, e.g. `owner/name`. Required.
         #[arg(long, value_name = "OWNER/NAME")]
         repo: String,
-        /// Prepared local repo (used to resolve the state DB path the same
-        /// way the sibling Phase-2 verbs do). Default: current directory.
+        /// Reserved for Slice-2 v2 per-repo state-db routing; currently
+        /// ignored. The handler resolves the state DB exclusively from
+        /// `--config`. Default: current directory.
         #[arg(long, value_name = "PATH", default_value = ".")]
         repo_path: std::path::PathBuf,
     },

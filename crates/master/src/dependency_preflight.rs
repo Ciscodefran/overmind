@@ -194,10 +194,13 @@ pub async fn run_dispatch_preflight(
     .with_context(|| format!("preflight: validate+reconcile for {repo}"))
 }
 
-/// Issue-event entrypoint: validates ONE issue (and its blockers, fetched
-/// transitively via `IssueSource`) and applies the resulting label +
-/// attention plan. Webhook handlers should call this from the
-/// `issues.opened` / `issues.edited` / `issues.closed` event flows.
+/// Issue-event entrypoint: validates ONE issue and applies the resulting
+/// label + attention plan. The issue's blocker refs are inspected via
+/// `IssueSource` to derive each blocker's closure state, but the blockers
+/// themselves are not transitively re-validated or cached in this call —
+/// each blocker is the subject of its own future event/sweep pass.
+/// Webhook handlers should call this from the `issues.opened` /
+/// `issues.edited` / `issues.closed` event flows.
 ///
 /// Same fail-closed semantics as `run_dispatch_preflight`: per-issue
 /// label-apply / note-write failures are tolerated; infra failures

@@ -181,7 +181,7 @@ mod tests {
             .collect();
         // Two calls total for 201 across the two passes; the second pass must
         // include the ready-for-agent add.
-        assert!(calls_201_second_pass.len() >= 2);
+        assert_eq!(calls_201_second_pass.len(), 2);
         let last_ops = &calls_201_second_pass.last().unwrap().2;
         assert!(last_ops.contains(&LabelOperation::Add(ManagedLabel::ReadyForAgent)));
     }

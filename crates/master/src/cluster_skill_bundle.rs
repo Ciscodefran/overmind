@@ -382,6 +382,34 @@ impl BundleFilesystem for FakeBundleFilesystem {
     }
 }
 
+/// Result of a successful end-to-end bundle validation. Used by #117/#118
+/// to pin the claim-time bundle hash into durable job state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedBundle {
+    pub manifest: ClusterSkillBundleManifest,
+    pub hash: BundleHash,
+}
+
+/// End-to-end validation: read referenced files, recompute the bundle hash,
+/// validate manifest contents + (optionally) hash equality. The manifest
+/// itself is provided separately so the caller can decide whether it came
+/// from `manifest.json` inside the bundle or from a trusted publish-time
+/// record; this slice does not couple to either choice.
+pub fn validate_bundle(
+    fs: &dyn BundleFilesystem,
+    manifest: &ClusterSkillBundleManifest,
+    req: &BundleValidationRequest,
+) -> Result<ValidatedBundle, BundleValidationFailure> {
+    let files = read_bundle_files(fs)?;
+    let manifest_bytes = compute_canonical_manifest_bytes(manifest);
+    let hash = compute_bundle_hash_pure(&manifest_bytes, &files);
+    validate_manifest_and_hash(manifest, &hash, req)?;
+    Ok(ValidatedBundle {
+        manifest: manifest.clone(),
+        hash,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +661,28 @@ mod tests {
         let files = read_bundle_files(&fs).expect("read");
         assert!(files.iter().all(|f| !f.relative_path.contains(".cache/")));
         assert!(files.iter().all(|f| !f.relative_path.contains("__pycache__")));
+    }
+
+    #[test]
+    fn validate_bundle_succeeds_on_well_formed_graph_bundle() {
+        let m = sample_manifest();
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&m)
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n");
+        let validated = validate_bundle(&fs, &m, &validation_request_for_graph_work())
+            .expect("validate");
+        assert_eq!(validated.manifest, m);
+        assert!(validated.hash.as_wire_str().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn validate_bundle_fails_on_symlink() {
+        let m = sample_manifest();
+        let fs = FakeBundleFilesystem::new()
+            .with_manifest(&m)
+            .with_file("skills/to-issues/SKILL.md", b"# to-issues\n")
+            .with_symlink("skills/to-issues/evil.md");
+        let err = validate_bundle(&fs, &m, &validation_request_for_graph_work()).unwrap_err();
+        assert!(matches!(err, BundleValidationFailure::ContainsSymlink(_)));
     }
 }

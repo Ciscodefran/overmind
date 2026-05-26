@@ -203,3 +203,11 @@ criteria, the next addendum to ADR-0001 should:
    `Disposition: promote-to-phase-4`.
 3. Reference the Phase 4 implementation issue created for the
    warm-pool feature.
+
+## Phase 2e Slice 1 — Cluster Skill Bundle (Issue #116) Addendum
+
+**Disposition:** Issue #116 lands the pure Cluster Skill Bundle core only (manifest closed shape, canonical bytes, deterministic SHA-256 bundle hash, symlink/path-escape rejection, typed `BundleValidationFailure`). Dispatch wiring (`invalid_skill_bundle`), claim-time pin, container mount, attestation in Stage Output / Workpad / PR Body Evidence, and the end-to-end smoke land in #117..#122.
+
+**Why split here:** keeps the hash contract reviewable in isolation, lets #117 build the persisted-issue-body preflight on top of a frozen `OutputFamily::IssueDependencyGraphV1` wire string, and lets #118+ rely on a stable `BundleHash` wire form (`sha256:<hex64>`) without re-litigating canonical-bytes design.
+
+**Out of scope for #116:** any change to the dispatcher, Workpad State, Reason Code, Dispatch Verdict, or PR Body Evidence; any I/O outside the bundle filesystem trait seam; any cross-repo / repo-override behavior.

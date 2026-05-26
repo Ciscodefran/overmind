@@ -678,7 +678,12 @@ mod tests {
         // For each DependencyReasonCode that can land in an attention decision,
         // build a minimal input that yields it.
         use DependencyReasonCode::*;
-        let cases: &[(DependencyReasonCode, IssueDependencyClassification, Vec<(DependencyRef, BlockerClosureState)>)] = &[
+        type AttentionCase = (
+            DependencyReasonCode,
+            IssueDependencyClassification,
+            Vec<(DependencyRef, BlockerClosureState)>,
+        );
+        let cases: &[AttentionCase] = &[
             (
                 MalformedDependencyBlock,
                 IssueDependencyClassification::InvalidLocal {

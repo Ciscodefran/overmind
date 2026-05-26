@@ -63,4 +63,35 @@ mod tests {
         // Smoke that the fixtures + module imports build cleanly.
         let _ = now_utc();
     }
+
+    use crate::dependency_label_decision::{LabelOperation, ManagedLabel};
+    use crate::dependency_preflight::{run_dispatch_preflight, FakeOpenAfkSliceLister};
+    use crate::dependency_reconciliation::{FakeAttentionNoteWriter, FakeLabelApplier};
+    use crate::dependency_source::{FakeIssueSource, IssueLifecycleState};
+
+    #[tokio::test]
+    async fn acceptance_root_afk_slice_becomes_ready_for_agent() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        source.insert_ok(issue(repo, 200, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        lister.seed(repo, vec![200]);
+
+        let summary = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.ready, 1);
+        assert_eq!(summary.blocked, 0);
+        assert_eq!(summary.attention, 0);
+        assert_eq!(summary.attention_notes_upserted, 0);
+
+        let calls = labels.calls_for(200);
+        assert_eq!(calls.len(), 1, "exactly one label apply");
+        assert!(calls[0].1.contains(&LabelOperation::Add(ManagedLabel::ReadyForAgent)));
+    }
 }

@@ -13,6 +13,8 @@
 //! from PRD #114; the enum stays SEPARATE from the stage / dispatch
 //! `ReasonCode` family so the two never collide via accidental serde reuse.
 
+use serde::{Deserialize, Serialize};
+
 // Local copy of the `closed_enum!` macro from `dispatch.rs` line 17. We keep
 // the macro local to the module rather than promoting it cross-module —
 // #131+ can refactor toward a shared helper once a second user lands.
@@ -45,6 +47,35 @@ closed_enum!(DependencyReasonCode {
     NotAfkSlice                  => "not_afk_slice",
 });
 
+/// A parsed dependency edge target.
+///
+/// Same-repo refs (`- #123`) become `SameRepo`. Cross-repo refs
+/// (`- owner/repo#123`) become `CrossRepo`. The parser does NOT consult
+/// GitHub authorization or close-state — readability and not-planned
+/// classification land in #132 / #131 once the persisted source seam exists.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DependencyRef {
+    SameRepo { issue_number: u64 },
+    CrossRepo { owner: String, repo: String, issue_number: u64 },
+}
+
+/// Result of parsing a single persisted GitHub issue body for its
+/// `## Blocked by` section.
+///
+/// `Root` is the happy path for new graph roots — the section is absent.
+/// `Blockers` requires the section to be present AND contain at least one
+/// strict ref-only bullet. `Malformed` carries one of the four parser-layer
+/// reason codes (`MalformedDependencyBlock`, `DuplicateDependencyRef`,
+/// `SelfDependency`, plus the special-case empty-section variant which uses
+/// `MalformedDependencyBlock`) and a short operator-facing detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyBlockParseOutcome {
+    Root,
+    Blockers { refs: Vec<DependencyRef> },
+    Malformed { reason: DependencyReasonCode, detail: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +100,37 @@ mod tests {
             assert_eq!(DependencyReasonCode::parse(wire), Some(*code));
         }
         assert_eq!(DependencyReasonCode::parse("nope"), None);
+    }
+
+    #[test]
+    fn dependency_ref_serde_round_trips_same_repo_and_cross_repo() {
+        let same = DependencyRef::SameRepo { issue_number: 130 };
+        let cross = DependencyRef::CrossRepo {
+            owner: "Ciscodefran".into(),
+            repo: "overmind".into(),
+            issue_number: 7,
+        };
+        let same_json = serde_json::to_string(&same).unwrap();
+        let cross_json = serde_json::to_string(&cross).unwrap();
+        assert_eq!(serde_json::from_str::<DependencyRef>(&same_json).unwrap(), same);
+        assert_eq!(serde_json::from_str::<DependencyRef>(&cross_json).unwrap(), cross);
+    }
+
+    #[test]
+    fn dependency_block_parse_outcome_root_blockers_malformed_compile_and_clone() {
+        // Pure type-shape test: every variant constructable + Clone + PartialEq.
+        let outcomes = [
+            DependencyBlockParseOutcome::Root,
+            DependencyBlockParseOutcome::Blockers {
+                refs: vec![DependencyRef::SameRepo { issue_number: 42 }],
+            },
+            DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: "checklist bullet rejected".into(),
+            },
+        ];
+        for o in &outcomes {
+            assert_eq!(o.clone(), *o);
+        }
     }
 }

@@ -76,6 +76,125 @@ pub enum DependencyBlockParseOutcome {
     Malformed { reason: DependencyReasonCode, detail: String },
 }
 
+const BLOCKED_BY_HEADING: &str = "## Blocked by";
+
+/// Parse the persisted GitHub issue body and return the dependency-block
+/// outcome for a single issue.
+///
+/// Strict grammar (PRD #114):
+/// * Missing top-level `## Blocked by` section ⇒ `Root`.
+/// * Present section with no bullets ⇒ `Malformed` (`MalformedDependencyBlock`).
+/// * Bullets must be ref-only: `- #123` or `- owner/repo#123`.
+/// * Checklist bullets (`- [ ]`), prose, URLs, comma-separated refs, refs
+///   with explanatory text, duplicate refs, and self-references are all
+///   `Malformed` (the parser does not yet know its own issue number; the
+///   self-dependency check runs in `classify_dependency_graph`).
+pub fn parse_dependency_block(body: &str) -> DependencyBlockParseOutcome {
+    let Some(section) = extract_blocked_by_section(body) else {
+        return DependencyBlockParseOutcome::Root;
+    };
+    parse_section_bullets(section)
+}
+
+fn extract_blocked_by_section(body: &str) -> Option<&str> {
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte: Option<usize> = None;
+
+    let line_offsets: Vec<usize> = std::iter::once(0)
+        .chain(body.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+
+    for (idx, raw) in body.lines().enumerate() {
+        let trimmed = raw.trim_end_matches([' ', '\t']);
+        if start_byte.is_none() {
+            if trimmed.trim_start() == BLOCKED_BY_HEADING {
+                start_byte = Some(line_offsets.get(idx + 1).copied().unwrap_or(body.len()));
+            }
+            continue;
+        }
+        // The PRD says the section runs until the next top-level `## ` heading.
+        // A line starting with `#` that is NOT a heading (e.g. an issue ref
+        // `#42`) appears only inside bullets, never at column 0 outside one,
+        // so a leading `#` at column 0 is sufficient to terminate.
+        if trimmed.starts_with('#') {
+            end_byte = Some(line_offsets[idx]);
+            break;
+        }
+    }
+
+    let start = start_byte?;
+    let end = end_byte.unwrap_or(body.len());
+    Some(&body[start..end])
+}
+
+fn parse_section_bullets(section: &str) -> DependencyBlockParseOutcome {
+    // Placeholder until Task 4 lands the strict bullet rules.
+    // Task 4's tests will replace this with the real implementation.
+    let mut refs: Vec<DependencyRef> = Vec::new();
+    for raw in section.lines() {
+        let line = raw.trim_end_matches([' ', '\t']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- ") else {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("non-dash bullet: {raw:?}"),
+            };
+        };
+        // Same-repo `#N`
+        if let Some(num_str) = rest.strip_prefix('#') {
+            match num_str.parse::<u64>() {
+                Ok(n) => refs.push(DependencyRef::SameRepo { issue_number: n }),
+                Err(_) => {
+                    return DependencyBlockParseOutcome::Malformed {
+                        reason: DependencyReasonCode::MalformedDependencyBlock,
+                        detail: format!("not a same-repo issue number: {raw:?}"),
+                    };
+                }
+            }
+            continue;
+        }
+        // Cross-repo `owner/repo#N`
+        let Some((owner_repo, num_str)) = rest.split_once('#') else {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("bullet missing `#`: {raw:?}"),
+            };
+        };
+        let Some((owner, repo)) = owner_repo.split_once('/') else {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("cross-repo bullet missing `/`: {raw:?}"),
+            };
+        };
+        let Ok(n) = num_str.parse::<u64>() else {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("cross-repo bullet has non-numeric issue: {raw:?}"),
+            };
+        };
+        if owner.is_empty() || repo.is_empty() {
+            return DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                detail: format!("cross-repo owner or repo empty: {raw:?}"),
+            };
+        }
+        refs.push(DependencyRef::CrossRepo {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            issue_number: n,
+        });
+    }
+    if refs.is_empty() {
+        return DependencyBlockParseOutcome::Malformed {
+            reason: DependencyReasonCode::MalformedDependencyBlock,
+            detail: "blocked-by section present but empty".into(),
+        };
+    }
+    DependencyBlockParseOutcome::Blockers { refs }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +251,85 @@ mod tests {
         for o in &outcomes {
             assert_eq!(o.clone(), *o);
         }
+    }
+
+    #[test]
+    fn parse_returns_root_when_blocked_by_section_absent() {
+        let body = "## Parent\n\n#114\n\n## What to build\n\nFoo.\n";
+        assert_eq!(parse_dependency_block(body), DependencyBlockParseOutcome::Root);
+    }
+
+    #[test]
+    fn parse_returns_root_for_empty_body() {
+        assert_eq!(parse_dependency_block(""), DependencyBlockParseOutcome::Root);
+    }
+
+    #[test]
+    fn parse_returns_blockers_for_single_same_repo_ref() {
+        let body = "## Blocked by\n\n- #42\n";
+        assert_eq!(
+            parse_dependency_block(body),
+            DependencyBlockParseOutcome::Blockers {
+                refs: vec![DependencyRef::SameRepo { issue_number: 42 }],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_returns_blockers_for_cross_repo_ref() {
+        let body = "## Blocked by\n\n- Ciscodefran/overmind#7\n";
+        assert_eq!(
+            parse_dependency_block(body),
+            DependencyBlockParseOutcome::Blockers {
+                refs: vec![DependencyRef::CrossRepo {
+                    owner: "Ciscodefran".into(),
+                    repo: "overmind".into(),
+                    issue_number: 7,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_returns_blockers_for_mixed_chain_of_refs() {
+        let body = "## Parent\n\n#114\n\n## Blocked by\n\n- #42\n- Ciscodefran/overmind#7\n- #99\n";
+        assert_eq!(
+            parse_dependency_block(body),
+            DependencyBlockParseOutcome::Blockers {
+                refs: vec![
+                    DependencyRef::SameRepo { issue_number: 42 },
+                    DependencyRef::CrossRepo {
+                        owner: "Ciscodefran".into(),
+                        repo: "overmind".into(),
+                        issue_number: 7,
+                    },
+                    DependencyRef::SameRepo { issue_number: 99 },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_stops_at_next_top_level_heading() {
+        let body = "## Blocked by\n\n- #42\n\n## Acceptance criteria\n\n- [ ] foo\n";
+        assert_eq!(
+            parse_dependency_block(body),
+            DependencyBlockParseOutcome::Blockers {
+                refs: vec![DependencyRef::SameRepo { issue_number: 42 }],
+            }
+        );
+    }
+
+    #[test]
+    fn parse_treats_empty_blocked_by_section_as_malformed() {
+        let body = "## Blocked by\n\n## Acceptance criteria\n";
+        let r = parse_dependency_block(body);
+        assert!(matches!(
+            r,
+            DependencyBlockParseOutcome::Malformed {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                ..
+            }
+        ));
     }
 }

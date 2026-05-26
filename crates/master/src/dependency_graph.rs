@@ -223,6 +223,9 @@ fn parse_ref_token(token: &str) -> Result<DependencyRef, String> {
     if owner.is_empty() || repo.is_empty() {
         return Err("cross-repo owner or repo empty".into());
     }
+    if repo.contains('/') {
+        return Err("cross-repo bullet has multiple `/` in owner/repo".into());
+    }
     let n = num_str
         .parse::<u64>()
         .map_err(|_| "cross-repo bullet has non-numeric issue".to_string())?;
@@ -449,8 +452,9 @@ fn find_invalid_ancestor(
     };
     let mut visited: HashSet<u64> = HashSet::new();
     visited.insert(start);
-    // BFS-ish; stop at first invalid we find. Deterministic via sorted
-    // pop order: we sort children before pushing.
+    // Iterative DFS via Vec stack; stop at first invalid we find.
+    // Deterministic across runs: at every level we sort children before
+    // reversing-and-pushing so Vec::pop yields ascending issue numbers.
     let mut sorted_children: Vec<u64>;
     while let Some(node) = stack.pop() {
         if !visited.insert(node) {
@@ -694,6 +698,17 @@ mod tests {
     fn parse_rejects_indented_bullet() {
         assert_malformed(
             "## Blocked by\n\n  - #42\n",
+            DependencyReasonCode::MalformedDependencyBlock,
+        );
+    }
+
+    #[test]
+    fn parse_rejects_cross_repo_ref_with_multiple_slashes() {
+        // GitHub repo names cannot contain `/`; a bullet like
+        // `- a/b/c#5` is malformed rather than being silently
+        // accepted as owner=`a`, repo=`b/c`.
+        assert_malformed(
+            "## Blocked by\n\n- a/b/c#5\n",
             DependencyReasonCode::MalformedDependencyBlock,
         );
     }

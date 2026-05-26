@@ -185,4 +185,46 @@ mod tests {
         let last_ops = &calls_201_second_pass.last().unwrap().2;
         assert!(last_ops.contains(&LabelOperation::Add(ManagedLabel::ReadyForAgent)));
     }
+
+    #[tokio::test]
+    async fn acceptance_dependency_cycle_becomes_dependency_attention() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        // 200 <-> 201 cycle.
+        source.insert_ok(issue(
+            repo,
+            200,
+            "## Blocked by\n\n- #201\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        source.insert_ok(issue(
+            repo,
+            201,
+            "## Blocked by\n\n- #200\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        lister.seed(repo, vec![200, 201]);
+
+        let summary = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.attention, 2, "both cycle members are attention");
+        assert_eq!(summary.attention_notes_upserted, 2);
+        // Each issue gets ONE attention note in this single pass.
+        assert_eq!(notes.upsert_count_for(repo, 200), 1);
+        assert_eq!(notes.upsert_count_for(repo, 201), 1);
+        let note = notes.note_for(repo, 200).unwrap();
+        assert!(note.starts_with("## Dependency Attention\n"));
+        assert!(note.contains("dependency_cycle"));
+    }
 }

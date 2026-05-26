@@ -64,6 +64,32 @@ pub fn build_bundle_mount(spec: &BundleMountSpec) -> Mount {
     }
 }
 
+/// Additively apply the bundle mount to a `HostConfig`.
+///
+/// `None` (ordinary implementation job) returns the `host_config` argument
+/// byte-unchanged — preserving the pre-#119 contract (#99/#119 D-rule
+/// "ordinary jobs unaffected").
+///
+/// `Some(spec)` appends exactly one read-only bind mount of the selected
+/// hash directory at `CONTAINER_BUNDLE_MOUNT_PATH`. Existing mounts on
+/// the `HostConfig` (e.g. tmpfs from #99, or any future mount) are
+/// preserved untouched; the bundle mount is appended at the end of the
+/// `mounts` vector for deterministic ordering.
+pub fn apply_bundle_mount_to_host_config(
+    mut host_config: HostConfig,
+    spec: Option<&BundleMountSpec>,
+) -> HostConfig {
+    let Some(spec) = spec else {
+        return host_config;
+    };
+    let mount = build_bundle_mount(spec);
+    match host_config.mounts.as_mut() {
+        Some(existing) => existing.push(mount),
+        None => host_config.mounts = Some(vec![mount]),
+    }
+    host_config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +169,70 @@ mod tests {
         let m = build_bundle_mount(&s);
         let src = m.source.expect("source");
         assert_eq!(src, format!("/mnt/share/skill-bundles/sha256/{}", "d".repeat(64)));
+    }
+
+    #[test]
+    fn apply_bundle_mount_none_leaves_host_config_byte_unchanged() {
+        let original = HostConfig {
+            auto_remove: Some(true),
+            ..Default::default()
+        };
+        let after = apply_bundle_mount_to_host_config(original.clone(), None);
+        assert_eq!(after, original, "ordinary jobs must receive a byte-identical HostConfig");
+    }
+
+    #[test]
+    fn apply_bundle_mount_some_appends_exactly_one_mount() {
+        let s = sample_spec();
+        let original = HostConfig::default();
+        let after = apply_bundle_mount_to_host_config(original, Some(&s));
+        let mounts = after.mounts.expect("mounts set");
+        assert_eq!(mounts.len(), 1);
+        let only = &mounts[0];
+        assert_eq!(only.target.as_deref(), Some("/overmind/skill-bundle"));
+        assert_eq!(only.read_only, Some(true));
+    }
+
+    #[test]
+    fn apply_bundle_mount_preserves_existing_mounts() {
+        let preexisting = Mount {
+            target: Some("/var/run/docker.sock".into()),
+            source: Some("/var/run/docker.sock".into()),
+            typ: Some(MountTypeEnum::BIND),
+            read_only: Some(false),
+            ..Default::default()
+        };
+        let original = HostConfig {
+            mounts: Some(vec![preexisting.clone()]),
+            ..Default::default()
+        };
+        let s = sample_spec();
+        let after = apply_bundle_mount_to_host_config(original, Some(&s));
+        let mounts = after.mounts.expect("mounts set");
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0], preexisting);
+        assert_eq!(mounts[1].target.as_deref(), Some("/overmind/skill-bundle"));
+    }
+
+    #[test]
+    fn apply_bundle_mount_some_does_not_mount_shared_root() {
+        let s = sample_spec();
+        let after = apply_bundle_mount_to_host_config(HostConfig::default(), Some(&s));
+        let mounts = after.mounts.expect("mounts set");
+        for m in &mounts {
+            let src = m.source.as_deref().unwrap_or("");
+            assert!(
+                !src.ends_with("/skill-bundles") && !src.ends_with("/skill-bundles/"),
+                "agent must never see the whole shared skill store; mount source: {src:?}"
+            );
+            assert!(
+                !src.contains("/repo-skills/") && !src.contains("/overrides/"),
+                "agent must never see repo-owned overrides or repo/global merges; mount source: {src:?}"
+            );
+            assert!(
+                !src.ends_with("/current") && !src.contains("/current/"),
+                "agent must never see the master-only `current` pointer; mount source: {src:?}"
+            );
+        }
     }
 }

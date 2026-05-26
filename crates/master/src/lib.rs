@@ -13,6 +13,7 @@ pub mod cluster_skill_bundle_pin;
 pub mod config;
 pub mod daemon;
 pub mod dependency_graph;
+pub mod dependency_label_decision;
 pub mod disk_build_cache_cleanup;
 pub mod disk_pressure_guard;
 pub mod dispatch;

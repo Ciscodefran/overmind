@@ -62,6 +62,49 @@ pub enum CompatibleRunner {
     LaneUbuntu2404,
 }
 
+/// Cluster Skill Bundle content hash, rendered as `sha256:<hex64>`.
+///
+/// The wire form is the canonical evidence string carried in Stage Output,
+/// Workpad, PR Body Evidence, and the durable job row (in later slices).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BundleHash(String);
+
+impl BundleHash {
+    pub fn from_sha256_hex(hex: impl Into<String>) -> Self {
+        let s = hex.into();
+        debug_assert_eq!(s.len(), 64, "sha256 hex must be 64 chars");
+        Self(format!("sha256:{}", s))
+    }
+
+    pub fn as_wire_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn hex(&self) -> &str {
+        self.0
+            .strip_prefix("sha256:")
+            .expect("BundleHash always starts with sha256:")
+    }
+}
+
+/// Bundle-relative regular file fed into the hasher.
+///
+/// `relative_path` is `/`-separated, no leading slash, no `..` components,
+/// no symlinks (caller responsibility — `read_bundle_files` enforces this).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencedFile {
+    pub relative_path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Render the manifest into deterministic JSON bytes used as the first
+/// pre-image segment of the bundle hash. Struct-derived serde keeps the
+/// field order stable; we serialize without whitespace and trailing newline
+/// for byte-identical output across hosts.
+pub fn compute_canonical_manifest_bytes(manifest: &ClusterSkillBundleManifest) -> Vec<u8> {
+    serde_json::to_vec(manifest).expect("manifest serialization is infallible for closed shapes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +128,30 @@ mod tests {
         assert!(json.contains("\"v1\""));
         assert!(json.contains("\"issue_dependency_graph.v1\""));
         assert!(json.contains("\"lane_ubuntu_24_04\""));
+    }
+
+    #[test]
+    fn canonical_manifest_bytes_are_deterministic() {
+        let m = ClusterSkillBundleManifest {
+            bundle_name: "b".into(),
+            version: "0.1.0".into(),
+            contract_version: SkillContractVersion::V1,
+            entrypoints: vec![ManifestEntrypoint {
+                name: "to-issues".into(),
+                path: "skills/to-issues/SKILL.md".into(),
+            }],
+            required_output_families: vec![OutputFamily::IssueDependencyGraphV1],
+            compatible_runners: vec![CompatibleRunner::LaneUbuntu2404],
+        };
+        let a = compute_canonical_manifest_bytes(&m);
+        let b = compute_canonical_manifest_bytes(&m);
+        assert_eq!(a, b);
+        assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn bundle_hash_renders_sha256_prefix() {
+        let h = BundleHash::from_sha256_hex("a".repeat(64));
+        assert_eq!(h.as_wire_str(), format!("sha256:{}", "a".repeat(64)));
     }
 }

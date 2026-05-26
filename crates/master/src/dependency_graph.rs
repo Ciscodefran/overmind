@@ -232,6 +232,220 @@ fn parse_ref_token(token: &str) -> Result<DependencyRef, String> {
     })
 }
 
+use std::collections::{HashMap, HashSet};
+
+/// Per-issue classification produced by `classify_dependency_graph`.
+///
+/// `Root` and `HasBlockers` are the trusted shapes; `InvalidLocal` and
+/// `UntrustedUpstream` are the failure shapes the master will surface via
+/// the `dependency-attention` label + sanitized note in later slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueDependencyClassification {
+    Root,
+    HasBlockers { blockers: Vec<DependencyRef> },
+    InvalidLocal { reason: DependencyReasonCode, detail: String },
+    UntrustedUpstream { offending_upstream: u64 },
+}
+
+/// Build the in-memory same-repo dependency graph from a map of per-issue
+/// parse outcomes, then classify every node.
+///
+/// Cross-repo refs ARE preserved in `HasBlockers` outputs but are not
+/// connected as graph nodes — they cannot create a same-repo cycle, and
+/// their readability is #132's concern. Missing same-repo refs (refs that
+/// point to issues NOT in the input map) are NOT flagged here; #132 owns
+/// the persisted-issue presence check via its GitHub source seam.
+pub fn classify_dependency_graph(
+    inputs: HashMap<u64, DependencyBlockParseOutcome>,
+) -> HashMap<u64, IssueDependencyClassification> {
+    // Pre-compute the same-repo edge set per node + record local-invalid nodes.
+    let mut same_repo_blockers: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut full_blockers: HashMap<u64, Vec<DependencyRef>> = HashMap::new();
+    let mut local_invalid: HashMap<u64, (DependencyReasonCode, String)> = HashMap::new();
+
+    for (&issue, outcome) in &inputs {
+        match outcome {
+            DependencyBlockParseOutcome::Root => {
+                // No edges.
+            }
+            DependencyBlockParseOutcome::Blockers { refs } => {
+                full_blockers.insert(issue, refs.clone());
+                let mut sr: Vec<u64> = refs
+                    .iter()
+                    .filter_map(|r| match r {
+                        DependencyRef::SameRepo { issue_number } => Some(*issue_number),
+                        DependencyRef::CrossRepo { .. } => None,
+                    })
+                    .collect();
+                // Detect self-dependency before any DFS — cheaper + cleaner detail.
+                if sr.contains(&issue) {
+                    local_invalid.insert(
+                        issue,
+                        (
+                            DependencyReasonCode::SelfDependency,
+                            format!("issue #{issue} depends on itself"),
+                        ),
+                    );
+                    sr.retain(|n| *n != issue); // do not also count it as cycle
+                }
+                same_repo_blockers.insert(issue, sr);
+            }
+            DependencyBlockParseOutcome::Malformed { reason, detail } => {
+                local_invalid.insert(issue, (*reason, detail.clone()));
+            }
+        }
+    }
+
+    // DFS-based cycle detection over same_repo_blockers. Three colors: WHITE
+    // (unvisited), GRAY (in current path), BLACK (fully processed). When we
+    // encounter a GRAY node we are on a cycle; mark every GRAY ancestor back
+    // to (and including) the re-encountered node as cycle members.
+    let mut color: HashMap<u64, u8> = HashMap::new(); // 0 = white default
+    let mut cycle_members: HashSet<u64> = HashSet::new();
+
+    fn dfs(
+        node: u64,
+        edges: &HashMap<u64, Vec<u64>>,
+        color: &mut HashMap<u64, u8>,
+        path: &mut Vec<u64>,
+        cycle_members: &mut HashSet<u64>,
+    ) {
+        color.insert(node, 1); // GRAY
+        path.push(node);
+        if let Some(succs) = edges.get(&node) {
+            for &next in succs {
+                match color.get(&next).copied().unwrap_or(0) {
+                    0 => {
+                        // WHITE — only descend if `next` is itself a graph node.
+                        // If `next` is not in the edge map AND not in the input
+                        // at all, we still try (it has no out-edges so DFS just
+                        // marks BLACK and returns).
+                        dfs(next, edges, color, path, cycle_members);
+                    }
+                    1 => {
+                        // GRAY — cycle. Mark every node on the path from `next`
+                        // through the current end as a cycle member.
+                        if let Some(start) = path.iter().position(|n| *n == next) {
+                            for &m in &path[start..] {
+                                cycle_members.insert(m);
+                            }
+                        }
+                    }
+                    _ => {
+                        // BLACK — already processed, no cycle through here.
+                    }
+                }
+            }
+        }
+        color.insert(node, 2); // BLACK
+        path.pop();
+    }
+
+    // Run DFS from every node so disconnected components are covered.
+    let mut nodes: Vec<u64> = inputs.keys().copied().collect();
+    nodes.sort();
+    for n in &nodes {
+        if color.get(n).copied().unwrap_or(0) == 0 {
+            let mut path: Vec<u64> = Vec::new();
+            dfs(*n, &same_repo_blockers, &mut color, &mut path, &mut cycle_members);
+        }
+    }
+
+    // Compute the "invalid set" = local_invalid keys ∪ cycle_members.
+    // (Self-dependencies were promoted to local_invalid already, but were
+    // ALSO removed from same_repo_blockers so the DFS does not count the
+    // self-edge as a 1-cycle.)
+    let mut invalid: HashSet<u64> = HashSet::new();
+    invalid.extend(local_invalid.keys().copied());
+    invalid.extend(cycle_members.iter().copied());
+
+    // For each node, walk same_repo_blockers transitively to find any
+    // invalid ancestor. The first found wins (deterministic via sorted
+    // candidate set + min issue number tiebreaker). This is O(N*E) which
+    // is fine for the dispatcher's expected graph size (low hundreds).
+    let mut out: HashMap<u64, IssueDependencyClassification> = HashMap::new();
+    for &issue in &nodes {
+        // Local invalid wins first (cycle takes priority over Malformed when
+        // both apply, because cycle membership is structurally worse and
+        // operator-facing reason should reflect that).
+        if cycle_members.contains(&issue) {
+            out.insert(
+                issue,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: DependencyReasonCode::DependencyCycle,
+                    detail: format!("issue #{issue} is a member of a dependency cycle"),
+                },
+            );
+            continue;
+        }
+        if let Some((reason, detail)) = local_invalid.get(&issue) {
+            out.insert(
+                issue,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: *reason,
+                    detail: detail.clone(),
+                },
+            );
+            continue;
+        }
+        // Walk transitive same-repo ancestors for any invalid node.
+        if let Some(offending) = find_invalid_ancestor(issue, &same_repo_blockers, &invalid) {
+            out.insert(
+                issue,
+                IssueDependencyClassification::UntrustedUpstream {
+                    offending_upstream: offending,
+                },
+            );
+            continue;
+        }
+        // Trusted shape.
+        match full_blockers.get(&issue) {
+            Some(refs) => {
+                out.insert(
+                    issue,
+                    IssueDependencyClassification::HasBlockers {
+                        blockers: refs.clone(),
+                    },
+                );
+            }
+            None => {
+                out.insert(issue, IssueDependencyClassification::Root);
+            }
+        }
+    }
+    out
+}
+
+fn find_invalid_ancestor(
+    start: u64,
+    edges: &HashMap<u64, Vec<u64>>,
+    invalid: &HashSet<u64>,
+) -> Option<u64> {
+    let mut stack: Vec<u64> = edges.get(&start).cloned().unwrap_or_default();
+    let mut visited: HashSet<u64> = HashSet::new();
+    visited.insert(start);
+    // BFS-ish; stop at first invalid we find. Deterministic via sorted
+    // pop order: we sort children before pushing.
+    let mut sorted_children: Vec<u64>;
+    while let Some(node) = stack.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        if invalid.contains(&node) {
+            return Some(node);
+        }
+        sorted_children = edges.get(&node).cloned().unwrap_or_default();
+        sorted_children.sort_unstable();
+        sorted_children.reverse(); // pop order = ascending after reverse + Vec::pop
+        for c in sorted_children {
+            if !visited.contains(&c) {
+                stack.push(c);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,5 +671,219 @@ mod tests {
             "## Blocked by\n\n  - #42\n",
             DependencyReasonCode::MalformedDependencyBlock,
         );
+    }
+
+    use std::collections::HashMap;
+
+    fn root_input(issue: u64) -> (u64, DependencyBlockParseOutcome) {
+        (issue, DependencyBlockParseOutcome::Root)
+    }
+
+    fn blockers_input(issue: u64, blockers: &[u64]) -> (u64, DependencyBlockParseOutcome) {
+        (
+            issue,
+            DependencyBlockParseOutcome::Blockers {
+                refs: blockers
+                    .iter()
+                    .map(|n| DependencyRef::SameRepo { issue_number: *n })
+                    .collect(),
+            },
+        )
+    }
+
+    fn malformed_input(issue: u64, reason: DependencyReasonCode) -> (u64, DependencyBlockParseOutcome) {
+        (
+            issue,
+            DependencyBlockParseOutcome::Malformed {
+                reason,
+                detail: "test".into(),
+            },
+        )
+    }
+
+    fn classify(input: Vec<(u64, DependencyBlockParseOutcome)>)
+        -> HashMap<u64, IssueDependencyClassification>
+    {
+        classify_dependency_graph(input.into_iter().collect())
+    }
+
+    #[test]
+    fn classify_single_root_returns_root() {
+        let out = classify(vec![root_input(130)]);
+        assert_eq!(out.get(&130), Some(&IssueDependencyClassification::Root));
+    }
+
+    #[test]
+    fn classify_chain_root_then_downstream() {
+        // 130 root; 131 depends on 130
+        let out = classify(vec![root_input(130), blockers_input(131, &[130])]);
+        assert_eq!(out.get(&130), Some(&IssueDependencyClassification::Root));
+        assert_eq!(
+            out.get(&131),
+            Some(&IssueDependencyClassification::HasBlockers {
+                blockers: vec![DependencyRef::SameRepo { issue_number: 130 }],
+            })
+        );
+    }
+
+    #[test]
+    fn classify_fan_in_two_upstreams_one_downstream() {
+        // 130, 131 roots; 132 depends on both
+        let out = classify(vec![
+            root_input(130),
+            root_input(131),
+            blockers_input(132, &[130, 131]),
+        ]);
+        assert_eq!(out.get(&130), Some(&IssueDependencyClassification::Root));
+        assert_eq!(out.get(&131), Some(&IssueDependencyClassification::Root));
+        match out.get(&132).unwrap() {
+            IssueDependencyClassification::HasBlockers { blockers } => {
+                assert_eq!(blockers.len(), 2);
+            }
+            other => panic!("expected HasBlockers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_fan_out_one_root_two_downstreams() {
+        let out = classify(vec![
+            root_input(130),
+            blockers_input(131, &[130]),
+            blockers_input(132, &[130]),
+        ]);
+        assert_eq!(out.get(&130), Some(&IssueDependencyClassification::Root));
+        assert!(matches!(out.get(&131), Some(IssueDependencyClassification::HasBlockers { .. })));
+        assert!(matches!(out.get(&132), Some(IssueDependencyClassification::HasBlockers { .. })));
+    }
+
+    #[test]
+    fn classify_self_dependency_is_invalid_local() {
+        // 130 depends on itself
+        let out = classify(vec![blockers_input(130, &[130])]);
+        assert_eq!(
+            out.get(&130),
+            Some(&IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::SelfDependency,
+                detail: "issue #130 depends on itself".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn classify_two_node_cycle_is_dependency_cycle_for_both() {
+        // 130 <-> 131
+        let out = classify(vec![
+            blockers_input(130, &[131]),
+            blockers_input(131, &[130]),
+        ]);
+        for n in [130, 131] {
+            assert!(
+                matches!(
+                    out.get(&n),
+                    Some(IssueDependencyClassification::InvalidLocal {
+                        reason: DependencyReasonCode::DependencyCycle,
+                        ..
+                    })
+                ),
+                "issue {n} should be DependencyCycle, got {:?}",
+                out.get(&n)
+            );
+        }
+    }
+
+    #[test]
+    fn classify_three_node_cycle_is_dependency_cycle_for_all() {
+        // 130 -> 131 -> 132 -> 130
+        let out = classify(vec![
+            blockers_input(130, &[131]),
+            blockers_input(131, &[132]),
+            blockers_input(132, &[130]),
+        ]);
+        for n in [130, 131, 132] {
+            assert!(matches!(
+                out.get(&n),
+                Some(IssueDependencyClassification::InvalidLocal {
+                    reason: DependencyReasonCode::DependencyCycle,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn classify_downstream_of_cycle_is_untrusted_upstream() {
+        // Cycle: 130 <-> 131. 132 depends on 131 (downstream).
+        let out = classify(vec![
+            blockers_input(130, &[131]),
+            blockers_input(131, &[130]),
+            blockers_input(132, &[131]),
+        ]);
+        match out.get(&132).unwrap() {
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream } => {
+                assert_eq!(*offending_upstream, 131);
+            }
+            other => panic!("expected UntrustedUpstream, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_downstream_of_malformed_is_untrusted_upstream() {
+        // 130 is malformed; 131 depends on 130.
+        let out = classify(vec![
+            malformed_input(130, DependencyReasonCode::MalformedDependencyBlock),
+            blockers_input(131, &[130]),
+        ]);
+        // Local: 130 is InvalidLocal
+        assert!(matches!(
+            out.get(&130),
+            Some(IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::MalformedDependencyBlock,
+                ..
+            })
+        ));
+        // Downstream: 131 is UntrustedUpstream{130}
+        assert!(matches!(
+            out.get(&131),
+            Some(IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 })
+        ));
+    }
+
+    #[test]
+    fn classify_independent_subgraph_outside_cycle_survives() {
+        // Cycle: 130<->131. Independent root 140 with downstream 141.
+        let out = classify(vec![
+            blockers_input(130, &[131]),
+            blockers_input(131, &[130]),
+            root_input(140),
+            blockers_input(141, &[140]),
+        ]);
+        // Cycle members untrusted
+        assert!(matches!(
+            out.get(&130),
+            Some(IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::DependencyCycle,
+                ..
+            })
+        ));
+        // Independent subgraph survives
+        assert_eq!(out.get(&140), Some(&IssueDependencyClassification::Root));
+        assert!(matches!(
+            out.get(&141),
+            Some(IssueDependencyClassification::HasBlockers { .. })
+        ));
+    }
+
+    #[test]
+    fn classify_local_duplicate_ref_is_invalid_local() {
+        let out = classify(vec![
+            malformed_input(130, DependencyReasonCode::DuplicateDependencyRef),
+        ]);
+        assert!(matches!(
+            out.get(&130),
+            Some(IssueDependencyClassification::InvalidLocal {
+                reason: DependencyReasonCode::DuplicateDependencyRef,
+                ..
+            })
+        ));
     }
 }

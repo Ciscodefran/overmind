@@ -249,4 +249,67 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn classify_rejects_unknown_family() {
+        let body = "## Required Output Families\n\n- foo.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::UnknownFamily(ref s) if s == "foo.v1"));
+    }
+
+    #[test]
+    fn classify_rejects_duplicate_family() {
+        let body = "## Required Output Families\n\n- issue_dependency_graph.v1\n- issue_dependency_graph.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::DuplicateFamily(ref s) if s == "issue_dependency_graph.v1"));
+    }
+
+    #[test]
+    fn classify_rejects_empty_section() {
+        let body = "## Required Output Families\n\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(ref s) if s.contains("no entries")));
+    }
+
+    #[test]
+    fn classify_rejects_non_dash_bullet_prefix() {
+        let body = "## Required Output Families\n\n* issue_dependency_graph.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_rejects_numbered_list() {
+        let body = "## Required Output Families\n\n1. issue_dependency_graph.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_rejects_indented_bullet() {
+        let body = "## Required Output Families\n\n  - issue_dependency_graph.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_rejects_bullet_with_extra_words() {
+        let body = "## Required Output Families\n\n- issue_dependency_graph.v1 extra\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_rejects_empty_bullet() {
+        let body = "## Required Output Families\n\n- \n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
+
+    #[test]
+    fn classify_rejects_prose_line_inside_section() {
+        let body = "## Required Output Families\n\nThis section requires:\n- issue_dependency_graph.v1\n";
+        let err = classify_issue_body(body).unwrap_err();
+        assert!(matches!(err, RequiredOutputFamiliesParseError::SectionMalformed(_)));
+    }
 }

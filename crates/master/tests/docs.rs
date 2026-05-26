@@ -877,3 +877,42 @@ fn context_defines_phase_2d_hardening_acceptance_smoke_after_phase_2d_term() {
     }
 }
 
+#[test]
+fn context_defines_cluster_skill_bundle_manifest_after_phase_2d_hardening_acceptance_smoke() {
+    let s = std::fs::read_to_string("../../CONTEXT.md").expect("CONTEXT.md readable");
+    let prior = s
+        .find("**Phase 2d Ubuntu Hardening Acceptance Smoke**:")
+        .expect("Phase 2d Ubuntu Hardening Acceptance Smoke term must exist");
+    let new_term = s
+        .find("**Cluster Skill Bundle Manifest**:")
+        .expect("Cluster Skill Bundle Manifest term must exist");
+    let tail_anchor = s
+        .find("**Duplicate-Dispatch Guard**:")
+        .expect("Duplicate-Dispatch Guard term must exist");
+    assert!(
+        prior < new_term && new_term < tail_anchor,
+        "ordering: prior={prior} new={new_term} tail_anchor={tail_anchor}"
+    );
+    let section = &s[new_term..];
+    let avoid = section.find("_Avoid_:").expect("term carries _Avoid_:");
+    assert!(
+        avoid < 3500,
+        "_Avoid_: clause within 3500 chars (was {avoid})"
+    );
+    let body = &section[..avoid];
+    for needle in [
+        "BundleValidationFailure",
+        "BundleHash",
+        "compute_bundle_hash_pure",
+        "OutputFamily",
+        "CompatibleRunner",
+        "IssueDependencyGraphV1",
+        "sha256:<hex64>",
+    ] {
+        assert!(
+            body.contains(needle),
+            "term must mention {needle:?}; body:\n{body}"
+        );
+    }
+}
+

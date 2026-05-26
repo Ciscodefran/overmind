@@ -6,6 +6,7 @@ pub mod amqp;
 pub mod auto_merge_dry_run;
 pub mod bootstrap;
 pub mod claim;
+pub mod cluster_skill_bundle;
 pub mod config;
 pub mod daemon;
 pub mod disk_build_cache_cleanup;

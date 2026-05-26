@@ -94,4 +94,35 @@ mod tests {
         assert_eq!(calls.len(), 1, "exactly one label apply");
         assert!(calls[0].1.contains(&LabelOperation::Add(ManagedLabel::ReadyForAgent)));
     }
+
+    #[tokio::test]
+    async fn acceptance_downstream_stays_blocked_while_upstream_open() {
+        let conn = fresh_conn();
+        let lister = FakeOpenAfkSliceLister::new();
+        let source = FakeIssueSource::new();
+        let labels = FakeLabelApplier::new();
+        let notes = FakeAttentionNoteWriter::new();
+        let repo = "Ciscodefran/overmind";
+
+        // 200 is the upstream root (still open). 201 depends on 200.
+        source.insert_ok(issue(repo, 200, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(issue(
+            repo,
+            201,
+            "## Blocked by\n\n- #200\n",
+            &["afk-slice"],
+            IssueLifecycleState::Open,
+            None,
+        ));
+        lister.seed(repo, vec![200, 201]);
+
+        let summary = run_dispatch_preflight(repo, &lister, &source, &conn, &labels, &notes, now_utc())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.ready, 1, "200 is ready");
+        assert_eq!(summary.blocked, 1, "201 is blocked");
+        assert_eq!(summary.attention, 0);
+        assert_eq!(summary.attention_notes_upserted, 0, "blocked rows do not emit comments");
+    }
 }

@@ -916,4 +916,21 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn dependency_reason_codes_do_not_collide_with_candidate_disposition_wire_strings() {
+        use crate::dispatch::CandidateDisposition;
+        let dispatch_wires: std::collections::HashSet<&'static str> =
+            CandidateDisposition::ALL.iter().map(|d| d.as_str()).collect();
+        for code in DependencyReasonCode::ALL {
+            assert!(
+                !dispatch_wires.contains(code.as_str()),
+                "DependencyReasonCode::{:?} (wire `{}`) collides with a \
+                 CandidateDisposition wire string — PRD #114 requires the \
+                 two vocabularies stay separate",
+                code,
+                code.as_str(),
+            );
+        }
+    }
 }

@@ -674,6 +674,97 @@ mod tests {
     }
 
     #[test]
+    fn decide_attention_reasons_cover_every_dep_reason_except_not_afk_slice() {
+        // For each DependencyReasonCode that can land in an attention decision,
+        // build a minimal input that yields it.
+        use DependencyReasonCode::*;
+        let cases: &[(DependencyReasonCode, IssueDependencyClassification, Vec<(DependencyRef, BlockerClosureState)>)] = &[
+            (
+                MalformedDependencyBlock,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: MalformedDependencyBlock,
+                    detail: "t".into(),
+                },
+                vec![],
+            ),
+            (
+                DuplicateDependencyRef,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: DuplicateDependencyRef,
+                    detail: "t".into(),
+                },
+                vec![],
+            ),
+            (
+                SelfDependency,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: SelfDependency,
+                    detail: "t".into(),
+                },
+                vec![],
+            ),
+            (
+                DependencyCycle,
+                IssueDependencyClassification::InvalidLocal {
+                    reason: DependencyCycle,
+                    detail: "t".into(),
+                },
+                vec![],
+            ),
+            (
+                MissingDependencyRef,
+                IssueDependencyClassification::HasBlockers { blockers: blockers(&[130]) },
+                states_for(&[130], &[BlockerClosureState::MissingRef]),
+            ),
+            (
+                UnreadableDependencyRef,
+                IssueDependencyClassification::HasBlockers { blockers: blockers(&[130]) },
+                states_for(&[130], &[BlockerClosureState::UnreadableRef]),
+            ),
+            (
+                NotPlannedDependency,
+                IssueDependencyClassification::HasBlockers { blockers: blockers(&[130]) },
+                states_for(&[130], &[BlockerClosureState::ClosedNotPlanned]),
+            ),
+            (
+                AmbiguousDuplicateDependency,
+                IssueDependencyClassification::HasBlockers { blockers: blockers(&[130]) },
+                states_for(&[130], &[BlockerClosureState::ClosedDuplicateAmbiguous]),
+            ),
+            (
+                UntrustedUpstreamGraph,
+                IssueDependencyClassification::UntrustedUpstream { offending_upstream: 130 },
+                vec![],
+            ),
+        ];
+
+        let labels = empty_labels();
+        for (expected, classification, states) in cases.iter() {
+            let inp = IssueLabelDecisionInput {
+                issue_number: 131,
+                afk_slice: true,
+                classification: classification.clone(),
+                blocker_states: states.clone(),
+                existing_labels: &labels,
+            };
+            let (d, _) = decide_issue_labels(&inp);
+            assert_eq!(
+                d,
+                IssueLabelDecision::Attention { reason: *expected },
+                "expected Attention({expected:?}) but got {d:?}"
+            );
+        }
+
+        // NotAfkSlice MUST NOT appear in attention output. `DependencyReasonCode`
+        // is not `Hash` (it lives behind the frozen #130 macro), so we walk the
+        // cases directly rather than build a `HashSet`.
+        assert!(
+            !cases.iter().any(|(e, _, _)| *e == NotAfkSlice),
+            "NotAfkSlice should never appear in IssueLabelDecision::Attention"
+        );
+    }
+
+    #[test]
     fn decide_mixed_consistency_blocked_with_all_three_stale() {
         // Pathological: all three managed labels stale at once. Result
         // should be exactly: remove the two not-wanted, add the one wanted.

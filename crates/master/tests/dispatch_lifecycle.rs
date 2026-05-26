@@ -477,7 +477,7 @@ async fn dispatch_once_bounded_github() {
 }
 
 /// `dispatch_once` performs NO schema migration: the store is not migrated by `dispatch_once`
-/// (it is already at the current schema version (v9)).
+/// (it is already at the current schema version (v10)).
 #[tokio::test]
 async fn dispatch_once_no_migration_schema_stays_at_current_version() {
     let (dir, url) = tmp_url();
@@ -493,7 +493,7 @@ async fn dispatch_once_no_migration_schema_stays_at_current_version() {
     let db = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db),
-        9,
+        10,
         "dispatch_once must not migrate the schema"
     );
 }

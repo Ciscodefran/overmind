@@ -72,8 +72,8 @@ async fn migration_reaches_current_version_and_snapshots_list() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        9,
-        "schema_version must be 9 after migration"
+        10,
+        "schema_version must be 10 after migration"
     );
 }
 
@@ -321,13 +321,13 @@ async fn no_accounts_config_still_migrates_to_current_version() {
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        9,
-        "schema_version must be 9 even with no accounts"
+        10,
+        "schema_version must be 10 even with no accounts"
     );
 }
 
 /// AC7 — #61 did not regress #45/#59/#60: a fresh store with no accounts
-/// and no policy config still reaches the current schema version (v9 as of Issue 118)
+/// and no policy config still reaches the current schema version (v10 as of Issue 132)
 /// and the pre-existing APIs behave exactly as before. A #45-era job lookup
 /// on an unknown issue is None, an empty sync is a no-op, and an unknown
 /// account's cooldown is None.
@@ -362,7 +362,7 @@ async fn no_accounts_or_policy_config_still_at_current_version_and_apis_behave()
     let db_path = dir.path().join("state.db");
     assert_eq!(
         schema_version(&db_path),
-        9,
-        "schema_version must be 9 with no accounts/policy config"
+        10,
+        "schema_version must be 10 with no accounts/policy config"
     );
 }

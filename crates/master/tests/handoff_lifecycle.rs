@@ -938,10 +938,10 @@ async fn retry_cap_sets_pending_retry_limit_needs_operator_review() {
         count(&db, "SELECT count(*) FROM handoff_events WHERE decision='retry_limit_needs_operator_review'"),
         1
     );
-    // schema is v9.
+    // schema is v10.
     assert_eq!(
         count(&db, "SELECT COALESCE(MAX(version),0) FROM schema_version"),
-        9
+        10
     );
 }
 

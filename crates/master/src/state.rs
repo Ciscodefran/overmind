@@ -3412,6 +3412,32 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE INDEX cluster_skill_bundle_pins_bundle_hash_idx
            ON cluster_skill_bundle_pins(bundle_hash);",
     ),
+    (
+        10,
+        // Phase 2e Slice 2 (#132) dependency resolution cache. One row per
+        // master-validated GitHub issue. The cache is audit-only and is
+        // ALWAYS refreshed from GitHub via `is_cache_row_stale` before
+        // dispatch eligibility is trusted (PRD #114 — "the resolution cache
+        // is audit/cache, not the source of truth"). Ordinary issues that
+        // never enter the dependency-aware pipeline have NO row.
+        "CREATE TABLE dependency_resolution_cache (
+             issue_number              INTEGER NOT NULL PRIMARY KEY,
+             repo                      TEXT    NOT NULL,
+             body_hash                 TEXT    NOT NULL,
+             parse_status              TEXT    NOT NULL,
+             parse_reason              TEXT,
+             blockers_json             TEXT    NOT NULL,
+             classification            TEXT    NOT NULL,
+             classification_reason     TEXT,
+             upstream_states_json      TEXT    NOT NULL,
+             label_decision            TEXT    NOT NULL,
+             label_decision_reason     TEXT,
+             last_label_ops_json       TEXT    NOT NULL,
+             check_time                TEXT    NOT NULL
+         );
+         CREATE INDEX dependency_resolution_cache_repo_idx
+           ON dependency_resolution_cache(repo);",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -3487,7 +3513,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 9, "fresh DB ends at v9");
+        assert_eq!(version, 10, "fresh DB ends at v10");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -3525,7 +3551,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 9, "re-running migrations stays at v9");
+        assert_eq!(version, 10, "re-running migrations stays at v10");
     }
 
     #[test]
@@ -3555,7 +3581,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -3748,8 +3774,8 @@ mod v3_tests {
             )
             .unwrap();
         assert_eq!(
-            version, 9,
-            "fresh DB ends at v9 (Phase 2e claim-time bundle pin)"
+            version, 10,
+            "fresh DB ends at v10 (Phase 2e Slice 2 dependency_resolution_cache)"
         );
         for t in [
             "accounts",
@@ -3786,7 +3812,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
+        assert_eq!(v, 10, "fresh DB ends at v10 (Phase 2e Slice 2 dependency_resolution_cache)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -3818,7 +3844,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
+        assert_eq!(v, 10, "fresh DB ends at v10 (Phase 2e Slice 2 dependency_resolution_cache)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -3865,7 +3891,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
+        assert_eq!(v, 10, "fresh DB ends at v10 (Phase 2e Slice 2 dependency_resolution_cache)");
         // new table present
         let h: i64 = conn
             .query_row(
@@ -3917,7 +3943,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e claim-time bundle pin)");
+        assert_eq!(v, 10, "fresh DB ends at v10 (Phase 2e Slice 2 dependency_resolution_cache)");
         // both new tables present and empty
         for t in ["reconciliation_state", "reconciliation_decisions"] {
             let n: i64 = conn
@@ -3993,7 +4019,28 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "re-running migrations stays at v9");
+        assert_eq!(v, 10, "re-running migrations stays at v10");
+    }
+
+    #[test]
+    fn run_migrations_creates_dependency_resolution_cache_v10() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='dependency_resolution_cache'",
+            )
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some(), "v10 must create dependency_resolution_cache");
+        let v: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version),0) FROM schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(v >= 10, "expected schema_version >= 10 after migrations, got {v}");
     }
 
     #[test]
@@ -4055,7 +4102,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 9, "v7 DB upgraded to v9");
+        assert_eq!(v, 10, "v7 DB upgraded to v10");
         // Every seeded old row still readable.
         let (jstate, jstage): (String, String) = conn
             .query_row(

@@ -269,3 +269,69 @@ fn ac5_publish_after_claim_does_not_mutate_running_jobs_pin_or_attestation() {
     // And the actual claim-time bundle hash is still v1.
     assert_eq!(pin_running.bundle_hash, validated_v1.hash);
 }
+
+#[test]
+fn composite_full_pipeline_graph_producing_issue_runs_attests_and_isolates() {
+    // 1) Classify the persisted issue body (#117).
+    let classification = classify_issue_body(GRAPH_PRODUCING_BODY).expect("classify");
+
+    // 2) Validate the cluster skill bundle (#116).
+    let manifest = sample_manifest();
+    let fs = valid_bundle_filesystem(&manifest);
+    let validated = validate_bundle(&fs, &manifest, &validation_request_for_graph_work())
+        .expect("validate");
+
+    // 3) Preflight composes Allow (#120).
+    let outcome = evaluate_skill_bundle_preflight(
+        &classification,
+        Some(&SkillBundleValidation::Validated(validated.clone())),
+    );
+    assert_eq!(outcome, SkillBundlePreflightOutcome::Allow);
+
+    // 4) Pin at claim time (#118).
+    let pin = BundlePinRecord::from_validated_bundle(
+        "composite-job".into(),
+        &validated,
+        "to-issues".into(),
+        "2026-05-26T09:30:00.000Z".into(),
+    );
+
+    // 5) Write the .overmind/skill-bundle.json artifact via the
+    //    publicly-exposed fake writer (#118).
+    let artifact = SkillBundleArtifact::from_pin(&pin);
+    let bytes = render_skill_bundle_artifact_bytes(&artifact);
+    let writer = FakeBundlePinArtifactWriter::new();
+    writer
+        .write(
+            std::path::Path::new("/work/composite-job/.overmind/skill-bundle.json"),
+            &bytes,
+        )
+        .expect("write artifact");
+    let snap = writer.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert!(snap[0]
+        .0
+        .ends_with(".overmind/skill-bundle.json"));
+
+    // 6) Compute the read-only container mount (#119).
+    let mount_spec = BundleMountSpec {
+        selected_hash: validated.hash.clone(),
+        shared_root: PathBuf::from("/srv/overmind/shared"),
+    };
+    let host_config = apply_bundle_mount_to_host_config(HostConfig::default(), Some(&mount_spec));
+    let mounts = host_config.mounts.expect("mounts present");
+    assert_eq!(mounts.len(), 1);
+    assert_eq!(mounts[0].read_only, Some(true));
+    assert_eq!(
+        mounts[0].target.as_deref(),
+        Some(CONTAINER_BUNDLE_MOUNT_PATH)
+    );
+
+    // 7) Attestation projections are emitted for every surface (#121).
+    let projections = attestation_for_pin(Some(&pin)).expect("attestation");
+    assert!(projections.stage_output_evidence_line.contains(&pin.bundle_hash.as_wire_str().to_string()));
+    assert!(projections.workpad_short_text.contains("entrypoint: to-issues"));
+    assert!(projections
+        .pr_body_section_markdown
+        .contains("Required output families: `issue_dependency_graph.v1`"));
+}

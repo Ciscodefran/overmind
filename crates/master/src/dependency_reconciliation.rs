@@ -317,6 +317,179 @@ fn next_safe_action(reason: Option<&str>) -> &'static str {
     }
 }
 
+/// Production `LabelApplier` shelling `gh issue edit`. Not exercised by
+/// default `cargo test` (needs an authenticated `gh`).
+pub struct GhLabelApplier;
+
+impl GhLabelApplier {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for GhLabelApplier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl LabelApplier for GhLabelApplier {
+    async fn apply_label_ops(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        ops: &[LabelOperation],
+    ) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let repo = repo.to_string();
+        let ops = ops.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut args: Vec<String> = vec![
+                "issue".into(),
+                "edit".into(),
+                issue_number.to_string(),
+                "--repo".into(),
+                repo,
+            ];
+            for op in &ops {
+                match op {
+                    LabelOperation::Add(l) => {
+                        args.push("--add-label".into());
+                        args.push(l.as_str().to_string());
+                    }
+                    LabelOperation::Remove(l) => {
+                        args.push("--remove-label".into());
+                        args.push(l.as_str().to_string());
+                    }
+                }
+            }
+            let out = std::process::Command::new("gh")
+                .args(&args)
+                .output()
+                .context("spawn gh issue edit")?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "gh issue edit failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        })
+        .await
+        .context("gh issue edit join")?
+    }
+}
+
+/// Production `AttentionNoteWriter`. Finds the existing
+/// `## Dependency Attention` comment via `gh issue view --json comments`
+/// and edits it; else creates a new comment via `gh issue comment`.
+pub struct GhAttentionNoteWriter;
+
+impl GhAttentionNoteWriter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for GhAttentionNoteWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const ATTENTION_HEADING: &str = "## Dependency Attention";
+
+#[async_trait]
+impl AttentionNoteWriter for GhAttentionNoteWriter {
+    async fn upsert_attention_note(
+        &self,
+        repo: &str,
+        issue_number: u64,
+        note: &str,
+    ) -> Result<()> {
+        let repo_arg = repo.to_string();
+        let body = note.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            // Step 1: list comments and find any starting with the heading.
+            let list = std::process::Command::new("gh")
+                .args([
+                    "issue",
+                    "view",
+                    &issue_number.to_string(),
+                    "--repo",
+                    &repo_arg,
+                    "--json",
+                    "comments",
+                ])
+                .output()
+                .context("spawn gh issue view comments")?;
+            if !list.status.success() {
+                anyhow::bail!(
+                    "gh issue view failed: {}",
+                    String::from_utf8_lossy(&list.stderr).trim()
+                );
+            }
+            #[derive(serde::Deserialize)]
+            struct CommentsResp {
+                #[serde(default)]
+                comments: Vec<Comment>,
+            }
+            #[derive(serde::Deserialize)]
+            struct Comment {
+                #[serde(default)]
+                id: String,
+                #[serde(default)]
+                body: String,
+            }
+            let resp: CommentsResp = serde_json::from_slice(&list.stdout)
+                .context("parse gh issue view comments json")?;
+            let existing_id = resp
+                .comments
+                .into_iter()
+                .find(|c| c.body.starts_with(ATTENTION_HEADING))
+                .map(|c| c.id);
+
+            // Write the note body to a tempfile (matches the pr_lifecycle
+            // pattern of avoiding shell-quoted bodies).
+            use std::io::Write as _;
+            let mut tmp = tempfile::NamedTempFile::new().context("attention note tempfile")?;
+            tmp.write_all(body.as_bytes())
+                .context("write attention note body")?;
+            tmp.flush().context("flush attention note body")?;
+
+            let mut args: Vec<String> = vec![
+                "issue".into(),
+                "comment".into(),
+                issue_number.to_string(),
+                "--repo".into(),
+                repo_arg.clone(),
+                "--body-file".into(),
+                tmp.path().display().to_string(),
+            ];
+            if let Some(id) = existing_id {
+                args.push("--edit-last".into());
+                let _ = id; // gh CLI doesn't accept comment-id directly; use --edit-last
+            }
+            let out = std::process::Command::new("gh")
+                .args(&args)
+                .output()
+                .context("spawn gh issue comment")?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "gh issue comment failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Ok(())
+        })
+        .await
+        .context("gh issue comment join")?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

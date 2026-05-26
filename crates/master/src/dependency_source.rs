@@ -8,7 +8,7 @@
 //! seam after issue creation; agent drafts are NEVER trusted.
 
 use crate::dependency_graph::DependencyRef;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::collections::HashSet;
 
@@ -50,6 +50,19 @@ pub enum IssueFetchError {
     NotFound,
     Unauthorized,
     Other(String),
+}
+
+impl IssueFetchError {
+    /// Stable wire string used in cache rows (`parse_reason` etc.) to
+    /// distinguish 404 / 403 / fail-closed-other without leaking the
+    /// underlying `Other(String)` payload.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotFound => "not_found",
+            Self::Unauthorized => "unauthorized",
+            Self::Other(_) => "other",
+        }
+    }
 }
 
 impl std::fmt::Display for IssueFetchError {
@@ -213,6 +226,7 @@ impl IssueSource for GhIssueSource {
             #[derive(serde::Deserialize)]
             struct Raw {
                 body: String,
+                #[serde(default)]
                 labels: Vec<RawLabel>,
                 state: String,
                 #[serde(rename = "stateReason")]
@@ -258,7 +272,7 @@ impl IssueSource for GhIssueSource {
             }))
         })
         .await
-        .map_err(|e| anyhow::anyhow!("gh issue view join failed: {e}"))?
+        .with_context(|| "gh issue view join")?
     }
 }
 
@@ -315,7 +329,7 @@ mod tests {
     async fn fake_returns_seeded_fetch_error() {
         let s = FakeIssueSource::new();
         s.insert_err("other/owner/repo", 42, IssueFetchError::Unauthorized);
-        // Note: cross-repo refs would arrive with repo = "other/owner/repo".
-        // FakeIssueSource doesn't constrain the shape.
+        let r = s.fetch("other/owner/repo", 42).await.unwrap();
+        assert_eq!(r.unwrap_err(), IssueFetchError::Unauthorized);
     }
 }

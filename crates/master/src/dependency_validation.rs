@@ -101,7 +101,11 @@ pub struct DependencyResolutionCacheRow {
     pub blockers_json: String,
     pub classification: String,
     pub classification_reason: Option<String>,
-    /// JSON object: each blocker's `DependencyRef` (as JSON) -> closure-state wire.
+    /// JSON array of two-element `[ref_json, state_wire]` arrays. The
+    /// first element is itself a canonical JSON-encoded `DependencyRef`
+    /// (so consumers must `serde_json::from_str` it to recover the ref).
+    /// We avoid a JSON object keyed by ref because `DependencyRef` is a
+    /// struct, not a string, and JSON-object keys must be strings.
     pub upstream_states_json: String,
     pub label_decision: String,
     pub label_decision_reason: Option<String>,
@@ -238,6 +242,10 @@ pub async fn validate_persisted_dependency_graph(
     let mut parse_outcomes: HashMap<u64, DependencyBlockParseOutcome> = HashMap::new();
     let mut bodies: HashMap<u64, String> = HashMap::new();
     let mut labels: HashMap<u64, HashSet<String>> = HashMap::new();
+    // Track input-issue fetch failures so the cache row can record
+    // `parse_status = "unreadable"` (distinguishing fetch failure from a
+    // body that we read but failed to parse).
+    let mut unreadable_self: HashMap<u64, IssueFetchError> = HashMap::new();
     for &n in issues {
         match fetched.get(&(repo.to_string(), n)) {
             Some(Ok(p)) => {
@@ -246,9 +254,20 @@ pub async fn validate_persisted_dependency_graph(
                 labels.insert(n, p.labels.clone());
                 parse_outcomes.insert(n, outcome);
             }
-            Some(Err(_)) | None => {
-                // Treat as malformed/missing locally — the cache will record
-                // it as InvalidLocal so the operator sees the cause.
+            Some(Err(e)) => {
+                unreadable_self.insert(n, e.clone());
+                parse_outcomes.insert(
+                    n,
+                    DependencyBlockParseOutcome::Malformed {
+                        reason: DependencyReasonCode::MalformedDependencyBlock,
+                        detail: "input issue could not be fetched from source".into(),
+                    },
+                );
+                bodies.insert(n, String::new());
+                labels.insert(n, HashSet::new());
+            }
+            None => {
+                // Should not happen — step 1 inserted every input issue.
                 parse_outcomes.insert(
                     n,
                     DependencyBlockParseOutcome::Malformed {
@@ -288,6 +307,32 @@ pub async fn validate_persisted_dependency_graph(
         fetched.insert((r, n), res);
     }
 
+    // Step 3b: any blocker we just fetched that turned out to be a closed-
+    // duplicate with `duplicate_of = Some(target_ref)` needs the TARGET
+    // persisted as well — otherwise `derive_blocker_closure_state` cannot
+    // distinguish `ClosedDuplicateResolved` / `ClosedDuplicateStillOpen` /
+    // `ClosedDuplicateAmbiguous` for that blocker.
+    let mut needed_duplicate_target_fetches: HashSet<(String, u64)> = HashSet::new();
+    for ((_r, _n), result) in fetched.iter() {
+        if let Ok(p) = result {
+            if let Some(target_ref) = &p.duplicate_of {
+                let key = match target_ref {
+                    DependencyRef::SameRepo { issue_number } => (repo.to_string(), *issue_number),
+                    DependencyRef::CrossRepo { owner, repo: rname, issue_number } => {
+                        (format!("{owner}/{rname}"), *issue_number)
+                    }
+                };
+                if !fetched.contains_key(&key) {
+                    needed_duplicate_target_fetches.insert(key);
+                }
+            }
+        }
+    }
+    for (r, n) in needed_duplicate_target_fetches {
+        let res = source.fetch(&r, n).await?;
+        fetched.insert((r, n), res);
+    }
+
     // Step 4: for each issue, derive per-blocker closure state, run #131,
     // build the cache row, upsert.
     let mut out: HashMap<u64, DependencyResolutionCacheRow> = HashMap::new();
@@ -299,19 +344,30 @@ pub async fn validate_persisted_dependency_graph(
                 detail: "missing classification (should not happen)".into(),
             },
         );
-        let parse_status = match parse_outcomes.get(&n) {
-            Some(DependencyBlockParseOutcome::Root) => "root",
-            Some(DependencyBlockParseOutcome::Blockers { .. }) => "blockers",
-            Some(DependencyBlockParseOutcome::Malformed { .. }) => "malformed",
-            None => "malformed",
-        }
-        .to_string();
-        let parse_reason: Option<String> = match parse_outcomes.get(&n) {
-            Some(DependencyBlockParseOutcome::Malformed { reason, .. }) => {
-                Some(reason.as_str().to_string())
-            }
-            _ => None,
-        };
+        // If the SELF issue body could not be fetched, surface
+        // `parse_status = "unreadable"` with the IssueFetchError wire as
+        // the reason. The classification still goes through as
+        // `InvalidLocal { MalformedDependencyBlock }` (we can't parse what
+        // we couldn't read), but the operator can distinguish the cause.
+        let (parse_status, parse_reason): (String, Option<String>) =
+            if let Some(e) = unreadable_self.get(&n) {
+                ("unreadable".to_string(), Some(e.as_str().to_string()))
+            } else {
+                let status = match parse_outcomes.get(&n) {
+                    Some(DependencyBlockParseOutcome::Root) => "root",
+                    Some(DependencyBlockParseOutcome::Blockers { .. }) => "blockers",
+                    Some(DependencyBlockParseOutcome::Malformed { .. }) => "malformed",
+                    None => "malformed",
+                }
+                .to_string();
+                let reason: Option<String> = match parse_outcomes.get(&n) {
+                    Some(DependencyBlockParseOutcome::Malformed { reason, .. }) => {
+                        Some(reason.as_str().to_string())
+                    }
+                    _ => None,
+                };
+                (status, reason)
+            };
         let blockers_vec: Vec<DependencyRef> = match parse_outcomes.get(&n) {
             Some(DependencyBlockParseOutcome::Blockers { refs }) => refs.clone(),
             _ => Vec::new(),
@@ -329,7 +385,31 @@ pub async fn validate_persisted_dependency_graph(
                 }
             };
             let fetched_for = fetched.get(&key);
-            let state = derive_blocker_closure_state(fetched_for, None);
+            // If this blocker is itself a closed-duplicate with a known
+            // target ref, look the target up in `fetched` and pass it
+            // through so `derive_blocker_closure_state` can resolve the
+            // `ClosedDuplicateResolved` / `ClosedDuplicateStillOpen` branch.
+            let duplicate_target: Option<&PersistedIssue> = match fetched_for {
+                Some(Ok(p)) => match &p.duplicate_of {
+                    Some(target_ref) => {
+                        let target_key = match target_ref {
+                            DependencyRef::SameRepo { issue_number } => {
+                                (repo.to_string(), *issue_number)
+                            }
+                            DependencyRef::CrossRepo { owner, repo: rname, issue_number } => {
+                                (format!("{owner}/{rname}"), *issue_number)
+                            }
+                        };
+                        match fetched.get(&target_key) {
+                            Some(Ok(t)) => Some(t),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                },
+                _ => None,
+            };
+            let state = derive_blocker_closure_state(fetched_for, duplicate_target);
             upstream_states.push((r.clone(), state));
             let ref_json = serde_json::to_string(r).context("serialize ref")?;
             upstream_states_json_pairs.push((ref_json, state.as_str().to_string()));
@@ -371,8 +451,11 @@ pub async fn validate_persisted_dependency_graph(
             IssueDependencyClassification::InvalidLocal { reason, .. } => {
                 Some(reason.as_str().to_string())
             }
-            IssueDependencyClassification::UntrustedUpstream { .. } => {
-                Some(DependencyReasonCode::UntrustedUpstreamGraph.as_str().to_string())
+            IssueDependencyClassification::UntrustedUpstream { offending_upstream } => {
+                Some(format!(
+                    "{wire}: offending_upstream=#{offending_upstream}",
+                    wire = DependencyReasonCode::UntrustedUpstreamGraph.as_str(),
+                ))
             }
             _ => None,
         };
@@ -744,17 +827,82 @@ mod tests {
 
     #[tokio::test]
     async fn validate_does_not_roll_back_when_one_issue_unreadable() {
-        // The PRD says "Does not roll back already-created issues when
-        // validation fails." Our cache writer also must persist successful
-        // rows even if a sibling failed. Exercise: 130 readable + 131
-        // unreadable (cross-repo with unauth blocker missing).
         let conn = fresh_conn();
         let source = FakeIssueSource::new();
         let repo = "Ciscodefran/overmind";
+        // 130 readable, 131 unreadable. The PRD requires that 130's row
+        // survives in the cache even though 131 failed.
         source.insert_ok(pissue(repo, 130, "## Parent\n\n#114\n", &["afk-slice"], IssueLifecycleState::Open, None));
-        source.insert_err(repo, 999, IssueFetchError::NotFound); // unrelated, just present
+        source.insert_err(repo, 131, IssueFetchError::Unauthorized);
+        let rows = validate_persisted_dependency_graph(repo, &[130, 131], &source, &conn, now_utc()).await.unwrap();
+        assert!(load_dependency_resolution_cache_row(&conn, 130).unwrap().is_some(), "row 130 must persist even though 131 failed");
+        assert!(load_dependency_resolution_cache_row(&conn, 131).unwrap().is_some(), "row 131 must also be persisted with unreadable parse_status");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.get(&131).unwrap().parse_status, "unreadable");
+    }
+
+    #[tokio::test]
+    async fn validate_closed_duplicate_with_completed_target_resolves_to_ready() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+
+        // Target of the duplicate: completed.
+        source.insert_ok(pissue(repo, 100, "x", &["afk-slice"], IssueLifecycleState::Closed, Some(IssueStateReason::Completed)));
+
+        // Duplicate blocker: closed with reason Duplicate, points at #100.
+        let mut dup_blocker = pissue(repo, 130, "x", &["afk-slice"], IssueLifecycleState::Closed, Some(IssueStateReason::Duplicate));
+        dup_blocker.duplicate_of = Some(DependencyRef::SameRepo { issue_number: 100 });
+        source.insert_ok(dup_blocker);
+
+        // Downstream blocks on #130.
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+
+        let rows = validate_persisted_dependency_graph(repo, &[131], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&131).unwrap().label_decision, "ready");
+    }
+
+    #[tokio::test]
+    async fn validate_closed_duplicate_with_open_target_keeps_blocked() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_ok(pissue(repo, 100, "x", &["afk-slice"], IssueLifecycleState::Open, None));
+        let mut dup_blocker = pissue(repo, 130, "x", &["afk-slice"], IssueLifecycleState::Closed, Some(IssueStateReason::Duplicate));
+        dup_blocker.duplicate_of = Some(DependencyRef::SameRepo { issue_number: 100 });
+        source.insert_ok(dup_blocker);
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[131], &source, &conn, now_utc()).await.unwrap();
+        assert_eq!(rows.get(&131).unwrap().label_decision, "blocked");
+    }
+
+    #[tokio::test]
+    async fn validate_unfetchable_self_issue_records_unreadable_parse_status() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        source.insert_err(repo, 130, IssueFetchError::Unauthorized);
         let rows = validate_persisted_dependency_graph(repo, &[130], &source, &conn, now_utc()).await.unwrap();
-        assert!(load_dependency_resolution_cache_row(&conn, 130).unwrap().is_some());
-        assert_eq!(rows.len(), 1);
+        let row = rows.get(&130).unwrap();
+        assert_eq!(row.parse_status, "unreadable");
+        assert_eq!(row.parse_reason.as_deref(), Some("unauthorized"));
+    }
+
+    #[tokio::test]
+    async fn validate_untrusted_upstream_records_offender_in_classification_reason() {
+        let conn = fresh_conn();
+        let source = FakeIssueSource::new();
+        let repo = "Ciscodefran/overmind";
+        // Cycle: 130 <-> 131. Downstream 132 depends on 131.
+        source.insert_ok(pissue(repo, 130, "## Blocked by\n\n- #131\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(pissue(repo, 131, "## Blocked by\n\n- #130\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        source.insert_ok(pissue(repo, 132, "## Blocked by\n\n- #131\n", &["afk-slice"], IssueLifecycleState::Open, None));
+        let rows = validate_persisted_dependency_graph(repo, &[130, 131, 132], &source, &conn, now_utc()).await.unwrap();
+        let row132 = rows.get(&132).unwrap();
+        assert_eq!(row132.classification, "untrusted_upstream");
+        let reason = row132.classification_reason.as_deref().unwrap();
+        assert!(reason.starts_with("untrusted_upstream_graph: offending_upstream=#"), "got {reason:?}");
+        // Offender should be 131 (the cycle member 132 depends on directly).
+        assert!(reason.contains("#131"), "expected '#131' in {reason:?}");
     }
 }

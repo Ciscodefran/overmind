@@ -16,6 +16,7 @@ pub mod dispatch_guard;
 pub mod execute_handoff;
 pub mod follow_up_issue_creation;
 pub mod follow_up_validation;
+pub mod graph_producing_preflight;
 pub mod heartbeat;
 pub mod job_transport;
 pub mod lane;

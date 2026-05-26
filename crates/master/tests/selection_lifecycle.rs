@@ -327,7 +327,7 @@ async fn no_accounts_config_still_migrates_to_current_version() {
 }
 
 /// AC7 — #61 did not regress #45/#59/#60: a fresh store with no accounts
-/// and no policy config still reaches the current schema version (v9 as of Issue 118)
+/// and no policy config still reaches the current schema version (v10 as of Issue 132)
 /// and the pre-existing APIs behave exactly as before. A #45-era job lookup
 /// on an unknown issue is None, an empty sync is a no-op, and an unknown
 /// account's cooldown is None.

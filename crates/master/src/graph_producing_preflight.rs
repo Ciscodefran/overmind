@@ -179,6 +179,24 @@ mod tests {
     }
 
     #[test]
+    fn resolve_output_family_covers_every_variant_via_exhaustive_match() {
+        // Compile-time guard: when `OutputFamily` gains a new variant,
+        // the match below stops compiling, forcing the implementer to
+        // either add the variant to `resolve_output_family`'s candidates
+        // table or extend this match — preventing silent omissions.
+        for family in [OutputFamily::IssueDependencyGraphV1] {
+            match family {
+                OutputFamily::IssueDependencyGraphV1 => {
+                    assert_eq!(
+                        resolve_output_family(family.as_wire_str()).expect("resolvable"),
+                        family,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_error_display_lines_are_operator_facing() {
         let e1 = RequiredOutputFamiliesParseError::UnknownFamily("foo.v1".into());
         let e2 = RequiredOutputFamiliesParseError::DuplicateFamily("issue_dependency_graph.v1".into());

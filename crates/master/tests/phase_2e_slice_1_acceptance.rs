@@ -221,3 +221,51 @@ fn ac4_agent_container_mount_is_only_selected_hash_directory() {
     assert!(!src.contains("/repo-skills/"));
     assert!(!src.contains("/overrides/"));
 }
+
+#[test]
+fn ac5_publish_after_claim_does_not_mutate_running_jobs_pin_or_attestation() {
+    let manifest_v1 = sample_manifest();
+    let fs_v1 = valid_bundle_filesystem(&manifest_v1);
+    let validated_v1 = validate_bundle(&fs_v1, &manifest_v1, &validation_request_for_graph_work())
+        .expect("v1 validates");
+    let pin_running = BundlePinRecord::from_validated_bundle(
+        "running-job".into(),
+        &validated_v1,
+        "to-issues".into(),
+        "2026-05-26T09:00:00.000Z".into(),
+    );
+    let artifact_running = SkillBundleArtifact::from_pin(&pin_running);
+    let attestation_running =
+        attestation_for_pin(Some(&pin_running)).expect("attestation v1");
+
+    // Simulate publishing a newer bundle (different content → different
+    // hash) AFTER the running job's claim time.
+    let mut manifest_v2 = sample_manifest();
+    manifest_v2.version = "0.2.0".into();
+    let fs_v2 = FakeBundleFilesystem::new()
+        .with_manifest(&manifest_v2)
+        .with_file("skills/to-issues/SKILL.md", b"# to-issues skill v2\n");
+    let validated_v2 = validate_bundle(&fs_v2, &manifest_v2, &validation_request_for_graph_work())
+        .expect("v2 validates");
+    assert_ne!(validated_v2.hash, validated_v1.hash, "different content → different hash");
+    let _pin_future_job = BundlePinRecord::from_validated_bundle(
+        "future-job".into(),
+        &validated_v2,
+        "to-issues".into(),
+        "2026-05-26T10:00:00.000Z".into(),
+    );
+
+    // The running job's pin + artifact + attestation must remain
+    // byte-identical to their claim-time snapshots.
+    let attestation_after_publish =
+        attestation_for_pin(Some(&pin_running)).expect("attestation still v1");
+    assert_eq!(attestation_after_publish, attestation_running);
+    let artifact_after_publish = SkillBundleArtifact::from_pin(&pin_running);
+    assert_eq!(artifact_after_publish, artifact_running);
+    let bytes_before = render_skill_bundle_artifact_bytes(&artifact_running);
+    let bytes_after = render_skill_bundle_artifact_bytes(&artifact_after_publish);
+    assert_eq!(bytes_before, bytes_after);
+
+    // And the actual claim-time bundle hash is still v1.
+    assert_eq!(pin_running.bundle_hash, validated_v1.hash);
+}

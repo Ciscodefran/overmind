@@ -385,7 +385,7 @@ The authenticated `POST /reconcile` HTTP endpoint on `master.bind_addr` that wak
 _Avoid_: webhook, callback, ingest
 
 **Reconcile Trigger Workflow**:
-The repository-side GitHub Actions workflow (`.github/workflows/reconcile-trigger.yml`) that POSTs to the master [Trigger Endpoint](#) on `issues(labeled)`, `check_suite(completed)`, `pull_request_review(submitted)`, and `push` to `main`. Failure of this workflow is recoverable via the periodic Reconciler Loop safety net (#149). Secret is carried in env from the masked `secrets.OVERMIND_TRIGGER_SECRET`; endpoint URL from the `vars.OVERMIND_MASTER_URL` repo variable.
+The repository-side GitHub Actions workflow (`.github/workflows/reconcile-trigger.yml`) that POSTs to the master Trigger Endpoint on `issues(labeled)`, `check_suite(completed)`, `pull_request_review(submitted)`, and `push` to `main`. Failure of this workflow is recoverable via the periodic Reconciler Loop safety net (#149). Secret is carried in env from the masked `secrets.OVERMIND_TRIGGER_SECRET`; endpoint URL from the `vars.OVERMIND_MASTER_URL` repo variable.
 _Avoid_: webhook, callback, dispatch trigger
 
 ## Relationships

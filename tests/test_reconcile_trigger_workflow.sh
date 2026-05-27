@@ -14,7 +14,12 @@ fi
 
 require_yaml() {
   python3 - "$WORKFLOW" "$1" <<'PY'
-import sys, yaml
+import sys
+try:
+    import yaml
+except ImportError:
+    print("FAIL: Python 'yaml' package (PyYAML) is not installed; install with 'pip install pyyaml' (or 'apt install python3-yaml')")
+    sys.exit(1)
 path, expr = sys.argv[1], sys.argv[2]
 with open(path) as f:
     doc = yaml.safe_load(f)
@@ -35,13 +40,12 @@ require_yaml "'main' in doc[True]['push']['branches']"
 require_yaml "set(['self-hosted','linux','x64','overmind']).issubset(set(doc['jobs']['reconcile']['runs-on']))"
 
 # AC2: secret carried in env (not inlined on command line), referenced
-# from the masked secrets context.
-# Single quotes are intentional here: we want the literal GitHub Actions
-# expression `${{ secrets.OVERMIND_TRIGGER_SECRET }}` matched verbatim,
-# never shell-expanded.
+# from the masked secrets context. Use the YAML parser so optional
+# quoting around the GitHub Actions expression doesn't break the test
+# (PyYAML normalises e.g. `"${{ secrets.X }}"` to the same string).
+# Single quotes preserve the literal GitHub Actions `${{ ... }}` expression.
 # shellcheck disable=SC2016
-grep -q 'OVERMIND_TRIGGER_SECRET: ${{ secrets.OVERMIND_TRIGGER_SECRET }}' "$WORKFLOW" \
-  || { echo "FAIL: secret must be wired via env from secrets context"; exit 1; }
+require_yaml 'any(step.get("env", {}).get("OVERMIND_TRIGGER_SECRET") == "${{ secrets.OVERMIND_TRIGGER_SECRET }}" for step in doc["jobs"]["reconcile"]["steps"])'
 
 # AC3: curl call hits the /reconcile path and sends the required header
 # from the env var. The endpoint failure must propagate (curl --fail*).

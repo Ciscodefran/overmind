@@ -176,3 +176,106 @@ mod tests {
         );
     }
 }
+
+/// AC3 inputs to the Rollback Gate. Pure data; caller observes each
+/// field from GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackGateInputs {
+    /// Does the revert PR, when merged, restore `main` to the prior
+    /// known-good SHA the master recorded before the offending merge?
+    pub revert_restores_prior_sha: bool,
+    /// Is the revert PR's own CI green on its current base?
+    pub revert_ci_green: bool,
+}
+
+/// Why the Rollback Gate refused a revert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum RollbackBlockReason {
+    /// The revert PR would not actually restore the prior SHA.
+    RevertDoesNotRestorePriorSha,
+    /// The revert PR's CI is not green.
+    RevertCiNotGreen,
+}
+
+/// Closed decision from the Rollback Gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum RollbackGateDecision {
+    Eligible,
+    Blocked { reasons: Vec<RollbackBlockReason> },
+}
+
+/// AC3: pure rollback-eligibility evaluator. Both conditions must hold
+/// for `Eligible`; otherwise `Blocked` accumulates every reason.
+pub fn evaluate_rollback_gate(inputs: RollbackGateInputs) -> RollbackGateDecision {
+    let mut reasons = Vec::new();
+    if !inputs.revert_restores_prior_sha {
+        reasons.push(RollbackBlockReason::RevertDoesNotRestorePriorSha);
+    }
+    if !inputs.revert_ci_green {
+        reasons.push(RollbackBlockReason::RevertCiNotGreen);
+    }
+    if reasons.is_empty() {
+        RollbackGateDecision::Eligible
+    } else {
+        RollbackGateDecision::Blocked { reasons }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn both_inputs_pass_yields_eligible() {
+        let d = evaluate_rollback_gate(RollbackGateInputs {
+            revert_restores_prior_sha: true,
+            revert_ci_green: true,
+        });
+        assert_eq!(d, RollbackGateDecision::Eligible);
+    }
+
+    #[test]
+    fn missing_restore_blocks() {
+        let d = evaluate_rollback_gate(RollbackGateInputs {
+            revert_restores_prior_sha: false,
+            revert_ci_green: true,
+        });
+        match d {
+            RollbackGateDecision::Blocked { reasons } => {
+                assert_eq!(
+                    reasons,
+                    vec![RollbackBlockReason::RevertDoesNotRestorePriorSha]
+                );
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn red_revert_ci_blocks() {
+        let d = evaluate_rollback_gate(RollbackGateInputs {
+            revert_restores_prior_sha: true,
+            revert_ci_green: false,
+        });
+        match d {
+            RollbackGateDecision::Blocked { reasons } => {
+                assert_eq!(reasons, vec![RollbackBlockReason::RevertCiNotGreen]);
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn both_inputs_failing_yields_two_block_reasons() {
+        let d = evaluate_rollback_gate(RollbackGateInputs {
+            revert_restores_prior_sha: false,
+            revert_ci_green: false,
+        });
+        match d {
+            RollbackGateDecision::Blocked { reasons } => assert_eq!(reasons.len(), 2),
+            _ => panic!(),
+        }
+    }
+}

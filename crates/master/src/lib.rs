@@ -8,6 +8,7 @@ pub mod bootstrap;
 pub mod claim;
 pub mod config;
 pub mod daemon;
+pub mod dependency_parser;
 pub mod dispatch;
 pub mod dispatch_guard;
 pub mod execute_handoff;

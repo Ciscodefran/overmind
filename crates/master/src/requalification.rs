@@ -221,3 +221,95 @@ mod tests {
         assert_eq!(r, RequalificationRoute::ResolveConflict { attempt: 3 });
     }
 }
+
+/// One operator-readable audit line for a requalification decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequalificationAudit {
+    pub pr_number: u64,
+    pub state: PrRequalificationState,
+    pub attempts: RecoveryAttempts,
+    pub route: RequalificationRoute,
+    pub at: String,
+}
+
+/// Build an audit shape from observation + route + now.
+pub fn build_audit(
+    pr_number: u64,
+    state: PrRequalificationState,
+    attempts: RecoveryAttempts,
+    route: RequalificationRoute,
+    now_rfc3339: String,
+) -> RequalificationAudit {
+    RequalificationAudit {
+        pr_number,
+        state,
+        attempts,
+        route,
+        at: now_rfc3339,
+    }
+}
+
+/// JSON line render (single line, no trailing newline). The fallback
+/// renders an error envelope via serde_json::json! so any special
+/// characters in the error message stay escaped correctly.
+pub fn render_audit_json(audit: &RequalificationAudit) -> String {
+    serde_json::to_string(audit)
+        .unwrap_or_else(|e| serde_json::json!({ "render_error": e.to_string() }).to_string())
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn proceed_to_merge_audit_renders_stable_shape() {
+        let a = build_audit(
+            42,
+            PrRequalificationState::MergeableAndFresh,
+            RecoveryAttempts::default(),
+            RequalificationRoute::ProceedToMerge,
+            "2026-05-28T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"pr_number\":42"));
+        assert!(s.contains("\"state\":\"mergeable_and_fresh\""));
+        assert!(s.contains("\"route\":\"proceed_to_merge\""));
+    }
+
+    #[test]
+    fn needs_human_audit_carries_typed_reason() {
+        let a = build_audit(
+            42,
+            PrRequalificationState::Conflicting,
+            RecoveryAttempts {
+                conflict: 3,
+                stale_base: 0,
+            },
+            RequalificationRoute::NeedsHuman {
+                reason: EscalationReason::ConflictBudgetExhausted { attempts: 3 },
+            },
+            "2026-05-28T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"route\":\"needs_human\""));
+        assert!(s.contains("conflict_budget_exhausted"));
+        assert!(s.contains("\"attempts\":3"));
+    }
+
+    #[test]
+    fn resolve_conflict_audit_carries_attempt_number() {
+        let a = build_audit(
+            42,
+            PrRequalificationState::Conflicting,
+            RecoveryAttempts {
+                conflict: 1,
+                stale_base: 0,
+            },
+            RequalificationRoute::ResolveConflict { attempt: 2 },
+            "2026-05-28T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"route\":\"resolve_conflict\""));
+        assert!(s.contains("\"attempt\":2"));
+    }
+}

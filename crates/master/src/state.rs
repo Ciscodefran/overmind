@@ -3273,6 +3273,33 @@ const MIGRATIONS: &[(i64, &str)] = &[
          );
          CREATE INDEX reconciliation_decisions_job_idx ON reconciliation_decisions(job_id);",
     ),
+    (
+        9,
+        // Issue #142 (Phase 2e): Dependency-Aware Ready Queue audit cache.
+        // ADDITIVE ONLY. Audit/efficiency state — the persisted GitHub
+        // issue body remains source of truth. dependency_edges: one row
+        // per parsed upstream edge. dependency_resolution: one row per
+        // reconciled downstream issue. No FK constraints (cache must
+        // survive issue churn; refreshed from GitHub before trust).
+        "CREATE TABLE dependency_edges (
+             downstream_issue  INTEGER NOT NULL,
+             upstream_repo     TEXT,
+             upstream_issue    INTEGER NOT NULL,
+             source_body_hash  TEXT NOT NULL,
+             checked_at        TEXT NOT NULL
+         );
+         CREATE INDEX dependency_edges_downstream_idx
+             ON dependency_edges(downstream_issue);
+         CREATE TABLE dependency_resolution (
+             issue_number      INTEGER NOT NULL PRIMARY KEY,
+             status            TEXT NOT NULL,
+             reason_code       TEXT,
+             source_body_hash  TEXT NOT NULL,
+             checked_at        TEXT NOT NULL,
+             label_result      TEXT NOT NULL,
+             evidence          TEXT NOT NULL
+         );",
+    ),
 ];
 
 /// Apply any pending migrations against `conn`. Creates the
@@ -3348,7 +3375,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8, "fresh DB ends at v8");
+        assert_eq!(version, 9, "fresh DB ends at v9");
         let mut cols = conn
             .prepare("SELECT name FROM pragma_table_info('jobs') ORDER BY cid")
             .unwrap();
@@ -3386,7 +3413,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8, "re-running migrations stays at v8");
+        assert_eq!(version, 9, "re-running migrations stays at v9");
     }
 
     #[test]
@@ -3416,7 +3443,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let (state, worktree): (String, Option<String>) = conn
             .query_row(
                 "SELECT state, worktree_path FROM jobs WHERE job_id='j'",
@@ -3540,8 +3567,8 @@ mod v3_tests {
             )
             .unwrap();
         assert_eq!(
-            version, 8,
-            "fresh DB ends at v8 (Phase 2c reconciliation state)"
+            version, 9,
+            "fresh DB ends at v9 (Phase 2e dependency cache)"
         );
         for t in [
             "accounts",
@@ -3578,7 +3605,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e dependency cache)");
         let n: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_cooldowns'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1);
         // v4 tables still present (additive).
@@ -3610,7 +3637,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e dependency cache)");
         let sel: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='account_selections'",
@@ -3657,7 +3684,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e dependency cache)");
         // new table present
         let h: i64 = conn
             .query_row(
@@ -3709,7 +3736,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "fresh DB ends at v8 (Phase 2c reconciliation state)");
+        assert_eq!(v, 9, "fresh DB ends at v9 (Phase 2e dependency cache)");
         // both new tables present and empty
         for t in ["reconciliation_state", "reconciliation_decisions"] {
             let n: i64 = conn
@@ -3785,7 +3812,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "re-running migrations stays at v8");
+        assert_eq!(v, 9, "re-running migrations stays at v9");
     }
 
     #[test]
@@ -3847,7 +3874,7 @@ mod v3_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v, 8, "v7 DB upgraded to v8");
+        assert_eq!(v, 9, "v7 DB upgraded to v9");
         // Every seeded old row still readable.
         let (jstate, jstage): (String, String) = conn
             .query_row(
@@ -4296,6 +4323,33 @@ mod v3_tests {
             .await
             .unwrap();
         assert_eq!(out4, AccountEnableOutcome::NotFound);
+    }
+}
+
+#[cfg(test)]
+mod v9_tests {
+    use super::*;
+
+    #[test]
+    fn v9_creates_dependency_cache_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO dependency_edges
+               (downstream_issue, upstream_repo, upstream_issue, source_body_hash, checked_at)
+             VALUES (1, NULL, 2, 'h', '2026-01-01T00:00:00Z');
+             INSERT INTO dependency_resolution
+               (issue_number, status, reason_code, source_body_hash, checked_at, label_result, evidence)
+             VALUES (1, 'blocked', NULL, 'h', '2026-01-01T00:00:00Z', 'dependency-blocked', '{}');",
+        )
+        .unwrap();
+        let edges: i64 = conn
+            .query_row("SELECT count(*) FROM dependency_edges", [], |r| r.get(0))
+            .unwrap();
+        let res: i64 = conn
+            .query_row("SELECT count(*) FROM dependency_resolution", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((edges, res), (1, 1));
     }
 }
 

@@ -181,8 +181,7 @@ fn first_matching_reason(
     // filter than `provider_allow`. The review wrapper stamps the
     // implementer's provider into `provider_deny` so the reviewer is
     // always from a different provider (no soft diversity fallback).
-    if !policy.provider_deny.is_empty()
-        && policy.provider_deny.iter().any(|p| p == &cand.provider)
+    if !policy.provider_deny.is_empty() && policy.provider_deny.iter().any(|p| p == &cand.provider)
     {
         return Some(ExclusionReason::DeniedProvider);
     }

@@ -4,8 +4,8 @@
 
 use overmind::account_selector::{AccountPolicy, SelectionContext, SelectorCandidate};
 use overmind::review_stage::{
-    route_after_review, select_independent_reviewer, IndependentReviewerOutcome,
-    NeedsHumanReason, ReviewVerdict, RouteAfterReview,
+    route_after_review, select_independent_reviewer, IndependentReviewerOutcome, NeedsHumanReason,
+    ReviewVerdict, RouteAfterReview,
 };
 
 fn cand(id: &str, provider: &str) -> SelectorCandidate {

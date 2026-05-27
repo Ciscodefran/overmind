@@ -228,11 +228,7 @@ mod selector_tests {
             provider_deny: vec!["gemini".to_string()],
             ..Default::default()
         };
-        let cands = vec![
-            cand("a", "claude"),
-            cand("b", "gemini"),
-            cand("c", "codex"),
-        ];
+        let cands = vec![cand("a", "claude"), cand("b", "gemini"), cand("c", "codex")];
         let out = select_independent_reviewer("claude", &cands, &base, &ctx_for("review"));
         match out {
             IndependentReviewerOutcome::Selected(SelectionOutcome::Selected {
@@ -289,11 +285,7 @@ mod tests {
 
     #[test]
     fn failed_routes_to_needs_human_with_detail() {
-        let r = route_after_review(
-            ReviewVerdict::Failed,
-            None,
-            Some("runner timed out".into()),
-        );
+        let r = route_after_review(ReviewVerdict::Failed, None, Some("runner timed out".into()));
         assert_eq!(
             r,
             RouteAfterReview::NeedsHuman {

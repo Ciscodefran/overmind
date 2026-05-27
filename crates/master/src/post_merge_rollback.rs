@@ -178,8 +178,8 @@ mod tests {
 }
 
 /// AC3 inputs to the Rollback Gate. Pure data; caller observes each
-/// field from GitHub.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// field from GitHub. `Copy` is fine — two booleans only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RollbackGateInputs {
     /// Does the revert PR, when merged, restore `main` to the prior
     /// known-good SHA the master recorded before the offending merge?
@@ -189,7 +189,7 @@ pub struct RollbackGateInputs {
 }
 
 /// Why the Rollback Gate refused a revert.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum RollbackBlockReason {
     /// The revert PR would not actually restore the prior SHA.

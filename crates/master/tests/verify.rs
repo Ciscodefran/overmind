@@ -112,6 +112,7 @@ fn cfg_for_db(db_url: &str) -> MasterConfig {
                 stale_threshold_seconds: 30,
                 reaper_interval_seconds: 5,
             }),
+            reconciler: None,
         },
         workers: vec![],
         accounts: vec![],

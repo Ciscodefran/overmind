@@ -59,6 +59,13 @@ pub struct MasterSection {
     ///   - 0 < reaper_interval_seconds <= stale_threshold_seconds
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat: Option<HeartbeatConfig>,
+
+    /// Phase 2f (#149): Reconciler Loop cadence and trigger-secret env binding.
+    ///
+    /// Whole subsection is `Option`, so existing configs continue to load.
+    /// `validate()` enforces `interval_seconds > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciler: Option<ReconcilerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -195,6 +202,31 @@ fn default_stale_threshold_seconds() -> u64 {
 }
 fn default_reaper_interval_seconds() -> u64 {
     5
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcilerConfig {
+    #[serde(default = "default_reconciler_interval_seconds")]
+    pub interval_seconds: u64,
+    #[serde(default = "default_trigger_secret_env")]
+    pub trigger_secret_env: String,
+}
+
+impl Default for ReconcilerConfig {
+    fn default() -> Self {
+        Self {
+            interval_seconds: default_reconciler_interval_seconds(),
+            trigger_secret_env: default_trigger_secret_env(),
+        }
+    }
+}
+
+fn default_reconciler_interval_seconds() -> u64 {
+    60
+}
+fn default_trigger_secret_env() -> String {
+    "OVERMIND_TRIGGER_SECRET".to_string()
 }
 
 #[derive(Debug)]
@@ -352,6 +384,19 @@ pub fn validate(cfg: &MasterConfig, path: &Path) -> Result<(), ConfigError> {
         }
     }
 
+    if let Some(ref r) = cfg.master.reconciler {
+        if r.interval_seconds == 0 {
+            return Err(to_err(
+                "master.reconciler.interval_seconds must be > 0".to_string(),
+            ));
+        }
+        if r.trigger_secret_env.trim().is_empty() {
+            return Err(to_err(
+                "master.reconciler.trigger_secret_env must not be empty".to_string(),
+            ));
+        }
+    }
+
     let mut seen = std::collections::HashSet::<&str>::new();
     for (idx, w) in cfg.workers.iter().enumerate() {
         if w.id.trim().is_empty() {
@@ -492,6 +537,13 @@ impl MasterConfig {
     /// `map(..).unwrap_or(30)` patterns scattered across callers.
     pub fn heartbeat_settings(&self) -> HeartbeatConfig {
         self.master.heartbeat.clone().unwrap_or_default()
+    }
+
+    /// Capability: reconciler cadence/secret-env knobs with Phase 2f
+    /// (#149) defaults applied. Replaces ad-hoc `.unwrap_or_default()`
+    /// at callers (daemon startup).
+    pub fn reconciler_settings(&self) -> ReconcilerConfig {
+        self.master.reconciler.clone().unwrap_or_default()
     }
 
     /// Capability: resolve a *bootstrap-capable* Worker — present,
@@ -1150,6 +1202,55 @@ workers: []
         assert_eq!(hb.interval_seconds, 7);
         assert_eq!(hb.stale_threshold_seconds, 30);
         assert_eq!(hb.reaper_interval_seconds, 5);
+    }
+
+    const RECONCILER_FULL: &str = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  reconciler:
+    interval_seconds: 30
+    trigger_secret_env: "MY_SECRET"
+workers: []
+"#;
+
+    #[test]
+    fn reconciler_settings_defaults_when_absent() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        let r = cfg.reconciler_settings();
+        assert_eq!(r.interval_seconds, 60);
+        assert_eq!(r.trigger_secret_env, "OVERMIND_TRIGGER_SECRET");
+    }
+
+    #[test]
+    fn reconciler_settings_uses_explicit_values() {
+        let cfg: MasterConfig = serde_yml::from_str(RECONCILER_FULL).expect("parse");
+        let r = cfg.reconciler_settings();
+        assert_eq!(r.interval_seconds, 30);
+        assert_eq!(r.trigger_secret_env, "MY_SECRET");
+    }
+
+    #[test]
+    fn reconciler_interval_zero_rejected() {
+        let bad = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  reconciler:
+    interval_seconds: 0
+workers: []
+"#;
+        let cfg: MasterConfig = serde_yml::from_str(bad).expect("parse");
+        let err = validate(&cfg, std::path::Path::new("test")).unwrap_err();
+        assert!(format!("{err:?}").contains("reconciler.interval_seconds"));
     }
 
     const BOOTSTRAP_FIXTURE: &str = r#"

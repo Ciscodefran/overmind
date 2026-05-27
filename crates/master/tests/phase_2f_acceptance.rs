@@ -30,7 +30,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn policy_static() -> &'static PolicyInputs {
-    Box::leak(Box::new(PolicyInputs::for_test()))
+    // OnceLock so repeated calls (across tests, loops, future additions)
+    // never accumulate leaked allocations. The PolicyInputs lives for
+    // the whole test binary's lifetime, which is what `'static` requires.
+    static POLICY: std::sync::OnceLock<PolicyInputs> = std::sync::OnceLock::new();
+    POLICY.get_or_init(PolicyInputs::for_test)
 }
 
 fn all_green_for(policy: &'static PolicyInputs) -> MergeGateInputs<'static> {

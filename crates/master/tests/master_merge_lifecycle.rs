@@ -3,7 +3,7 @@
 //! serialization, and post-merge invalidation of remaining candidates.
 
 use overmind::auto_merge_dry_run::{DryRunVerdict, MergeMethod, PolicyInputs};
-use overmind::master_merge_stage::{DrainOutcome, try_drain_one};
+use overmind::master_merge_stage::{try_drain_one, DrainOutcome};
 use overmind::merge_executor::{FakeMergeExecutor, MergeOutcome};
 use overmind::merge_gate::{BaseCiStatus, MergeGateDecision, MergeGateInputs};
 use overmind::merge_queue::{CandidateId, MergeQueue};
@@ -83,8 +83,7 @@ async fn queue_is_serialized_one_at_a_time_across_drains() {
     for expected in [CandidateId(301), CandidateId(302), CandidateId(303)] {
         // Simulate the master clearing the mark for the new head.
         q.take_requalification(expected);
-        let out =
-            try_drain_one(&mut q, MergeMethod::Squash, &exec, |_id| all_green(policy)).await;
+        let out = try_drain_one(&mut q, MergeMethod::Squash, &exec, |_id| all_green(policy)).await;
         match out {
             DrainOutcome::Attempted {
                 candidate,

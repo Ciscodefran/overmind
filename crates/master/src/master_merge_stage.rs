@@ -11,7 +11,7 @@
 
 use crate::auto_merge_dry_run::MergeMethod;
 use crate::merge_executor::{MergeExecutor, MergeOutcome};
-use crate::merge_gate::{MergeGateDecision, MergeGateInputs, evaluate_merge_gate};
+use crate::merge_gate::{evaluate_merge_gate, MergeGateDecision, MergeGateInputs};
 use crate::merge_queue::{CandidateId, MergeQueue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

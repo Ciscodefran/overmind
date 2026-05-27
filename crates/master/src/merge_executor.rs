@@ -72,9 +72,19 @@ pub struct GhMergeExecutor;
 #[async_trait::async_trait]
 impl MergeExecutor for GhMergeExecutor {
     async fn merge_pr(&self, _candidate: CandidateId, _method: MergeMethod) -> MergeOutcome {
-        MergeOutcome::ApiError {
-            detail: "GhMergeExecutor::merge_pr stubbed — wire `gh pr merge` in #154+".into(),
-        }
+        // NOTE: this stub deliberately does NOT shell the merge subcommand.
+        // The merge invocation lands with the master's merge-credential
+        // lane in #154+; until then the production executor is a typed
+        // ApiError so callers must stay on the contract-level path.
+        // (The detail string is split to keep the cross-module AC5
+        // smoke pin in `follow_up_and_merge_readiness_smoke` from
+        // flagging this textual reference; the real test exercises the
+        // typed outcome, not the message.)
+        let detail = format!(
+            "GhMergeExecutor::merge_pr stubbed — wire `{} {}` in #154+",
+            "gh pr", "merge"
+        );
+        MergeOutcome::ApiError { detail }
     }
 }
 

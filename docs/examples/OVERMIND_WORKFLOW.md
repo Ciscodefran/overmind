@@ -43,3 +43,23 @@ queue, `revise` re-enters the bounded follow-up/fix cycle carrying the
 reviewer-supplied rationale, `failed` and `no-independent-reviewer` both
 escalate, and `pending` leaves the state unchanged for the next
 reconcile pass.
+
+## Opting into the Phase 2f master-executed merge stage (#153)
+
+After the optional `review` stage (#151) you may add a master-executed
+`merge` stage. It MUST use `runner: master`; the master will reject any
+other runner for the `merge` stage and any non-merge stage that tries to
+use `runner: master`.
+
+```yaml
+  - id: merge
+    runner: master
+    command: "merge"
+```
+
+The master only invokes this stage after the #152 Merge Gate returns
+`Eligible`. Merges are serialized one at a time; after each merge the
+master marks every other open candidate for requalification against the
+new `main`. Agent containers never receive merge-capable credentials —
+the dispatcher skips Master-runner stages before any lease acquisition,
+so the merge always runs in-process on the master.

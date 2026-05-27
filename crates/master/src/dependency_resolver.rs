@@ -122,7 +122,7 @@ fn classify(
     }
     let mut all_resolved = true;
     for e in edges {
-        match blocker_state(e, by_num) {
+        match blocker_state(e, by_num, cycle_members) {
             BlockerState::Resolved => {}
             BlockerState::OpenBlocked => all_resolved = false,
             BlockerState::Attention(r) => return DependencyStatus::Attention(r),
@@ -137,7 +137,7 @@ fn classify(
 
 enum BlockerState { Resolved, OpenBlocked, Attention(AttentionReason) }
 
-fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>) -> BlockerState {
+fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>, cycle_members: &std::collections::BTreeSet<u64>) -> BlockerState {
     // Cross-repo refs are conservative in v1: the #144 adapter only
     // populates same-repo facts, so a cross-repo ref is untrusted.
     if e.repo.is_some() {
@@ -146,6 +146,9 @@ fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>) -> Bloc
     let Some(up) = by_num.get(&e.number) else {
         return BlockerState::Attention(AttentionReason::MissingRef);
     };
+    if cycle_members.contains(&e.number) {
+        return BlockerState::Attention(AttentionReason::UntrustedUpstream);
+    }
     if up.open {
         return BlockerState::OpenBlocked;
     }
@@ -199,4 +202,23 @@ fn detect_cycles(
         }
     }
     members
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::*;
+    #[test]
+    fn all_reason_codes_unique() {
+        let all = [
+            AttentionReason::NotPlannedBlocker, AttentionReason::MissingRef,
+            AttentionReason::UnreadableRef, AttentionReason::DuplicateRefs,
+            AttentionReason::SelfDependency, AttentionReason::Cycle,
+            AttentionReason::AmbiguousDuplicate, AttentionReason::UntrustedUpstream,
+        ];
+        let mut codes: Vec<&str> = all.iter().map(|r| r.code()).collect();
+        codes.sort();
+        let n = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "reason codes must be unique");
+    }
 }

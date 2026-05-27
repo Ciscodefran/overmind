@@ -57,10 +57,37 @@ where
     }
     // AC2: gate said eligible — claim and perform the merge.
     let claimed = queue.claim_head().expect("head was visible above");
+
+    // Cancellation safety: if the executor's `.await` is cancelled
+    // (shutdown, timeout, surrounding `tokio::select!`) the function
+    // returns mid-flight WITHOUT reaching the explicit release call
+    // below. That would strand the queue's in_flight slot at
+    // `Some(claimed)` forever and brick every subsequent drain
+    // (`claim_head` returns None while in flight). A Drop guard
+    // running `release_after_merge` on unwind/cancel/normal-return
+    // makes the release unconditional. `success` is flipped to true
+    // only after the await resolves with `MergeOutcome::Merged`, so a
+    // cancelled merge releases the slot WITHOUT marking the rest of
+    // the queue for requalification.
+    struct MergeReleaseGuard<'a> {
+        queue: &'a mut MergeQueue,
+        claimed: CandidateId,
+        success: bool,
+    }
+    impl<'a> Drop for MergeReleaseGuard<'a> {
+        fn drop(&mut self) {
+            self.queue.release_after_merge(self.claimed, self.success);
+        }
+    }
+    let mut guard = MergeReleaseGuard {
+        queue,
+        claimed,
+        success: false,
+    };
     let outcome = executor.merge_pr(claimed, method).await;
-    // AC3/AC4: release the slot; on success, mark every other
-    // candidate for requalification.
-    queue.release_after_merge(claimed, matches!(outcome, MergeOutcome::Merged));
+    guard.success = matches!(outcome, MergeOutcome::Merged);
+    drop(guard);
+
     DrainOutcome::Attempted {
         candidate: claimed,
         outcome,
@@ -192,5 +219,70 @@ mod tests {
                 (CandidateId(31), MergeMethod::Squash),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_merge_releases_in_flight_without_marking_others() {
+        // Reviewer concern: if the executor's `.await` is cancelled
+        // mid-flight, the explicit release would never run and the
+        // in_flight slot would brick the queue. The Drop-guard release
+        // protects against this — simulate the cancellation by aborting
+        // a tokio task partway through a slow executor call.
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct BlockingExec {
+            wake_to_block: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl crate::merge_executor::MergeExecutor for BlockingExec {
+            async fn merge_pr(
+                &self,
+                _: CandidateId,
+                _: MergeMethod,
+            ) -> crate::merge_executor::MergeOutcome {
+                self.wake_to_block.notified().await;
+                // Never resolves in this test — the task is aborted first.
+                crate::merge_executor::MergeOutcome::Merged
+            }
+        }
+
+        let policy: &'static PolicyInputs = Box::leak(Box::new(PolicyInputs::for_test()));
+        let q = Arc::new(tokio::sync::Mutex::new(MergeQueue::new()));
+        {
+            let mut g = q.lock().await;
+            g.enqueue(CandidateId(50));
+            g.enqueue(CandidateId(51));
+        }
+        let exec = Arc::new(BlockingExec {
+            wake_to_block: Arc::new(Notify::new()),
+        });
+
+        let q_ref = q.clone();
+        let exec_ref = exec.clone();
+        let handle = tokio::spawn(async move {
+            let mut guard = q_ref.lock().await;
+            try_drain_one(&mut guard, MergeMethod::Squash, &*exec_ref, |id| {
+                all_green_for(id, policy)
+            })
+            .await
+        });
+        // Give the task a moment to claim the head and hit the await.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        handle.abort();
+        let _ = handle.await; // cancelled
+
+        // Queue must be unbricked: in_flight cleared by the Drop guard.
+        let g = q.lock().await;
+        assert_eq!(g.in_flight(), None, "Drop guard must clear in_flight");
+        // Cancellation did NOT mark the remaining candidate for
+        // requalification (success was never flipped to true).
+        assert!(
+            g.requalification_marks().is_empty(),
+            "cancelled merge must not mark others"
+        );
+        // The claimed candidate (50) is gone from the queue; the next
+        // call would resume with 51 at the head.
+        assert_eq!(g.head(), Some(CandidateId(51)));
     }
 }

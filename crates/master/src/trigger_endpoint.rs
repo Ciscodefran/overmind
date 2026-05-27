@@ -55,7 +55,7 @@ pub fn classify_request(req_bytes: &[u8], expected_secret: &str) -> HandleOutcom
             Some(p) => p,
             None => return HandleOutcome::Malformed,
         };
-        if name.to_ascii_lowercase() == SECRET_HEADER {
+        if name.trim().eq_ignore_ascii_case(SECRET_HEADER) {
             got_secret = Some(value.trim());
         }
     }
@@ -99,41 +99,49 @@ pub async fn handle_connection(
     expected_secret: Arc<String>,
     coal: Arc<Coalescer>,
 ) {
-    let mut buf = vec![0u8; MAX_REQUEST_BYTES];
-    let read_n = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        stream.read(&mut buf),
-    )
-    .await
-    {
-        Ok(Ok(n)) => n,
-        _ => {
-            let _ = stream
-                .write_all(response_for(&HandleOutcome::Malformed))
-                .await;
-            return;
+    // TCP is stream-oriented; one read() may return a partial request if the
+    // client splits headers across packets. Loop until we see the end-of-headers
+    // CRLF-CRLF or hit MAX_REQUEST_BYTES (which then classifies as Malformed).
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 512];
+    loop {
+        let read_n =
+            match tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut tmp))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => {
+                    let _ = stream
+                        .write_all(response_for(&HandleOutcome::Malformed))
+                        .await;
+                    return;
+                }
+            };
+        buf.extend_from_slice(&tmp[..read_n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
         }
-    };
-    if read_n == 0 {
-        let _ = stream
-            .write_all(response_for(&HandleOutcome::Malformed))
-            .await;
-        return;
+        if buf.len() >= MAX_REQUEST_BYTES {
+            break;
+        }
     }
-    let outcome = classify_request(&buf[..read_n], &expected_secret);
+    let outcome = classify_request(&buf, &expected_secret);
 
     match outcome {
         HandleOutcome::Accepted => coal.notify(WakeKind::Trigger),
         HandleOutcome::BadSecret => {
-            // Audit the rejection without waking. We re-use the coalescer's
-            // last-kind stamp by routing through a side-channel emitter so we
-            // don't accidentally trigger a real pass. See note below.
-            tracing::warn!(
-                target: "overmind::reconciler",
-                "{{\"kind\":\"trigger-bad-secret\",\"at\":\"{}\"}}",
-                chrono::Utc::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            );
+            // Audit the rejection without waking. Build the same
+            // ReconcilerAuditEvent the consumer uses so the operator audit
+            // schema stays single-sourced.
+            let ev = crate::reconciler_loop::ReconcilerAuditEvent {
+                kind: WakeKind::TriggerBadSecret,
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                pass_id: None,
+                outcome: None,
+            };
+            if let Ok(line) = serde_json::to_string(&ev) {
+                tracing::warn!(target: "overmind::reconciler", "{line}");
+            }
         }
         _ => {}
     }

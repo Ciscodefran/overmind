@@ -115,10 +115,13 @@ pub async fn run_consumer<P: ReconcilerPass + ?Sized>(
     loop {
         tokio::select! {
             _ = coal.notify.notified() => {
-                // Consume the pending flag BEFORE running so a notify arriving
-                // mid-pass re-arms the next iteration (= one follow-up pass).
-                coal.pending.store(false, Ordering::Release);
+                // Snapshot the wake kind BEFORE releasing `pending` so a
+                // concurrent notify() racing in can't overwrite last_kind
+                // before this iteration audits it. Then release `pending`
+                // so a notify arriving mid-pass re-arms the next iteration
+                // (= one follow-up pass).
                 let kind = coal.take_kind();
+                coal.pending.store(false, Ordering::Release);
                 let started_at = chrono::Utc::now()
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let outcome = pass.run_once().await;

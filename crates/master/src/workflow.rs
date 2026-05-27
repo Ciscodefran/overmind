@@ -19,9 +19,14 @@ use std::path::{Path, PathBuf};
 /// The only Workflow Manifest version Phase 2a supports.
 pub const SUPPORTED_VERSION: u32 = 1;
 
-/// The fixed Phase 2a stage order. The master validates by these ids
+/// The Phase 2a base workflow: `plan -> execute -> verify`. Loaded
+/// as-is by every existing manifest. The master validates by these ids
 /// (and the runner contract), never by provider.
-pub const PHASE_2A_STAGE_IDS: [&str; 3] = ["plan", "execute", "verify"];
+pub const PHASE_2_BASE_STAGE_IDS: [&str; 3] = ["plan", "execute", "verify"];
+
+/// Phase 2f (#151) full workflow: base + `review`. Manifests opting
+/// into the Autonomous Merge Loop declare all four stages.
+pub const PHASE_2F_FULL_STAGE_IDS: [&str; 4] = ["plan", "execute", "verify", "review"];
 
 /// Generic stage runner. Adding a provider here must not introduce
 /// provider-specific dispatcher branches elsewhere — the master depends
@@ -356,11 +361,14 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
         });
     }
     let ids: Vec<&str> = m.stages.iter().map(|s| s.id.as_str()).collect();
-    if ids != PHASE_2A_STAGE_IDS {
+    // Phase 2f (#151): accept either the Phase 2a base (3-stage) or the
+    // full Phase 2f (4-stage) shape. Anything else is unsupported.
+    let ok = ids == PHASE_2_BASE_STAGE_IDS || ids == PHASE_2F_FULL_STAGE_IDS;
+    if !ok {
         return Err(WorkflowError::UnsupportedShape {
             path: path.to_path_buf(),
             detail: format!(
-                "stages {ids:?} unsupported; Phase 2a requires fixed plan -> execute -> verify"
+                "stages {ids:?} unsupported; Phase 2 supports plan -> execute -> verify [-> review]"
             ),
         });
     }
@@ -568,7 +576,7 @@ mod load_tests {
                 .iter()
                 .map(|s| s.id.as_str())
                 .collect::<Vec<_>>(),
-            PHASE_2A_STAGE_IDS
+            PHASE_2_BASE_STAGE_IDS
         );
         assert_eq!(loaded.manifest.stages[0].runner, Runner::Claude);
         assert_eq!(loaded.manifest.stages[2].runner, Runner::Shell);
@@ -654,6 +662,38 @@ mod load_tests {
         assert_eq!(y, "a: 1\n");
         assert!(split_frontmatter("no fence\n").is_none());
         assert!(split_frontmatter("---\nunterminated\n").is_none());
+    }
+
+    // ---- Phase 2f (#151) optional `review` 4th stage --------------------
+
+    const VALID_4_STAGE: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: claude\n    prompt_template: \"p {{ issue_number }}\"\n  - id: execute\n    runner: claude\n    prompt_template: \"e {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n  - id: review\n    runner: claude\n    prompt_template: \"r {{ issue_number }}\"\n---\n";
+
+    #[test]
+    fn four_stage_manifest_with_review_loads() {
+        let f = write_tmp(VALID_4_STAGE);
+        let loaded = load(f.path()).expect("4-stage manifest should load");
+        assert_eq!(loaded.manifest.stages.len(), 4);
+        assert_eq!(loaded.manifest.stages[3].id, "review");
+        assert_eq!(loaded.manifest.stages[3].runner, Runner::Claude);
+    }
+
+    #[test]
+    fn five_stage_manifest_rejected() {
+        // Append a bogus 5th stage so the shape is no longer one of the
+        // two supported lists.
+        let bad = "---\nversion: 1\nstages:\n  - id: plan\n    runner: claude\n    prompt_template: \"p\"\n  - id: execute\n    runner: claude\n    prompt_template: \"e\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n  - id: review\n    runner: claude\n    prompt_template: \"r\"\n  - id: extra\n    runner: shell\n    command: \"true\"\n---\n";
+        let f = write_tmp(bad);
+        let err = load(f.path()).expect_err("5-stage manifest must be rejected");
+        assert!(matches!(err, WorkflowError::UnsupportedShape { .. }));
+    }
+
+    #[test]
+    fn three_stage_manifest_still_loads() {
+        // Regression guard: existing 3-stage manifests must not be broken
+        // by Phase 2f's 4-stage extension.
+        const VALID_3_STAGE: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: claude\n    prompt_template: \"p {{ issue_number }}\"\n  - id: execute\n    runner: claude\n    prompt_template: \"e {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n";
+        let f = write_tmp(VALID_3_STAGE);
+        assert!(load(f.path()).is_ok());
     }
 }
 

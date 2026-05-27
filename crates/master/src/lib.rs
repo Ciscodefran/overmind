@@ -34,6 +34,7 @@ pub mod lane;
 pub mod lane_resource_isolation;
 pub mod merge_gate;
 pub mod merge_policy_loader;
+pub mod merge_queue;
 pub mod merge_readiness_evidence;
 pub mod nfs;
 pub mod pending_attach;

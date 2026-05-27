@@ -1,4 +1,4 @@
-use overmind::dependency_parser::{parse_blocked_by, DepBlock, DependencyRef};
+use overmind::dependency_parser::{parse_blocked_by, DepBlock, DependencyRef, DepParseError};
 
 #[test]
 fn no_section_is_root() {
@@ -36,5 +36,56 @@ fn cross_repo_refs_parse_as_edges() {
 #[test]
 fn none_sentinel_body_is_root() {
     let body = "## Blocked by\n\nNone - can start immediately\n";
+    assert_eq!(parse_blocked_by(body).unwrap(), DepBlock::Root);
+}
+
+#[test]
+fn checklist_bullet_is_malformed() {
+    let body = "## Blocked by\n\n- [ ] #142\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::MalformedBullet { .. }
+    ));
+}
+
+#[test]
+fn url_bullet_is_malformed() {
+    let body = "## Blocked by\n\n- https://github.com/o/r/issues/142\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::MalformedBullet { .. }
+    ));
+}
+
+#[test]
+fn comma_separated_refs_are_malformed() {
+    let body = "## Blocked by\n\n- #142, #143\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::MalformedBullet { .. }
+    ));
+}
+
+#[test]
+fn prose_in_section_is_rejected() {
+    let body = "## Blocked by\n\nThis depends on the parser work.\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::ProseInSection { .. }
+    ));
+}
+
+#[test]
+fn duplicate_refs_rejected() {
+    let body = "## Blocked by\n\n- #142\n- #142\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::DuplicateRef { .. }
+    ));
+}
+
+#[test]
+fn empty_section_is_root() {
+    let body = "## Blocked by\n\n## Next heading\n- #1\n";
     assert_eq!(parse_blocked_by(body).unwrap(), DepBlock::Root);
 }

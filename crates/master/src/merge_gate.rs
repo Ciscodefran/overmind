@@ -132,6 +132,82 @@ pub fn evaluate_merge_gate(inputs: MergeGateInputs<'_>) -> MergeGateDecision {
     }
 }
 
+/// Operator-readable audit line shape for a Merge Gate decision.
+/// Stable across the master + ops tooling so the same JSON is
+/// recoverable from logs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeGateAudit {
+    pub decision: MergeGateDecision,
+    pub evaluator_at: String,
+    /// Sha256 hex of the PolicyInputs (only when a policy was supplied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_hash: Option<String>,
+}
+
+/// Build an audit shape from a decision + optional hashed policy + now.
+/// `evaluator_at` is RFC3339 (millisecond precision); the caller passes
+/// the time so audit replay/golden tests stay deterministic.
+pub fn build_audit(
+    decision: MergeGateDecision,
+    policy_hash: Option<String>,
+    now_rfc3339: String,
+) -> MergeGateAudit {
+    MergeGateAudit {
+        decision,
+        evaluator_at: now_rfc3339,
+        policy_hash,
+    }
+}
+
+/// JSON line render (single-line, no trailing newline).
+pub fn render_audit_json(audit: &MergeGateAudit) -> String {
+    serde_json::to_string(audit).unwrap_or_else(|e| {
+        format!(
+            "{{\"render_error\":\"{}\"}}",
+            e.to_string().replace('"', "\\\"")
+        )
+    })
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn eligible_audit_renders_stable_shape() {
+        let a = build_audit(
+            MergeGateDecision::Eligible,
+            Some("abcdef0123456789".into()),
+            "2026-05-27T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"decision\":\"eligible\""));
+        assert!(s.contains("\"evaluator_at\":\"2026-05-27T00:00:00.000Z\""));
+        assert!(s.contains("\"policy_hash\":\"abcdef0123456789\""));
+    }
+
+    #[test]
+    fn blocked_audit_lists_reasons() {
+        let a = build_audit(
+            MergeGateDecision::Blocked {
+                reasons: vec![
+                    BlockReason::PrNotUpToDateWithMain,
+                    BlockReason::ReviewNotApproved {
+                        observed: ReviewVerdict::Revise,
+                    },
+                ],
+            },
+            None,
+            "2026-05-27T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"decision\":\"blocked\""));
+        assert!(s.contains("pr_not_up_to_date_with_main"));
+        assert!(s.contains("review_not_approved"));
+        assert!(!s.contains("policy_hash"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

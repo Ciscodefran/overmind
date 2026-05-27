@@ -78,3 +78,125 @@ impl DependencyStatus {
         }
     }
 }
+
+/// Resolve every issue in the bounded set. Pure: deterministic in input.
+/// `facts` is the full reconciliation set; refs resolve within it only.
+pub fn resolve_all(facts: &[IssueFacts]) -> Vec<LabelDecision> {
+    let by_num: BTreeMap<u64, &IssueFacts> = facts.iter().map(|f| (f.number, f)).collect();
+    let cycle_members = detect_cycles(facts, &by_num);
+
+    let mut out = Vec::with_capacity(facts.len());
+    for f in facts {
+        let status = classify(f, &by_num, &cycle_members);
+        out.push(LabelDecision { issue: f.number, desired: status.desired_label(), status });
+    }
+    out
+}
+
+fn classify(
+    f: &IssueFacts,
+    by_num: &BTreeMap<u64, &IssueFacts>,
+    cycle_members: &std::collections::BTreeSet<u64>,
+) -> DependencyStatus {
+    if !f.is_afk_slice {
+        return DependencyStatus::NotAfk;
+    }
+    if cycle_members.contains(&f.number) {
+        return DependencyStatus::Attention(AttentionReason::Cycle);
+    }
+    let edges = match &f.block {
+        None => return DependencyStatus::Attention(AttentionReason::UnreadableRef),
+        Some(DepBlock::Root) => return DependencyStatus::Ready,
+        Some(DepBlock::Edges(e)) => e,
+    };
+    if edges.iter().any(|e| e.repo.is_none() && e.number == f.number) {
+        return DependencyStatus::Attention(AttentionReason::SelfDependency);
+    }
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in edges {
+            if !seen.insert((&e.repo, e.number)) {
+                return DependencyStatus::Attention(AttentionReason::DuplicateRefs);
+            }
+        }
+    }
+    let mut all_resolved = true;
+    for e in edges {
+        match blocker_state(e, by_num) {
+            BlockerState::Resolved => {}
+            BlockerState::OpenBlocked => all_resolved = false,
+            BlockerState::Attention(r) => return DependencyStatus::Attention(r),
+        }
+    }
+    if all_resolved {
+        DependencyStatus::Resolved
+    } else {
+        DependencyStatus::Blocked
+    }
+}
+
+enum BlockerState { Resolved, OpenBlocked, Attention(AttentionReason) }
+
+fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>) -> BlockerState {
+    // Cross-repo refs are conservative in v1: the #144 adapter only
+    // populates same-repo facts, so a cross-repo ref is untrusted.
+    if e.repo.is_some() {
+        return BlockerState::Attention(AttentionReason::UntrustedUpstream);
+    }
+    let Some(up) = by_num.get(&e.number) else {
+        return BlockerState::Attention(AttentionReason::MissingRef);
+    };
+    if up.open {
+        return BlockerState::OpenBlocked;
+    }
+    match up.closed_reason.as_deref() {
+        Some("completed") => BlockerState::Resolved,
+        Some("not_planned") => BlockerState::Attention(AttentionReason::NotPlannedBlocker),
+        Some("duplicate") => duplicate_target_state(up, by_num),
+        _ => BlockerState::Attention(AttentionReason::UnreadableRef),
+    }
+}
+
+fn duplicate_target_state(up: &IssueFacts, by_num: &BTreeMap<u64, &IssueFacts>) -> BlockerState {
+    match up.duplicate_of.as_slice() {
+        [single] if single.repo.is_none() => match by_num.get(&single.number) {
+            None => BlockerState::Attention(AttentionReason::AmbiguousDuplicate),
+            Some(t) if t.open => BlockerState::OpenBlocked,
+            Some(t) if t.closed_reason.as_deref() == Some("completed") => BlockerState::Resolved,
+            Some(_) => BlockerState::Attention(AttentionReason::AmbiguousDuplicate),
+        },
+        _ => BlockerState::Attention(AttentionReason::AmbiguousDuplicate),
+    }
+}
+
+fn detect_cycles(
+    facts: &[IssueFacts],
+    by_num: &BTreeMap<u64, &IssueFacts>,
+) -> std::collections::BTreeSet<u64> {
+    use std::collections::BTreeSet;
+    fn reaches_self(
+        start: u64,
+        cur: u64,
+        by_num: &BTreeMap<u64, &IssueFacts>,
+        seen: &mut BTreeSet<u64>,
+    ) -> bool {
+        let Some(f) = by_num.get(&cur) else { return false };
+        let Some(DepBlock::Edges(edges)) = &f.block else { return false };
+        for e in edges {
+            if e.repo.is_some() { continue; }
+            if e.number == start { return true; }
+            if seen.insert(e.number) && reaches_self(start, e.number, by_num, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    let mut members = BTreeSet::new();
+    for f in facts {
+        let mut seen = BTreeSet::new();
+        if reaches_self(f.number, f.number, by_num, &mut seen) {
+            members.insert(f.number);
+        }
+    }
+    members
+}

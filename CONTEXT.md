@@ -384,6 +384,10 @@ _Avoid_: dispatch loop, scheduler, cron
 The authenticated `POST /reconcile` HTTP endpoint on `master.bind_addr` that wakes the Reconciler Loop. Requires the `X-Overmind-Trigger-Secret` header to match the value resolved from `master.reconciler.trigger_secret_env` (default env var `OVERMIND_TRIGGER_SECRET`). Bad/missing secrets reject with `401` and emit an audit record without waking.
 _Avoid_: webhook, callback, ingest
 
+**Reconcile Trigger Workflow**:
+The repository-side GitHub Actions workflow (`.github/workflows/reconcile-trigger.yml`) that POSTs to the master Trigger Endpoint on `issues(labeled)`, `check_suite(completed)`, `pull_request_review(submitted)`, and `push` to `main`. Failure of this workflow is recoverable via the periodic Reconciler Loop safety net (#149). Secret is carried in env from the masked `secrets.OVERMIND_TRIGGER_SECRET`; endpoint URL from the `vars.OVERMIND_MASTER_URL` repo variable.
+_Avoid_: webhook, callback, dispatch trigger
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

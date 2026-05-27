@@ -1,0 +1,53 @@
+name: reconcile-trigger
+# Phase 2f (#150): wake the master Reconciler Loop on GitHub events.
+# The periodic Reconciler Loop (default 60s) remains the safety net for
+# any event this workflow misses or drops.
+on:
+  issues:
+    types: [labeled]
+  check_suite:
+    types: [completed]
+  pull_request_review:
+    types: [submitted]
+  push:
+    branches: [main]
+
+jobs:
+  reconcile:
+    name: reconcile-trigger
+    runs-on: [self-hosted, linux, x64, overmind]
+    steps:
+      - name: POST /reconcile
+        # Pass the secret through an env var so it never lands on the
+        # process command line (GitHub Actions also auto-masks secret
+        # values in logs; the env-var pattern is a second layer).
+        # `curl --fail-with-body` returns a non-zero exit on any non-2xx
+        # response, making endpoint failure a visible workflow failure.
+        # The periodic Reconciler Loop is the documented recovery path
+        # for a missed/dropped event — see docs/event-to-reconcile-contract.md.
+        env:
+          OVERMIND_TRIGGER_SECRET: ${{ secrets.OVERMIND_TRIGGER_SECRET }}
+          OVERMIND_MASTER_URL: ${{ vars.OVERMIND_MASTER_URL }}
+        run: |
+          set -euo pipefail
+          # Operator setup not done yet (secret or URL unset) — log a
+          # warning and skip the wake. This is not an endpoint failure;
+          # the master's periodic Reconciler Loop is the recovery path
+          # until the operator configures the workflow. Endpoint failure
+          # ONCE configured is treated as a visible workflow failure via
+          # `curl --fail-with-body` below.
+          if [ -z "${OVERMIND_TRIGGER_SECRET}" ]; then
+            echo "::warning::OVERMIND_TRIGGER_SECRET repo secret is unset; skipping wake (periodic Reconciler Loop covers this)"
+            exit 0
+          fi
+          if [ -z "${OVERMIND_MASTER_URL}" ]; then
+            echo "::warning::OVERMIND_MASTER_URL repo variable is unset; skipping wake (periodic Reconciler Loop covers this)"
+            exit 0
+          fi
+          curl \
+            --silent --show-error --fail-with-body \
+            --max-time 10 \
+            --request POST \
+            --header "X-Overmind-Trigger-Secret: ${OVERMIND_TRIGGER_SECRET}" \
+            --header "Content-Length: 0" \
+            "${OVERMIND_MASTER_URL%/}/reconcile"

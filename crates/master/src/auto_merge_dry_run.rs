@@ -52,18 +52,13 @@ pub enum MissingPolicyClass {
 /// Phase 2f (#152) — default merge method the master uses when it
 /// performs the merge. Optional in the YAML policy; defaults to
 /// `Squash` which matches existing repo convention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeMethod {
+    #[default]
     Squash,
     Merge,
     Rebase,
-}
-
-impl Default for MergeMethod {
-    fn default() -> Self {
-        MergeMethod::Squash
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

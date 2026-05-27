@@ -283,11 +283,9 @@ mod tests {
         let d = evaluate_merge_gate(inp);
         match d {
             MergeGateDecision::Blocked { reasons } => {
-                assert!(
-                    reasons
-                        .iter()
-                        .any(|r| matches!(r, BlockReason::PrNotUpToDateWithMain))
-                );
+                assert!(reasons
+                    .iter()
+                    .any(|r| matches!(r, BlockReason::PrNotUpToDateWithMain)));
             }
             _ => panic!(),
         }
@@ -326,11 +324,9 @@ mod tests {
         let d = evaluate_merge_gate(inp);
         match d {
             MergeGateDecision::Blocked { reasons } => {
-                assert!(
-                    reasons
-                        .iter()
-                        .any(|r| matches!(r, BlockReason::DryRunNotEligible { .. }))
-                );
+                assert!(reasons
+                    .iter()
+                    .any(|r| matches!(r, BlockReason::DryRunNotEligible { .. })));
             }
             _ => panic!(),
         }

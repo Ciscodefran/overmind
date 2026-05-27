@@ -477,6 +477,13 @@ pub trait ReadyCandidateSource: Send + Sync {
     async fn list_ready(&self) -> anyhow::Result<Vec<u64>>;
 }
 
+/// Pre-dispatch dependency reconciliation seam (#145). Real impl wraps
+/// `dependency_reconcile::reconcile_dependencies`; tests use a fake.
+#[async_trait::async_trait]
+pub trait DependencyReconciler: Send + Sync {
+    async fn reconcile(&self, now: &str) -> anyhow::Result<()>;
+}
+
 /// Production source: shells `gh` exactly like workpad.rs::GhWorkpadStore.
 /// ONE bounded call, scoped with `-R <repo>` (do NOT rely on cwd).
 pub struct GhReadyCandidateSource {
@@ -936,6 +943,32 @@ pub async fn dispatch_once_reconciled(
     };
     let final_plan = DispatchPlan { actions, summary };
     Ok((final_plan, summary))
+}
+
+/// #145: dependency-aware ready-queue preflight. Runs dependency
+/// reconciliation ONCE, then delegates to the existing #72
+/// reconciliation-first `dispatch_once_reconciled` UNCHANGED. The
+/// preflight runs strictly before `dispatch_once_reconciled`'s
+/// `source.list_ready()`, so a stale `ready-for-agent` relabeled by the
+/// preflight never reaches candidate listing. A reconciliation infra
+/// failure maps to a dispatch error WITHOUT leasing any candidate (we
+/// return before any lease/DB write).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_once_dep_reconciled(
+    cfg: &crate::config::MasterConfig,
+    state: &crate::state::StateStore,
+    source: &dyn ReadyCandidateSource,
+    workpad: &dyn crate::workpad::WorkpadStore,
+    gh: &dyn crate::reconcile_guard::BoundedPrLookup,
+    reconciler: &dyn DependencyReconciler,
+    now: &str,
+) -> anyhow::Result<(DispatchPlan, DispatchSummary)> {
+    use anyhow::Context as _;
+    reconciler
+        .reconcile(now)
+        .await
+        .context("dependency reconciliation preflight (fail closed, no lease)")?;
+    dispatch_once_reconciled(cfg, state, source, workpad, gh, now).await
 }
 
 #[cfg(test)]

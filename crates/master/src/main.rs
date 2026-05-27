@@ -1255,6 +1255,21 @@ fn run_select_account(config_path: &std::path::Path, issue: i64, stage: &str) ->
     })
 }
 
+/// #145: real dependency-reconcile preflight adapter for the
+/// `dispatch-once` path. Wraps `reconcile_dependencies` over the bounded
+/// `gh`-backed `GhDependencySource`; a failure here aborts dispatch
+/// BEFORE any lease (fail-closed) via `dispatch_once_dep_reconciled`.
+struct GhReconciler<'a> {
+    gh: overmind::dependency_reconcile::GhDependencySource,
+    state: &'a overmind::state::StateStore,
+}
+#[async_trait::async_trait]
+impl overmind::dispatch::DependencyReconciler for GhReconciler<'_> {
+    async fn reconcile(&self, now: &str) -> anyhow::Result<()> {
+        overmind::dependency_reconcile::reconcile_dependencies(&self.gh, self.state, now).await
+    }
+}
+
 fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path) -> ExitCode {
     let cfg = match overmind::config::load_from_path(config_path) {
         Ok(c) => c,
@@ -1405,10 +1420,15 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             );
             return ExitCode::from(1);
         }
+        let repo_for_deps = repo.clone();
         let source = overmind::dispatch::GhReadyCandidateSource { repo };
         let now = overmind::protocol::now_rfc3339();
-        match overmind::dispatch::dispatch_once_reconciled(
-            &cfg, &state, &source, &workpad, &gh, &now,
+        let reconciler = GhReconciler {
+            gh: overmind::dependency_reconcile::GhDependencySource::new(repo_for_deps),
+            state: &state,
+        };
+        match overmind::dispatch::dispatch_once_dep_reconciled(
+            &cfg, &state, &source, &workpad, &gh, &reconciler, &now,
         )
         .await
         {

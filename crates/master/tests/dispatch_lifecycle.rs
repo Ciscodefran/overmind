@@ -1053,3 +1053,140 @@ async fn dispatch_once_reconciled_consults_workpad_and_bounded_gh() {
         "the Done (conflict) decision is recorded (AC6) — proves the wrapper consulted the real Workpad + bounded gh (AC2/AC4)"
     );
 }
+
+// ---- #145: dependency-reconcile preflight wrapper ----
+struct CountingReconciler {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail: bool,
+}
+#[async_trait::async_trait]
+impl overmind::dispatch::DependencyReconciler for CountingReconciler {
+    async fn reconcile(&self, _now: &str) -> anyhow::Result<()> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail {
+            anyhow::bail!("reconcile infra failure");
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dep_reconcile_runs_once_then_dispatches() {
+    let (_dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(2);
+    let src = FakeReadyCandidateSource { numbers: vec![910] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rec = CountingReconciler {
+        calls: calls.clone(),
+        fail: false,
+    };
+    let (plan, summary) = overmind::dispatch::dispatch_once_dep_reconciled(
+        &cfg, &store, &src, &wp, &gh, &rec, NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "reconcile runs exactly once"
+    );
+    assert_eq!(
+        summary.started, 1,
+        "clean no-op reconcile still dispatches: {plan:?}"
+    );
+    assert!(plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, DispatchAction::Start { issue_number: 910, .. })));
+}
+
+#[tokio::test]
+async fn dep_reconcile_infra_failure_aborts_without_lease() {
+    let (dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(2);
+    let src = FakeReadyCandidateSource { numbers: vec![910] };
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let rec = CountingReconciler {
+        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        fail: true,
+    };
+    let res = overmind::dispatch::dispatch_once_dep_reconciled(
+        &cfg, &store, &src, &wp, &gh, &rec, NOW,
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "preflight infra failure must surface as dispatch error"
+    );
+    let db = dir.path().join("state.db");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM account_leases WHERE released_at IS NULL"
+        ),
+        0,
+        "no lease acquired when preflight fails"
+    );
+}
+
+#[tokio::test]
+async fn dep_reconcile_prunes_stale_before_listing_never_leases() {
+    // Reconciler prunes #920 from the shared ready set BEFORE listing ⇒ #920 never leases.
+    let ready = std::sync::Arc::new(std::sync::Mutex::new(vec![910u64, 920u64]));
+    struct PruningReconciler(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+    #[async_trait::async_trait]
+    impl overmind::dispatch::DependencyReconciler for PruningReconciler {
+        async fn reconcile(&self, _now: &str) -> anyhow::Result<()> {
+            self.0.lock().unwrap().retain(|n| *n != 920);
+            Ok(())
+        }
+    }
+    struct SharedSource(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+    #[async_trait::async_trait]
+    impl overmind::dispatch::ReadyCandidateSource for SharedSource {
+        async fn list_ready(&self) -> anyhow::Result<Vec<u64>> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+    }
+    let (_dir, url) = tmp_url();
+    let store = StateStore::open(&url).await.unwrap();
+    store
+        .sync_accounts(&[acct("acct-a")], AuditActorKind::Master, NOW)
+        .await
+        .unwrap();
+    let (_f, cfg) = mk_cfg(2);
+    let wp = FakeWp::new();
+    let gh = FakeBoundedPrLookup { number: None };
+    let (plan, _summary) = overmind::dispatch::dispatch_once_dep_reconciled(
+        &cfg,
+        &store,
+        &SharedSource(ready.clone()),
+        &wp,
+        &gh,
+        &PruningReconciler(ready.clone()),
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, DispatchAction::Start { issue_number: 920, .. })),
+        "stale blocked #920 must not be leased: {plan:?}"
+    );
+}

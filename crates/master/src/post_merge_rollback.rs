@@ -351,3 +351,64 @@ mod audit_tests {
         assert!(s.contains("\"attempts\":1"));
     }
 }
+
+/// AC4: notification surface. Production wires a Telegram bot; tests
+/// use `FakeNotifier`; the daemon's startup wires `LogNotifier` until
+/// the Telegram token is configured.
+pub trait Notifier: Send + Sync {
+    fn notify_escalation(&self, audit: &PostMergeAudit);
+}
+
+/// Records every escalation call for tests.
+#[derive(Debug, Default)]
+pub struct FakeNotifier {
+    calls: std::sync::Mutex<Vec<PostMergeAudit>>,
+}
+
+impl FakeNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn calls(&self) -> Vec<PostMergeAudit> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Notifier for FakeNotifier {
+    fn notify_escalation(&self, audit: &PostMergeAudit) {
+        self.calls.lock().unwrap().push(audit.clone());
+    }
+}
+
+/// Production stub: emits a `tracing::warn!` line until the Telegram
+/// wire lands. Operators see the escalation in `journalctl` immediately.
+#[derive(Debug, Default)]
+pub struct LogNotifier;
+
+impl Notifier for LogNotifier {
+    fn notify_escalation(&self, audit: &PostMergeAudit) {
+        let line = render_audit_json(audit);
+        tracing::warn!(target: "overmind::rollback", "{line}");
+    }
+}
+
+#[cfg(test)]
+mod notifier_tests {
+    use super::*;
+
+    #[test]
+    fn fake_notifier_records_calls() {
+        let n = FakeNotifier::new();
+        let audit = PostMergeAudit {
+            merged_pr: 1,
+            main_state: MainCheckState::Red,
+            action: PostMergeAction::EscalateToHuman {
+                reason: RollbackEscalationReason::BudgetExhausted { attempts: 1 },
+            },
+            at: "t".into(),
+        };
+        n.notify_escalation(&audit);
+        n.notify_escalation(&audit);
+        assert_eq!(n.calls().len(), 2);
+    }
+}

@@ -322,9 +322,11 @@ impl LaneState {
     }
 }
 
-/// Rank of the fixed Phase-2a runtime stages: `plan`=0, `execute`=1,
-/// `verify`=2. Case-insensitive; any other token is `None`. This is the
-/// state-model encoding of the FIXED Plan -> Execute -> Verify runtime.
+/// Rank of the Phase-2 runtime stages: `plan`=0, `execute`=1,
+/// `verify`=2, `review`=3 (Phase 2f #151 — independent review stage
+/// runs AFTER verify, BEFORE merge eligibility). Case-insensitive; any
+/// other token is `None`. This is the state-model encoding of the
+/// Plan -> Execute -> Verify [-> Review] runtime.
 pub fn stage_rank(stage: &str) -> Option<u8> {
     if stage.eq_ignore_ascii_case("plan") {
         return Some(0);
@@ -334,6 +336,9 @@ pub fn stage_rank(stage: &str) -> Option<u8> {
     }
     if stage.eq_ignore_ascii_case("verify") {
         return Some(2);
+    }
+    if stage.eq_ignore_ascii_case("review") {
+        return Some(3);
     }
     None
 }
@@ -683,18 +688,21 @@ mod tests {
     }
 
     #[test]
-    fn stage_rank_is_plan_execute_verify_only() {
+    fn stage_rank_is_plan_execute_verify_review() {
         assert_eq!(stage_rank("plan"), Some(0));
         assert_eq!(stage_rank("execute"), Some(1));
         assert_eq!(stage_rank("verify"), Some(2));
+        // Phase 2f (#151): review ranks immediately after verify.
+        assert_eq!(stage_rank("review"), Some(3));
         // case-insensitive
         assert_eq!(stage_rank("PLAN"), Some(0));
         assert_eq!(stage_rank("Execute"), Some(1));
         assert_eq!(stage_rank("VeRiFy"), Some(2));
+        assert_eq!(stage_rank("REVIEW"), Some(3));
         // anything else -> None
-        assert_eq!(stage_rank("review"), None);
         assert_eq!(stage_rank(""), None);
         assert_eq!(stage_rank("plan2"), None);
+        assert_eq!(stage_rank("bogus"), None);
     }
 
     #[test]
@@ -702,19 +710,24 @@ mod tests {
         // same stage Ok (recovery may stay)
         assert!(assert_forward_stage("plan", "plan").is_ok());
         assert!(assert_forward_stage("verify", "verify").is_ok());
+        assert!(assert_forward_stage("review", "review").is_ok());
         // forward Ok
         assert!(assert_forward_stage("plan", "execute").is_ok());
         assert!(assert_forward_stage("plan", "verify").is_ok());
         assert!(assert_forward_stage("execute", "verify").is_ok());
-        // backward rejected (never reorder Plan->Execute->Verify)
+        // Phase 2f (#151): review is forward of verify.
+        assert!(assert_forward_stage("verify", "review").is_ok());
+        assert!(assert_forward_stage("plan", "review").is_ok());
+        // backward rejected (never reorder Plan->Execute->Verify->Review)
         let e = assert_forward_stage("verify", "execute").unwrap_err();
         assert_eq!(e.kind, "stage_backward");
         assert_eq!(e.from, "verify");
         assert_eq!(e.to, "execute");
         assert!(assert_forward_stage("execute", "plan").is_err());
         assert!(assert_forward_stage("verify", "plan").is_err());
+        assert!(assert_forward_stage("review", "verify").is_err());
         // unknown stage token -> Err with kind "unknown_stage"
-        let u = assert_forward_stage("plan", "review").unwrap_err();
+        let u = assert_forward_stage("plan", "bogus").unwrap_err();
         assert_eq!(u.kind, "unknown_stage");
         assert!(assert_forward_stage("bogus", "execute").is_err());
         assert_eq!(

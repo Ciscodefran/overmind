@@ -39,6 +39,7 @@ pub mod plan_gate;
 pub mod pr_lifecycle;
 pub mod protocol;
 pub mod reconcile_guard;
+pub mod reconciler_loop;
 pub mod reconciliation;
 pub mod registry;
 pub mod restart_recovery;

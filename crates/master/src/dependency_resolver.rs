@@ -1,6 +1,8 @@
 //! Pure dependency resolution + label decisions (#143). No I/O.
+use crate::dependency_parser::{
+    DepBlock, DependencyRef, LABEL_ATTENTION, LABEL_BLOCKED, LABEL_READY,
+};
 use std::collections::BTreeMap;
-use crate::dependency_parser::{DepBlock, DependencyRef, LABEL_ATTENTION, LABEL_BLOCKED, LABEL_READY};
 
 /// Persisted facts about one GitHub issue, gathered by the #144 adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +90,11 @@ pub fn resolve_all(facts: &[IssueFacts]) -> Vec<LabelDecision> {
     let mut out = Vec::with_capacity(facts.len());
     for f in facts {
         let status = classify(f, &by_num, &cycle_members);
-        out.push(LabelDecision { issue: f.number, desired: status.desired_label(), status });
+        out.push(LabelDecision {
+            issue: f.number,
+            desired: status.desired_label(),
+            status,
+        });
     }
     out
 }
@@ -109,7 +115,10 @@ fn classify(
         Some(DepBlock::Root) => return DependencyStatus::Ready,
         Some(DepBlock::Edges(e)) => e,
     };
-    if edges.iter().any(|e| e.repo.is_none() && e.number == f.number) {
+    if edges
+        .iter()
+        .any(|e| e.repo.is_none() && e.number == f.number)
+    {
         return DependencyStatus::Attention(AttentionReason::SelfDependency);
     }
     {
@@ -135,9 +144,17 @@ fn classify(
     }
 }
 
-enum BlockerState { Resolved, OpenBlocked, Attention(AttentionReason) }
+enum BlockerState {
+    Resolved,
+    OpenBlocked,
+    Attention(AttentionReason),
+}
 
-fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>, cycle_members: &std::collections::BTreeSet<u64>) -> BlockerState {
+fn blocker_state(
+    e: &DependencyRef,
+    by_num: &BTreeMap<u64, &IssueFacts>,
+    cycle_members: &std::collections::BTreeSet<u64>,
+) -> BlockerState {
     // Cross-repo refs are conservative in v1: the #144 adapter only
     // populates same-repo facts, so a cross-repo ref is untrusted.
     if e.repo.is_some() {
@@ -184,11 +201,19 @@ fn detect_cycles(
         by_num: &BTreeMap<u64, &IssueFacts>,
         seen: &mut BTreeSet<u64>,
     ) -> bool {
-        let Some(f) = by_num.get(&cur) else { return false };
-        let Some(DepBlock::Edges(edges)) = &f.block else { return false };
+        let Some(f) = by_num.get(&cur) else {
+            return false;
+        };
+        let Some(DepBlock::Edges(edges)) = &f.block else {
+            return false;
+        };
         for e in edges {
-            if e.repo.is_some() { continue; }
-            if e.number == start && cur != start { return true; }
+            if e.repo.is_some() {
+                continue;
+            }
+            if e.number == start && cur != start {
+                return true;
+            }
             if seen.insert(e.number) && reaches_self(start, e.number, by_num, seen) {
                 return true;
             }
@@ -211,10 +236,14 @@ mod reason_tests {
     #[test]
     fn all_reason_codes_unique() {
         let all = [
-            AttentionReason::NotPlannedBlocker, AttentionReason::MissingRef,
-            AttentionReason::UnreadableRef, AttentionReason::DuplicateRefs,
-            AttentionReason::SelfDependency, AttentionReason::Cycle,
-            AttentionReason::AmbiguousDuplicate, AttentionReason::UntrustedUpstream,
+            AttentionReason::NotPlannedBlocker,
+            AttentionReason::MissingRef,
+            AttentionReason::UnreadableRef,
+            AttentionReason::DuplicateRefs,
+            AttentionReason::SelfDependency,
+            AttentionReason::Cycle,
+            AttentionReason::AmbiguousDuplicate,
+            AttentionReason::UntrustedUpstream,
         ];
         let mut codes: Vec<&str> = all.iter().map(|r| r.code()).collect();
         codes.sort();

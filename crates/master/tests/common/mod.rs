@@ -20,7 +20,10 @@ impl GithubDependencySource for FakeGithub {
         Ok(())
     }
     async fn remove_label(&self, issue: u64, label: &str) -> anyhow::Result<()> {
-        self.removed.lock().unwrap().push((issue, label.to_string()));
+        self.removed
+            .lock()
+            .unwrap()
+            .push((issue, label.to_string()));
         Ok(())
     }
     async fn upsert_attention_note(&self, issue: u64, body: &str) -> anyhow::Result<()> {

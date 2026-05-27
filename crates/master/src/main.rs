@@ -1428,7 +1428,13 @@ fn run_dispatch_once(config_path: &std::path::Path, repo_path: &std::path::Path)
             state: &state,
         };
         match overmind::dispatch::dispatch_once_dep_reconciled(
-            &cfg, &state, &source, &workpad, &gh, &reconciler, &now,
+            &cfg,
+            &state,
+            &source,
+            &workpad,
+            &gh,
+            &reconciler,
+            &now,
         )
         .await
         {

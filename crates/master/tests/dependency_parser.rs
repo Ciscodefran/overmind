@@ -1,4 +1,4 @@
-use overmind::dependency_parser::{parse_blocked_by, DepBlock, DependencyRef, DepParseError};
+use overmind::dependency_parser::{parse_blocked_by, DepBlock, DepParseError, DependencyRef};
 
 #[test]
 fn no_section_is_root() {
@@ -13,8 +13,16 @@ fn same_repo_refs_parse_as_edges() {
     assert_eq!(
         got,
         DepBlock::Edges(vec![
-            DependencyRef { repo: None, number: 142, raw: "#142".into() },
-            DependencyRef { repo: None, number: 143, raw: "#143".into() },
+            DependencyRef {
+                repo: None,
+                number: 142,
+                raw: "#142".into()
+            },
+            DependencyRef {
+                repo: None,
+                number: 143,
+                raw: "#143".into()
+            },
         ])
     );
 }

@@ -14,18 +14,33 @@ async fn replace_and_read_edges_for_issue() {
     st.replace_dependency_edges(
         1,
         &[
-            DependencyEdgeRow { downstream_issue: 1, upstream_repo: None, upstream_issue: 2,
-                source_body_hash: "h1".into(), checked_at: "2026-01-01T00:00:00Z".into() },
-            DependencyEdgeRow { downstream_issue: 1, upstream_repo: Some("o/r".into()), upstream_issue: 3,
-                source_body_hash: "h1".into(), checked_at: "2026-01-01T00:00:00Z".into() },
+            DependencyEdgeRow {
+                downstream_issue: 1,
+                upstream_repo: None,
+                upstream_issue: 2,
+                source_body_hash: "h1".into(),
+                checked_at: "2026-01-01T00:00:00Z".into(),
+            },
+            DependencyEdgeRow {
+                downstream_issue: 1,
+                upstream_repo: Some("o/r".into()),
+                upstream_issue: 3,
+                source_body_hash: "h1".into(),
+                checked_at: "2026-01-01T00:00:00Z".into(),
+            },
         ],
     )
     .await
     .unwrap();
     st.replace_dependency_edges(
         1,
-        &[DependencyEdgeRow { downstream_issue: 1, upstream_repo: None, upstream_issue: 2,
-            source_body_hash: "h2".into(), checked_at: "2026-01-02T00:00:00Z".into() }],
+        &[DependencyEdgeRow {
+            downstream_issue: 1,
+            upstream_repo: None,
+            upstream_issue: 2,
+            source_body_hash: "h2".into(),
+            checked_at: "2026-01-02T00:00:00Z".into(),
+        }],
     )
     .await
     .unwrap();
@@ -64,10 +79,16 @@ async fn body_hash_drift_is_detectable_via_cache() {
     let st = StateStore::open(&url).await.unwrap();
     let h1 = body_hash("## Blocked by\n\n- #1\n");
     st.upsert_dependency_resolution(&DependencyResolutionRow {
-        issue_number: 9, status: "blocked".into(), reason_code: None,
-        source_body_hash: h1.clone(), checked_at: "t1".into(),
-        label_result: "dependency-blocked".into(), evidence: "{}".into(),
-    }).await.unwrap();
+        issue_number: 9,
+        status: "blocked".into(),
+        reason_code: None,
+        source_body_hash: h1.clone(),
+        checked_at: "t1".into(),
+        label_result: "dependency-blocked".into(),
+        evidence: "{}".into(),
+    })
+    .await
+    .unwrap();
     let cached = st.dependency_resolution(9).await.unwrap().unwrap();
     let h2 = body_hash("## Blocked by\n\n- #2\n");
     assert_ne!(cached.source_body_hash, h2);

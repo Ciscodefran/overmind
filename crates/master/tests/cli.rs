@@ -1571,7 +1571,11 @@ if [[ "${1:-}" == "repo" && "${2:-}" == "view" ]]; then
   echo "Ciscodefran/overmind"; exit 0
 fi
 if [[ "${1:-}" == "issue" && "${2:-}" == "list" ]]; then
-  printf '501\n502\n'; exit 0
+  # The #145 dependency-reconcile preflight scans labels with --json (no
+  # --jq) and JSON-decodes the result -> return an empty JSON array.
+  # The #62 ready-candidate query uses --jq .[].number -> return numbers.
+  if [[ "$*" == *"--jq"* ]]; then printf '501\n502\n'; else printf '[]'; fi
+  exit 0
 fi
 exit 0
 "#,

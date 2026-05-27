@@ -1,14 +1,37 @@
 use overmind::dependency_parser::{DepBlock, DependencyRef};
-use overmind::dependency_resolver::{resolve_all, DependencyStatus as S, IssueFacts, LabelDecision};
+use overmind::dependency_resolver::{
+    resolve_all, DependencyStatus as S, IssueFacts, LabelDecision,
+};
 
 fn afk_root(n: u64) -> IssueFacts {
-    IssueFacts { number: n, is_afk_slice: true, labels: vec![], open: true,
-        closed_reason: None, duplicate_of: vec![], block: Some(DepBlock::Root) }
+    IssueFacts {
+        number: n,
+        is_afk_slice: true,
+        labels: vec![],
+        open: true,
+        closed_reason: None,
+        duplicate_of: vec![],
+        block: Some(DepBlock::Root),
+    }
 }
 fn dep(n: u64, on: &[u64]) -> IssueFacts {
-    IssueFacts { number: n, is_afk_slice: true, labels: vec![], open: true,
-        closed_reason: None, duplicate_of: vec![],
-        block: Some(DepBlock::Edges(on.iter().map(|u| DependencyRef { repo: None, number: *u, raw: format!("#{u}") }).collect())) }
+    IssueFacts {
+        number: n,
+        is_afk_slice: true,
+        labels: vec![],
+        open: true,
+        closed_reason: None,
+        duplicate_of: vec![],
+        block: Some(DepBlock::Edges(
+            on.iter()
+                .map(|u| DependencyRef {
+                    repo: None,
+                    number: *u,
+                    raw: format!("#{u}"),
+                })
+                .collect(),
+        )),
+    }
 }
 fn status_of(d: &[LabelDecision], n: u64) -> &S {
     &d.iter().find(|x| x.issue == n).unwrap().status
@@ -18,7 +41,10 @@ fn status_of(d: &[LabelDecision], n: u64) -> &S {
 fn afk_slice_no_block_is_ready() {
     let out = resolve_all(&[afk_root(1)]);
     assert_eq!(status_of(&out, 1), &S::Ready);
-    assert_eq!(out.iter().find(|x| x.issue == 1).unwrap().desired, Some("ready-for-agent"));
+    assert_eq!(
+        out.iter().find(|x| x.issue == 1).unwrap().desired,
+        Some("ready-for-agent")
+    );
 }
 
 #[test]
@@ -34,7 +60,10 @@ fn completed_blocker_resolves_downstream() {
     one.closed_reason = Some("completed".into());
     let out = resolve_all(&[one, dep(2, &[1])]);
     assert_eq!(status_of(&out, 2), &S::Resolved);
-    assert_eq!(out.iter().find(|x| x.issue == 2).unwrap().desired, Some("ready-for-agent"));
+    assert_eq!(
+        out.iter().find(|x| x.issue == 2).unwrap().desired,
+        Some("ready-for-agent")
+    );
 }
 
 #[test]
@@ -47,8 +76,15 @@ fn non_afk_is_never_promoted() {
 }
 
 fn closed(n: u64, reason: &str) -> IssueFacts {
-    IssueFacts { number: n, is_afk_slice: true, labels: vec![], open: false,
-        closed_reason: Some(reason.into()), duplicate_of: vec![], block: Some(DepBlock::Root) }
+    IssueFacts {
+        number: n,
+        is_afk_slice: true,
+        labels: vec![],
+        open: false,
+        closed_reason: Some(reason.into()),
+        duplicate_of: vec![],
+        block: Some(DepBlock::Root),
+    }
 }
 
 #[test]
@@ -87,7 +123,11 @@ fn missing_ref_is_attention() {
 #[test]
 fn duplicate_blocker_completed_resolves_open_blocks_ambiguous_attention() {
     let mut up = closed(1, "duplicate");
-    up.duplicate_of = vec![DependencyRef { repo: None, number: 5, raw: "#5".into() }];
+    up.duplicate_of = vec![DependencyRef {
+        repo: None,
+        number: 5,
+        raw: "#5".into(),
+    }];
     let out = resolve_all(&[up.clone(), closed(5, "completed"), dep(2, &[1])]);
     assert_eq!(status_of(&out, 2), &S::Resolved);
     let out = resolve_all(&[up.clone(), afk_root(5), dep(2, &[1])]);
@@ -145,9 +185,16 @@ fn three_node_cycle_all_attention() {
 fn cross_repo_ref_is_untrusted_attention() {
     use overmind::dependency_resolver::AttentionReason;
     let mut f = afk_root(1);
-    f.block = Some(DepBlock::Edges(vec![DependencyRef { repo: Some("o/r".into()), number: 7, raw: "o/r#7".into() }]));
+    f.block = Some(DepBlock::Edges(vec![DependencyRef {
+        repo: Some("o/r".into()),
+        number: 7,
+        raw: "o/r#7".into(),
+    }]));
     let out = resolve_all(&[f]);
-    assert!(matches!(status_of(&out, 1), S::Attention(AttentionReason::UntrustedUpstream)));
+    assert!(matches!(
+        status_of(&out, 1),
+        S::Attention(AttentionReason::UntrustedUpstream)
+    ));
 }
 
 #[test]
@@ -155,9 +202,20 @@ fn duplicate_refs_in_block_is_attention() {
     use overmind::dependency_resolver::AttentionReason;
     let mut f = afk_root(2);
     f.block = Some(DepBlock::Edges(vec![
-        DependencyRef { repo: None, number: 1, raw: "#1".into() },
-        DependencyRef { repo: None, number: 1, raw: "#1".into() },
+        DependencyRef {
+            repo: None,
+            number: 1,
+            raw: "#1".into(),
+        },
+        DependencyRef {
+            repo: None,
+            number: 1,
+            raw: "#1".into(),
+        },
     ]));
     let out = resolve_all(&[f, afk_root(1)]);
-    assert!(matches!(status_of(&out, 2), S::Attention(AttentionReason::DuplicateRefs)));
+    assert!(matches!(
+        status_of(&out, 2),
+        S::Attention(AttentionReason::DuplicateRefs)
+    ));
 }

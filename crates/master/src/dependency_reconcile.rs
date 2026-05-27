@@ -60,7 +60,11 @@ pub async fn reconcile_dependencies(
             duplicate_of: r
                 .duplicate_of
                 .iter()
-                .map(|n| DependencyRef { repo: None, number: *n, raw: format!("#{n}") })
+                .map(|n| DependencyRef {
+                    repo: None,
+                    number: *n,
+                    raw: format!("#{n}"),
+                })
                 .collect(),
             block: parse_blocked_by(&r.body).ok(),
         })
@@ -76,24 +80,29 @@ pub async fn reconcile_dependencies(
 
     // 3. Apply per issue.
     for d in &decisions {
-        let Some(r) = by_raw.get(&d.issue) else { continue };
+        let Some(r) = by_raw.get(&d.issue) else {
+            continue;
+        };
         let hash = body_hash(&r.body);
 
         // 3a. Persist parsed edges (audit) — reuse the block already parsed in step 1.
-        let edge_rows: Vec<DependencyEdgeRow> = match by_facts.get(&d.issue).and_then(|f| f.block.as_ref()) {
-            Some(DepBlock::Edges(edges)) => edges
-                .iter()
-                .map(|e| DependencyEdgeRow {
-                    downstream_issue: d.issue as i64,
-                    upstream_repo: e.repo.clone(),
-                    upstream_issue: e.number as i64,
-                    source_body_hash: hash.clone(),
-                    checked_at: now.to_string(),
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        state.replace_dependency_edges(d.issue as i64, &edge_rows).await?;
+        let edge_rows: Vec<DependencyEdgeRow> =
+            match by_facts.get(&d.issue).and_then(|f| f.block.as_ref()) {
+                Some(DepBlock::Edges(edges)) => edges
+                    .iter()
+                    .map(|e| DependencyEdgeRow {
+                        downstream_issue: d.issue as i64,
+                        upstream_repo: e.repo.clone(),
+                        upstream_issue: e.number as i64,
+                        source_body_hash: hash.clone(),
+                        checked_at: now.to_string(),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        state
+            .replace_dependency_edges(d.issue as i64, &edge_rows)
+            .await?;
 
         // 3b. Label reconciliation — only the 3 owned labels.
         match d.desired {
@@ -126,14 +135,14 @@ pub async fn reconcile_dependencies(
             DependencyStatus::Attention(reason) => ("attention", Some(reason.code())),
         };
         if let DependencyStatus::Attention(reason) = &d.status {
-            gh.upsert_attention_note(d.issue, &attention_note_body(reason)).await?;
+            gh.upsert_attention_note(d.issue, &attention_note_body(reason))
+                .await?;
         }
 
         // 3d. Cache audit row.
         let label_result = d.desired.unwrap_or("none");
-        let evidence = format!(
-            "{{\"status\":\"{status_str}\",\"label_result\":\"{label_result}\"}}"
-        );
+        let evidence =
+            format!("{{\"status\":\"{status_str}\",\"label_result\":\"{label_result}\"}}");
         state
             .upsert_dependency_resolution(&DependencyResolutionRow {
                 issue_number: d.issue as i64,
@@ -198,7 +207,14 @@ fn decode_issue(v: &serde_json::Value) -> anyhow::Result<RawIssue> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    Ok(RawIssue { number, labels, open, closed_reason, body, duplicate_of: Vec::new() })
+    Ok(RawIssue {
+        number,
+        labels,
+        open,
+        closed_reason,
+        body,
+        duplicate_of: Vec::new(),
+    })
 }
 
 /// Real `gh`-backed adapter for one repo (e.g. "owner/name").
@@ -235,8 +251,7 @@ impl GithubDependencySource for GhDependencySource {
             // dependency label. A blocked downstream AFK slice always keeps
             // its afk-slice label, so this covers the meaningful set in v1.
             // De-duplicate by issue number.
-            let scan_labels =
-                [LABEL_AFK_SLICE, LABEL_READY, LABEL_BLOCKED, LABEL_ATTENTION];
+            let scan_labels = [LABEL_AFK_SLICE, LABEL_READY, LABEL_BLOCKED, LABEL_ATTENTION];
             let mut by_num: std::collections::BTreeMap<u64, RawIssue> =
                 std::collections::BTreeMap::new();
             for label in scan_labels {
@@ -329,9 +344,7 @@ impl GithubDependencySource for GhDependencySource {
                         let b = c.get("body").and_then(|b| b.as_str()).unwrap_or("");
                         if b.starts_with("## Dependency Attention") {
                             // comment "url" ends with #issuecomment-<id>
-                            c.get("url")
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string())
+                            c.get("url").and_then(|u| u.as_str()).map(|s| s.to_string())
                         } else {
                             None
                         }
@@ -341,9 +354,9 @@ impl GithubDependencySource for GhDependencySource {
             // Write body to a temp file; keeps multi-line markdown safe from
             // shell quoting issues (mirrors workpad.rs write_body_tmp pattern).
             use std::io::Write as _;
-            let mut tmp =
-                tempfile::NamedTempFile::new().context("attention note body tempfile")?;
-            tmp.write_all(body.as_bytes()).context("write attention note body")?;
+            let mut tmp = tempfile::NamedTempFile::new().context("attention note body tempfile")?;
+            tmp.write_all(body.as_bytes())
+                .context("write attention note body")?;
             tmp.flush().context("flush attention note body")?;
             let body_file_arg = format!("body=@{}", tmp.path().display());
 
@@ -351,11 +364,7 @@ impl GithubDependencySource for GhDependencySource {
                 Some(url) => {
                     // Edit the existing comment via the REST API (idempotent update).
                     // Extract numeric comment id from the url tail.
-                    let id = url
-                        .rsplit("issuecomment-")
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    let id = url.rsplit("issuecomment-").next().unwrap_or("").to_string();
                     anyhow::ensure!(
                         !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()),
                         "could not parse numeric comment id from {url}"
@@ -394,13 +403,16 @@ mod gh_tests {
 
     #[test]
     fn decode_issue_maps_state_and_labels() {
-        let v: serde_json::Value = serde_json::from_str(r###"{
+        let v: serde_json::Value = serde_json::from_str(
+            r###"{
             "number": 42,
             "state": "OPEN",
             "stateReason": null,
             "labels": [{"name":"afk-slice"},{"name":"ready-for-agent"}],
             "body": "## Blocked by\n\n- #7\n"
-        }"###).unwrap();
+        }"###,
+        )
+        .unwrap();
         let r = decode_issue(&v).unwrap();
         assert_eq!(r.number, 42);
         assert!(r.open);
@@ -411,9 +423,18 @@ mod gh_tests {
 
     #[test]
     fn decode_issue_maps_closed_completed_and_not_planned() {
-        let done: serde_json::Value = serde_json::from_str(r#"{"number":1,"state":"CLOSED","stateReason":"COMPLETED","labels":[],"body":""}"#).unwrap();
-        assert_eq!(decode_issue(&done).unwrap().closed_reason.as_deref(), Some("completed"));
-        let np: serde_json::Value = serde_json::from_str(r#"{"number":2,"state":"CLOSED","stateReason":"NOT_PLANNED","labels":[],"body":""}"#).unwrap();
+        let done: serde_json::Value = serde_json::from_str(
+            r#"{"number":1,"state":"CLOSED","stateReason":"COMPLETED","labels":[],"body":""}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            decode_issue(&done).unwrap().closed_reason.as_deref(),
+            Some("completed")
+        );
+        let np: serde_json::Value = serde_json::from_str(
+            r#"{"number":2,"state":"CLOSED","stateReason":"NOT_PLANNED","labels":[],"body":""}"#,
+        )
+        .unwrap();
         let d = decode_issue(&np).unwrap();
         assert!(!d.open);
         assert_eq!(d.closed_reason.as_deref(), Some("not_planned"));

@@ -86,9 +86,18 @@ async fn ac1_a_b_c_stepwise_promotion() {
         ..Default::default()
     };
     reconcile_dependencies(&gh2, &st, "t2").await.unwrap();
-    assert!(has(&effective(&gh2, 2, &b_seed_v), READY), "closing A promotes B");
-    assert!(!has(&effective(&gh2, 2, &b_seed_v), BLOCKED), "B no longer blocked");
-    assert!(has(&effective(&gh2, 3, &c_seed_v), BLOCKED), "C still blocked (B open)");
+    assert!(
+        has(&effective(&gh2, 2, &b_seed_v), READY),
+        "closing A promotes B"
+    );
+    assert!(
+        !has(&effective(&gh2, 2, &b_seed_v), BLOCKED),
+        "B no longer blocked"
+    );
+    assert!(
+        has(&effective(&gh2, 3, &c_seed_v), BLOCKED),
+        "C still blocked (B open)"
+    );
 
     // Round 3: close B (completed). C promoted.
     let b2 = effective(&gh2, 2, &b_seed_v);
@@ -104,7 +113,10 @@ async fn ac1_a_b_c_stepwise_promotion() {
         ..Default::default()
     };
     reconcile_dependencies(&gh3, &st, "t3").await.unwrap();
-    assert!(has(&effective(&gh3, 3, &c2v), READY), "closing B promotes C");
+    assert!(
+        has(&effective(&gh3, 3, &c2v), READY),
+        "closing B promotes C"
+    );
 }
 
 /// ac2: stale ready removed while blocker open.
@@ -161,7 +173,12 @@ async fn ac4_cycle_attention() {
     }
     // one note per cycle member
     assert_eq!(
-        gh.notes.lock().unwrap().iter().filter(|(i, _)| *i == 1).count(),
+        gh.notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(i, _)| *i == 1)
+            .count(),
         1
     );
 }

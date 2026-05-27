@@ -1062,8 +1062,7 @@ struct CountingReconciler {
 #[async_trait::async_trait]
 impl overmind::dispatch::DependencyReconciler for CountingReconciler {
     async fn reconcile(&self, _now: &str) -> anyhow::Result<()> {
-        self.calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.fail {
             anyhow::bail!("reconcile infra failure");
         }
@@ -1088,11 +1087,10 @@ async fn dep_reconcile_runs_once_then_dispatches() {
         calls: calls.clone(),
         fail: false,
     };
-    let (plan, summary) = overmind::dispatch::dispatch_once_dep_reconciled(
-        &cfg, &store, &src, &wp, &gh, &rec, NOW,
-    )
-    .await
-    .unwrap();
+    let (plan, summary) =
+        overmind::dispatch::dispatch_once_dep_reconciled(&cfg, &store, &src, &wp, &gh, &rec, NOW)
+            .await
+            .unwrap();
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -1102,10 +1100,13 @@ async fn dep_reconcile_runs_once_then_dispatches() {
         summary.started, 1,
         "clean no-op reconcile still dispatches: {plan:?}"
     );
-    assert!(plan
-        .actions
-        .iter()
-        .any(|a| matches!(a, DispatchAction::Start { issue_number: 910, .. })));
+    assert!(plan.actions.iter().any(|a| matches!(
+        a,
+        DispatchAction::Start {
+            issue_number: 910,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -1124,10 +1125,9 @@ async fn dep_reconcile_infra_failure_aborts_without_lease() {
         calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         fail: true,
     };
-    let res = overmind::dispatch::dispatch_once_dep_reconciled(
-        &cfg, &store, &src, &wp, &gh, &rec, NOW,
-    )
-    .await;
+    let res =
+        overmind::dispatch::dispatch_once_dep_reconciled(&cfg, &store, &src, &wp, &gh, &rec, NOW)
+            .await;
     assert!(
         res.is_err(),
         "preflight infra failure must surface as dispatch error"
@@ -1183,10 +1183,13 @@ async fn dep_reconcile_prunes_stale_before_listing_never_leases() {
     .await
     .unwrap();
     assert!(
-        !plan
-            .actions
-            .iter()
-            .any(|a| matches!(a, DispatchAction::Start { issue_number: 920, .. })),
+        !plan.actions.iter().any(|a| matches!(
+            a,
+            DispatchAction::Start {
+                issue_number: 920,
+                ..
+            }
+        )),
         "stale blocked #920 must not be leased: {plan:?}"
     );
 }

@@ -1,9 +1,9 @@
 //! Strict `## Blocked by` dependency-block parser (#142).
 //! Consumes the #114 / ADR-0001 body contract as frozen input.
 
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
-use regex::Regex;
 
 /// The only GitHub labels the dependency reconciler may mutate.
 pub const LABEL_READY: &str = "ready-for-agent";
@@ -69,7 +69,10 @@ fn parse_ref(raw: &str) -> DependencyRef {
         },
         _ => DependencyRef {
             repo: None,
-            number: raw.trim_start_matches('#').parse().expect("1-9 digits guaranteed by BULLET_RE"),
+            number: raw
+                .trim_start_matches('#')
+                .parse()
+                .expect("1-9 digits guaranteed by BULLET_RE"),
             raw: raw.to_string(),
         },
     }
@@ -83,13 +86,19 @@ pub fn parse_blocked_by(body: &str) -> Result<DepBlock, DepParseError> {
     let mut start: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         if let Some(c) = heading_re().captures(line) {
-            if c.get(1).unwrap().as_str().eq_ignore_ascii_case("Blocked by") {
+            if c.get(1)
+                .unwrap()
+                .as_str()
+                .eq_ignore_ascii_case("Blocked by")
+            {
                 start = Some(i + 1);
                 break;
             }
         }
     }
-    let Some(start) = start else { return Ok(DepBlock::Root); };
+    let Some(start) = start else {
+        return Ok(DepBlock::Root);
+    };
 
     let mut refs: Vec<DependencyRef> = Vec::new();
     let mut seen: Vec<String> = Vec::new();

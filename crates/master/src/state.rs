@@ -4485,7 +4485,9 @@ mod v9_tests {
             .query_row("SELECT count(*) FROM dependency_edges", [], |r| r.get(0))
             .unwrap();
         let res: i64 = conn
-            .query_row("SELECT count(*) FROM dependency_resolution", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM dependency_resolution", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!((edges, res), (1, 1));
     }

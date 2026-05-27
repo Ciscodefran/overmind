@@ -30,13 +30,19 @@ jobs:
           OVERMIND_MASTER_URL: ${{ vars.OVERMIND_MASTER_URL }}
         run: |
           set -euo pipefail
+          # Operator setup not done yet (secret or URL unset) — log a
+          # warning and skip the wake. This is not an endpoint failure;
+          # the master's periodic Reconciler Loop is the recovery path
+          # until the operator configures the workflow. Endpoint failure
+          # ONCE configured is treated as a visible workflow failure via
+          # `curl --fail-with-body` below.
           if [ -z "${OVERMIND_TRIGGER_SECRET}" ]; then
-            echo "::error::OVERMIND_TRIGGER_SECRET repo secret is unset"
-            exit 1
+            echo "::warning::OVERMIND_TRIGGER_SECRET repo secret is unset; skipping wake (periodic Reconciler Loop covers this)"
+            exit 0
           fi
           if [ -z "${OVERMIND_MASTER_URL}" ]; then
-            echo "::error::OVERMIND_MASTER_URL repo variable is unset"
-            exit 1
+            echo "::warning::OVERMIND_MASTER_URL repo variable is unset; skipping wake (periodic Reconciler Loop covers this)"
+            exit 0
           fi
           curl \
             --silent --show-error --fail-with-body \

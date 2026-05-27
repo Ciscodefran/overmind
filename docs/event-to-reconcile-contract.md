@@ -38,14 +38,23 @@ periodic Reconciler Loop pass remains the missed-event safety net.
 
 ## Failure semantics
 
-- The workflow uses `curl --fail-with-body --max-time 10`. Any non-2xx
-  response (including `401` on a bad secret) is a visible workflow
-  failure that surfaces on the PR / branch UI.
-- A workflow failure is recoverable: the master's periodic Reconciler
-  Loop will pick the work up at its next interval (default 60s,
-  configurable via `master.reconciler.interval_seconds`). No GitHub
-  event is required for forward progress; the workflow is an
-  optimisation that reduces wake latency, not a load-bearing dependency.
+- **Endpoint failure (configured):** The workflow uses
+  `curl --fail-with-body --max-time 10`. Once the operator has
+  configured the secret and URL, any non-2xx response (including `401`
+  on a bad secret, or connection refusal when the master is down) is a
+  visible workflow failure that surfaces on the PR / branch UI.
+- **Operator not yet configured:** A missing `OVERMIND_TRIGGER_SECRET`
+  secret or `OVERMIND_MASTER_URL` variable causes the workflow to log a
+  `::warning::` and exit 0 (a green workflow that did nothing). This
+  prevents a brand-new PR — before the operator has had a chance to set
+  the secret — from being permanently blocked by a check it cannot
+  satisfy. Operators see the warning in every triggered run until they
+  finish setup.
+- **Recovery:** Either way, the master's periodic Reconciler Loop will
+  pick the work up at its next interval (default 60s, configurable via
+  `master.reconciler.interval_seconds`). No GitHub event is required
+  for forward progress; this workflow reduces wake latency, it is not a
+  load-bearing dependency.
 
 ## Operator setup
 

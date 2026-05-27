@@ -50,7 +50,7 @@ pub enum DepParseError {
 static BULLET_RE: OnceLock<Regex> = OnceLock::new();
 fn bullet_re() -> &'static Regex {
     BULLET_RE.get_or_init(|| {
-        Regex::new(r"^[ \t]*[-*][ \t]+(?P<ref>(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#\d+)[ \t]*$")
+        Regex::new(r"^[ \t]*[-*][ \t]+(?P<ref>(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#\d{1,9})[ \t]*$")
             .expect("BULLET_RE valid")
     })
 }
@@ -64,12 +64,12 @@ fn parse_ref(raw: &str) -> DependencyRef {
     match raw.split_once('#') {
         Some((repo, num)) if !repo.is_empty() => DependencyRef {
             repo: Some(repo.to_string()),
-            number: num.parse().expect("digits validated by BULLET_RE"),
+            number: num.parse().expect("1-9 digits guaranteed by BULLET_RE"),
             raw: raw.to_string(),
         },
         _ => DependencyRef {
             repo: None,
-            number: raw.trim_start_matches('#').parse().expect("digits validated"),
+            number: raw.trim_start_matches('#').parse().expect("1-9 digits guaranteed by BULLET_RE"),
             raw: raw.to_string(),
         },
     }
@@ -83,7 +83,7 @@ pub fn parse_blocked_by(body: &str) -> Result<DepBlock, DepParseError> {
     let mut start: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         if let Some(c) = heading_re().captures(line) {
-            if c.get(1).unwrap().as_str().trim().eq_ignore_ascii_case("Blocked by") {
+            if c.get(1).unwrap().as_str().eq_ignore_ascii_case("Blocked by") {
                 start = Some(i + 1);
                 break;
             }

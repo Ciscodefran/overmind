@@ -89,3 +89,18 @@ fn empty_section_is_root() {
     let body = "## Blocked by\n\n## Next heading\n- #1\n";
     assert_eq!(parse_blocked_by(body).unwrap(), DepBlock::Root);
 }
+
+#[test]
+fn overflow_number_is_malformed_not_panic() {
+    let body = "## Blocked by\n\n- #18446744073709551616\n";
+    assert!(matches!(
+        parse_blocked_by(body).unwrap_err(),
+        DepParseError::MalformedBullet { .. }
+    ));
+}
+
+#[test]
+fn bare_none_sentinel_is_root() {
+    let body = "## Blocked by\n\nNone\n";
+    assert_eq!(parse_blocked_by(body).unwrap(), DepBlock::Root);
+}

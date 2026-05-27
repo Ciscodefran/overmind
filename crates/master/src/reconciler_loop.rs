@@ -139,6 +139,34 @@ pub async fn run_consumer<P: ReconcilerPass + ?Sized>(
     }
 }
 
+/// Periodic safety-net timer: every `interval` ticks, notify the coalescer.
+/// Exits on shutdown. Uses `tokio::time::interval` so the test can drive it
+/// deterministically via `tokio::time::advance` under `start_paused`.
+pub async fn run_periodic_timer(
+    coal: Arc<Coalescer>,
+    interval: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    // Skip the immediate tick `interval` fires on first poll; the daemon's
+    // periodic pass is a *safety net*, not "always run once on boot".
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // consume the immediate tick
+
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                coal.notify(WakeKind::Periodic);
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn emit_audit(ev: &ReconcilerAuditEvent) {
     match serde_json::to_string(ev) {
         Ok(line) => tracing::info!(target: "overmind::reconciler", "{line}"),
@@ -242,6 +270,48 @@ mod tests {
         assert_eq!(
             final_count, 2,
             "expected exactly 2 passes (initial + one collapsed follow-up), got {final_count}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn periodic_timer_fires_on_interval() {
+        let counter = Arc::new(AtomicU32::new(0));
+        let pass = Arc::new(CountingPass {
+            counter: counter.clone(),
+            delay: Duration::from_millis(0),
+        });
+        let coal = Arc::new(Coalescer::new());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+        let timer = tokio::spawn(run_periodic_timer(
+            coal.clone(),
+            Duration::from_secs(60),
+            shutdown_rx,
+        ));
+
+        // Let both spawned tasks get their first poll at virtual t=0 so the
+        // timer consumes its immediate tick before any advance. Without this
+        // `tokio::time::advance` runs first and the immediate tick is consumed
+        // at t=60s, eating one of the three intervals we drive below.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Advance virtual time across THREE intervals.
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            // Let the consumer drain.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = timer.await;
+        let _ = consumer.await;
+
+        let got = counter.load(Ordering::SeqCst);
+        assert!(
+            got >= 3,
+            "expected at least 3 periodic passes after 3*interval advances, got {got}"
         );
     }
 }

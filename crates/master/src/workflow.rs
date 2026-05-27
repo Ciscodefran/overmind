@@ -79,6 +79,11 @@ impl WorkflowAccountPolicy {
         crate::account_selector::AccountPolicy {
             name: self.name.clone(),
             provider_allow: self.provider_allow.clone(),
+            // Phase 2f (#151): the serde manifest policy has no
+            // `provider_deny` knob (the implementer-provider deny is
+            // stamped in by `review_stage::select_independent_reviewer`,
+            // not declared in the workflow file). Mirror as empty here.
+            provider_deny: Vec::new(),
             model_allow: self.model_allow.clone(),
             runner_class_allow: self.runner_class_allow.clone(),
             stage_allow: self.stage_allow.clone(),
@@ -946,6 +951,7 @@ mod artifact_dir_tests {
             crate::account_selector::AccountPolicy {
                 name: "pool-a".to_string(),
                 provider_allow: vec!["claude".to_string()],
+                provider_deny: Vec::new(),
                 model_allow: vec!["sonnet".to_string()],
                 runner_class_allow: vec!["std".to_string()],
                 stage_allow: vec!["execute".to_string()],

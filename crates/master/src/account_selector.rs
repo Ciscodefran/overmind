@@ -35,6 +35,10 @@ closed_enum!(ExclusionReason {
     UnsupportedStage => "unsupported_stage",
     WorkflowPolicyDenied => "workflow_policy_denied",
     LeaseCapacitySaturated => "lease_capacity_saturated",
+    // Phase 2f (#151): candidate's provider is in the policy's
+    // `provider_deny` list — typically the implementer's provider when
+    // selecting the review-stage account.
+    DeniedProvider => "denied_provider",
 });
 
 closed_enum!(NoSelectionReason {
@@ -97,6 +101,11 @@ pub struct SelectionContext {
 pub struct AccountPolicy {
     pub name: String,
     pub provider_allow: Vec<String>,
+    /// Phase 2f (#151): hard deny by provider. Used by the review stage
+    /// to exclude the implementer's provider so the reviewer is always
+    /// from a different provider. Empty = no deny rule. Evaluated BEFORE
+    /// `provider_allow` so deny wins (no soft fallback).
+    pub provider_deny: Vec<String>,
     /// present for completeness; the D4 model filter uses
     /// `candidate.supported_models` vs `ctx.requested_model` (D4 rule 6).
     pub model_allow: Vec<String>,
@@ -167,6 +176,15 @@ fn first_matching_reason(
     }
     if !cand.auth_health_ok {
         return Some(ExclusionReason::InvalidAuthHealth);
+    }
+    // Phase 2f (#151) AC2: a hard provider-deny is the higher-priority
+    // filter than `provider_allow`. The review wrapper stamps the
+    // implementer's provider into `provider_deny` so the reviewer is
+    // always from a different provider (no soft diversity fallback).
+    if !policy.provider_deny.is_empty()
+        && policy.provider_deny.iter().any(|p| p == &cand.provider)
+    {
+        return Some(ExclusionReason::DeniedProvider);
     }
     if !policy.provider_allow.is_empty()
         && !policy.provider_allow.iter().any(|p| p == &cand.provider)
@@ -311,6 +329,7 @@ pub fn select_account(
                     | ExclusionReason::UnsupportedModel
                     | ExclusionReason::UnsupportedStage
                     | ExclusionReason::WorkflowPolicyDenied
+                    | ExclusionReason::DeniedProvider
             )
         }) {
             NoSelectionReason::PolicyExcludedAll
@@ -507,7 +526,7 @@ mod account_selector_tests {
 
     #[test]
     fn closed_sets_pinned() {
-        assert_eq!(ExclusionReason::ALL.len(), 9);
+        assert_eq!(ExclusionReason::ALL.len(), 10);
         assert_eq!(NoSelectionReason::ALL.len(), 4);
         assert_eq!(DiversityOutcome::ALL.len(), 3);
         for r in ExclusionReason::ALL {
@@ -1031,5 +1050,72 @@ mod account_selector_tests {
         );
         assert!(d1.contains("acct-2"), "{d1}");
         assert!(d1.len() <= 256, "bounded to 256: len={}", d1.len());
+    }
+
+    // ---- Phase 2f (#151) provider_deny hard filter ---------------------
+
+    fn base_candidate(id: &str, provider: &str) -> SelectorCandidate {
+        SelectorCandidate {
+            account_id: id.to_string(),
+            alias: format!("alias-{id}"),
+            group: "g1".to_string(),
+            provider: provider.to_string(),
+            enabled: true,
+            tombstoned: false,
+            auth_health_ok: true,
+            weight: 1,
+            max_concurrent_leases: 4,
+            active_lease_count: 0,
+            active_cooldown: false,
+            supported_models: vec![],
+            last_selected_at: None,
+        }
+    }
+
+    fn base_ctx() -> SelectionContext {
+        ctx_basic()
+    }
+
+    #[test]
+    fn provider_deny_excludes_matching_provider() {
+        let policy = AccountPolicy {
+            name: "review".into(),
+            provider_deny: vec!["claude".to_string()],
+            ..Default::default()
+        };
+        let cand = base_candidate("acct-1", "claude");
+        let ctx = base_ctx();
+        let reason = first_matching_reason(&cand, &policy, &ctx);
+        assert_eq!(reason, Some(ExclusionReason::DeniedProvider));
+    }
+
+    #[test]
+    fn provider_deny_passes_through_different_provider() {
+        let policy = AccountPolicy {
+            name: "review".into(),
+            provider_deny: vec!["claude".to_string()],
+            ..Default::default()
+        };
+        let cand = base_candidate("acct-2", "codex");
+        let ctx = base_ctx();
+        let reason = first_matching_reason(&cand, &policy, &ctx);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn provider_deny_evaluated_before_provider_allow() {
+        // A candidate on the deny list MUST be excluded even when also in
+        // the allow list — deny is the harder filter, matching the AC2
+        // 'no soft diversity fallback' requirement.
+        let policy = AccountPolicy {
+            name: "review".into(),
+            provider_allow: vec!["claude".to_string(), "codex".to_string()],
+            provider_deny: vec!["claude".to_string()],
+            ..Default::default()
+        };
+        let cand = base_candidate("acct-1", "claude");
+        let ctx = base_ctx();
+        let reason = first_matching_reason(&cand, &policy, &ctx);
+        assert_eq!(reason, Some(ExclusionReason::DeniedProvider));
     }
 }

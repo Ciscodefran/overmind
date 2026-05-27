@@ -93,6 +93,158 @@ pub fn route_after_review(
     }
 }
 
+use crate::account_selector::{
+    select_account, AccountPolicy, SelectionContext, SelectionOutcome, SelectorCandidate,
+};
+
+/// AC2/AC3: result of trying to pick an independent reviewer (different
+/// provider than the implementer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndependentReviewerOutcome {
+    /// A different-provider reviewer was selected. Carries the master
+    /// `SelectionOutcome` so existing audit/dispatch wiring is reused.
+    Selected(SelectionOutcome),
+    /// No different-provider reviewer was eligible (every candidate is
+    /// either the implementer's provider, on cooldown, etc.). The
+    /// caller must route this to `NeedsHuman`.
+    NoIndependentReviewer { implementer_provider: String },
+}
+
+/// AC2: select an independent reviewer. Hard-excludes the implementer's
+/// provider by stamping the implementer provider into `provider_deny`
+/// (a deny filter, not a soft preference). If selection yields no
+/// candidate (because every remaining candidate is the implementer's
+/// provider, or every different-provider candidate is excluded for some
+/// other reason), return `NoIndependentReviewer` so the caller escalates
+/// without producing an approved verdict — AC3 fail-closed.
+pub fn select_independent_reviewer(
+    implementer_provider: &str,
+    candidates: &[SelectorCandidate],
+    base_policy: &AccountPolicy,
+    ctx: &SelectionContext,
+) -> IndependentReviewerOutcome {
+    let mut policy = base_policy.clone();
+    if !policy
+        .provider_deny
+        .iter()
+        .any(|p| p == implementer_provider)
+    {
+        policy.provider_deny.push(implementer_provider.to_string());
+    }
+    let outcome = select_account(candidates, &policy, ctx);
+    match outcome {
+        SelectionOutcome::Selected { .. } => IndependentReviewerOutcome::Selected(outcome),
+        // Fail-closed: any non-selection outcome (cooldown, capacity,
+        // policy-excluded, auth-invalid) becomes `NoIndependentReviewer`
+        // because we cannot produce an approved verdict without a real
+        // different-provider reviewer. The pure routing layer maps this
+        // to `RouteAfterReview::NeedsHuman { NoIndependentReviewer }`.
+        SelectionOutcome::NoEligibleAllCooldown { .. }
+        | SelectionOutcome::NoEligibleBlocked { .. } => {
+            IndependentReviewerOutcome::NoIndependentReviewer {
+                implementer_provider: implementer_provider.to_string(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+    use crate::account_selector::*;
+
+    fn cand(id: &str, provider: &str) -> SelectorCandidate {
+        SelectorCandidate {
+            account_id: id.to_string(),
+            alias: id.to_string(),
+            group: "g".to_string(),
+            provider: provider.to_string(),
+            enabled: true,
+            tombstoned: false,
+            weight: 1,
+            supported_models: vec![],
+            active_lease_count: 0,
+            max_concurrent_leases: 1,
+            active_cooldown: false,
+            auth_health_ok: true,
+            last_selected_at: None,
+        }
+    }
+
+    fn ctx_for(stage: &str) -> SelectionContext {
+        SelectionContext {
+            stage: stage.to_string(),
+            requested_model: None,
+            prior_stage_account_id: None,
+            prior_stage_group: None,
+            prior_stage_provider: None,
+            policy_name: "p".to_string(),
+            tiebreak_seed: "seed".to_string(),
+        }
+    }
+
+    #[test]
+    fn picks_different_provider_when_available() {
+        let cands = vec![cand("a", "claude"), cand("b", "codex")];
+        let out = select_independent_reviewer(
+            "claude",
+            &cands,
+            &AccountPolicy::default(),
+            &ctx_for("review"),
+        );
+        match out {
+            IndependentReviewerOutcome::Selected(SelectionOutcome::Selected {
+                account_id, ..
+            }) => {
+                assert_eq!(account_id, "b");
+            }
+            other => panic!("expected Selected(Selected); got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn escalates_when_only_same_provider_available() {
+        let cands = vec![cand("a", "claude"), cand("b", "claude")];
+        let out = select_independent_reviewer(
+            "claude",
+            &cands,
+            &AccountPolicy::default(),
+            &ctx_for("review"),
+        );
+        assert_eq!(
+            out,
+            IndependentReviewerOutcome::NoIndependentReviewer {
+                implementer_provider: "claude".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn provider_deny_is_additive_to_caller_supplied_policy() {
+        // The caller passes a policy that already denies "gemini"; the
+        // wrapper still adds "claude" (the implementer) on top — the
+        // surviving eligible candidate is "codex".
+        let base = AccountPolicy {
+            provider_deny: vec!["gemini".to_string()],
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("a", "claude"),
+            cand("b", "gemini"),
+            cand("c", "codex"),
+        ];
+        let out = select_independent_reviewer("claude", &cands, &base, &ctx_for("review"));
+        match out {
+            IndependentReviewerOutcome::Selected(SelectionOutcome::Selected {
+                account_id, ..
+            }) => {
+                assert_eq!(account_id, "c");
+            }
+            other => panic!("expected Selected(c); got {other:?}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -47,6 +47,7 @@ pub mod reconcile_guard;
 pub mod reconciler_loop;
 pub mod reconciliation;
 pub mod registry;
+pub mod requalification;
 pub mod restart_recovery;
 pub mod review_stage;
 pub mod stage;

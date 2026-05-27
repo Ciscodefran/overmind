@@ -324,6 +324,68 @@ _Avoid_: ready issue blob, queue item
 The closed reason a candidate is excluded from a dispatch round: `active_pr`, `active_job_leased`, `workpad_occupied`, `ambiguous_reconcile`, `dependency_unresolved`, `not_ready_for_agent`. A separate vocabulary from **Reason Code** / **Workpad State**; #62 adds no Workpad state.
 _Avoid_: skip code, exclusion blob
 
+**Dependency-Blocked Issue**:
+An implementation slice whose canonical issue-body dependency graph is valid but has at least one unresolved upstream issue. It carries `dependency-blocked` and must not carry `ready-for-agent` until the dependency resolver promotes it.
+_Avoid_: blocked issue, Workpad blocked, agent-pending
+
+**Dependency-Attention Issue**:
+An issue whose canonical dependency graph cannot be trusted without operator action, such as malformed or missing dependency blocks, self-dependencies, duplicate refs, cycles, unreadable refs, or blockers closed as not planned. It carries `dependency-attention` and must not carry `ready-for-agent`.
+_Avoid_: invalid issue, needs-info, blocked issue
+
+**Dependency Attention Note**:
+The single upserted GitHub-facing explanation for a **Dependency-Attention Issue**, headed `## Dependency Attention`. It records sanitized dependency status, reason code, offending refs or lines, check time, and next safe action. Normal blocked/promoted dependency changes do not create comments.
+_Avoid_: resolver spam, dependency log, Workpad replacement
+
+**Dependency Reason Code**:
+The closed machine-readable cause for dependency reconciliation outcomes: `malformed_dependency_block`, `duplicate_dependency_ref`, `self_dependency`, `dependency_cycle`, `missing_dependency_ref`, `unreadable_dependency_ref`, `not_planned_dependency`, `ambiguous_duplicate_dependency`, `untrusted_upstream_graph`, or `not_afk_slice`. It is separate from **Reason Code**, which belongs to stage gating.
+_Avoid_: dependency error string, resolver prose, stage reason code
+
+**Dependency Block**:
+The canonical issue-body section `## Blocked by` that declares direct upstream issue refs for graph-producing issue batches. Missing section means a root slice. When present, the section extends until the next top-level `##` heading, must contain at least one bullet, and every bullet must be a ref-only line (`#123` or `owner/repo#123`). Reverse `Unblocks` edges are derived by the resolver and are not persisted in issue bodies. GitHub issue-dependency metadata is not a source of truth for Phase 2e v1.
+_Avoid_: unblocks block, prose dependency, graph comment
+
+**Untrusted Upstream Graph**:
+A dependency state where an issue depends on another issue whose own **Dependency Block** is malformed or otherwise untrusted. The dependent issue must be treated as a **Dependency-Attention Issue** rather than promoted from partial graph data.
+_Avoid_: partial graph, best-effort dependency, soft graph error
+
+**Dependency Cycle**:
+A graph error where issue dependency edges form a cycle, including self-dependency. Every issue in the cycle is a **Dependency-Attention Issue**, and downstream issues that depend on the cycle are also attention-gated through **Untrusted Upstream Graph**.
+_Avoid_: circular blocker, recursive dependency, retryable blocker
+
+**Resolved Dependency**:
+A dependency edge whose upstream issue is closed as completed. A closed-as-duplicate upstream resolves only through one readable, unambiguous duplicate target: completed target resolves, open target stays dependency-blocked, and unreadable, missing, or ambiguous target requires dependency attention. Closed as not planned never resolves automatically.
+_Avoid_: closed dependency, skipped dependency, duplicate done
+
+**Dependency Label Reconciliation**:
+The master-owned label mutation boundary for dependency-aware scheduling. It may add or remove only `ready-for-agent`, `dependency-blocked`, and `dependency-attention`; all triage/type/operator labels stay outside this boundary. Root AFK slices become ready-for-agent, unresolved dependencies become dependency-blocked, and invalid or untrusted graphs become dependency-attention.
+_Avoid_: triage sync, label cleanup, agent labeler
+
+**Dependency Post-Create Validation**:
+The master-owned validation immediately after graph-producing issue creation. It re-reads the persisted GitHub issue bodies and labels, builds the dependency graph, updates the **Dependency Resolution Cache**, and reconciles initial labels. It never trusts agent drafts and does not roll back already-created issues; invalid batches are held through dependency-attention.
+_Avoid_: draft validation, issue rollback, create-time trust
+
+**Dependency Resolution Cache**:
+The master's durable audit/cache of parsed dependency edges plus one computed resolution row per issue. It stores upstream refs, computed dependency status, dependency reason code when applicable, source body hash, check time, label-reconciliation result, and compact evidence. The cache explains and accelerates scheduling decisions, but GitHub issue bodies remain the source of truth and stale cache entries must be refreshed before dispatch eligibility is trusted.
+_Avoid_: dependency source, graph database, queue truth
+
+**Dependency-Aware Ready Queue**:
+The existing GitHub-label ready queue after dependency reconciliation has made `ready-for-agent` reflect the current dependency graph. It is not a new execution queue table; durable dependency tables remain audit/cache, and the dispatcher continues to enumerate GitHub-labelled **Ready Candidate**s after the **Dependency Reconciliation Preflight**.
+_Avoid_: DAG executor, hidden ready queue, DB queue truth
+
+### Dependency-Aware Ready Queue (Phase 2e, #115)
+The existing GitHub-label ready queue **after** dependency reconciliation has set `ready-for-agent` true. Not a new DB queue or DAG executor.
+
+- **`## Blocked by` contract** (#114 / ADR-0001): top-level section, strict ref-only bullets (`- #N` / `- owner/repo#N`). Missing section or `None - …` sentinel ⇒ root slice.
+- **Dependency cache** (#142): `dependency_edges` + `dependency_resolution` SQLite tables. Audit/efficiency only; persisted GitHub issue body stays source of truth. Refreshed from GitHub before dispatch eligibility is trusted (compare `source_body_hash`).
+
+**Dependency Reconciliation Preflight**:
+The master-owned pass that refreshes dependency status from GitHub issue bodies, updates the **Dependency Resolution Cache**, and reconciles dependency labels before the existing **Dispatch Once** candidate listing runs. `dispatch-once` invokes it once at the start, then uses the existing `ready-for-agent` candidate query unchanged. It also runs from relevant GitHub issue events, periodic sweeps, and a manual CLI. It keeps the dispatcher label-driven; `dependency_unresolved` remains a defensive **Candidate Disposition** rather than the primary dependency resolver. Phase 2e v1 is same-repo first; unreadable or unauthorized cross-repo refs fail closed to dependency attention.
+_Avoid_: DAG executor, dispatch rewrite, dependency scheduler
+
+**AFK Slice**:
+An implementation issue explicitly eligible for autonomous Overmind dispatch once dependencies are resolved. It carries the `afk-slice` label; dependency reconciliation only promotes issues with this label to `ready-for-agent`. HITL, design, and umbrella issues without `afk-slice` are parsed when needed but classified as ignored/not-AFK rather than dependency-attention, and are never inferred into the AFK queue.
+_Avoid_: implementation-looking issue, inferred ready issue, human slice
+
 **Dispatch Plan**:
 The deterministic, ordered result of the pure planner: a list of **Dispatch Action**s (start / skip / no-eligible / queued) plus a **Dispatch Summary**. Pure and total; no GitHub or DB I/O happens inside it.
 _Avoid_: schedule blob, plan text
@@ -387,6 +449,8 @@ _Avoid_: dispatch log, run blob
 - An **Account Policy** is an OPTIONAL workflow-manifest block; raw account ids / credential references are rejected at parse time (a repo workflow file may express provider/model/runner-class + sanitized group allow/prefer only). Absent ⇒ permissive, so Phase-2a single-account behavior is unchanged.
 - A **Selection Audit** is append-preserving and never deleted; GitHub-facing Workpad/PR summaries show only sanitized alias/group + aggregate counts + a restricted `detail_ref`; raw account ids, credential refs, billing, emails, and per-account internal rank/exclusion detail live only in the restricted artifact (master-authored audit text uses the #60 bounded-detail helper, never the untrusted-input sanitizer).
 - #61 is strictly additive over Phase 2a / #59 / #60: the Workpad / Stage Output / Plan Gate / PR Lifecycle / account-lease-sync / cooldown contracts are byte-unchanged (no new Reason Code / Workpad State / Audit Event Kind); the only durable change is migration v6 (an additive `accounts.last_selected_at` column + the `account_selections` table).
+- The **Dependency Reconciliation Preflight** builds the **Dependency-Aware Ready Queue** from a bounded GitHub issue set: open issues with `afk-slice`, `ready-for-agent`, `dependency-blocked`, `dependency-attention`, or a persisted **Dependency Block**. This includes stale labels for cleanup without turning every repository issue into an AFK candidate.
+- An **AFK Slice** with no **Dependency Block** is a root slice and is promoted to `ready-for-agent` unless another dependency-attention condition applies. The resolver does not require proof that the issue came from a graph-producing batch.
 - **Dispatch Once** enumerates **Ready Candidate**s with one bounded GitHub call, reconciles each against the master DB via the frozen pure duplicate-dispatch classifier plus a per-job active-lease read, layers resume / all-cooldown-wakeup / dependency dimensions into a **Candidate Disposition**, then runs the pure **Account Selector** and produces a deterministic **Dispatch Plan**. Resumable and all-cooldown-wakeup jobs are ordered before brand-new ready issues; new issues are FIFO by issue number.
 - A **Dispatch Action** of `Start` causes exactly one atomic lease acquire (stage attempt + active lease + audit in one transaction) followed by a **Selection Audit** record and a last-used stamp; a single job can never hold two overlapping active stage attempts (the atomic acquire rejects a job that is already leased).
 - **Lane Capacity** and per-account lease limits are checked separately: the planner stops emitting `Start` once lane capacity for the round is spent (further candidates become `Queued`, with no Workpad write), and the atomic acquire independently enforces each account's `max_concurrent_leases`.

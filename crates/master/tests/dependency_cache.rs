@@ -1,3 +1,4 @@
+use overmind::dependency_parser::body_hash;
 use overmind::state::{DependencyEdgeRow, DependencyResolutionRow, StateStore};
 
 fn tmp_url() -> (tempfile::TempDir, String) {
@@ -55,4 +56,19 @@ async fn upsert_and_read_resolution() {
     let got = st.dependency_resolution(5).await.unwrap().unwrap();
     assert_eq!(got.status, "ready");
     assert_eq!(got.label_result, "ready-for-agent");
+}
+
+#[tokio::test]
+async fn body_hash_drift_is_detectable_via_cache() {
+    let (_d, url) = tmp_url();
+    let st = StateStore::open(&url).await.unwrap();
+    let h1 = body_hash("## Blocked by\n\n- #1\n");
+    st.upsert_dependency_resolution(&DependencyResolutionRow {
+        issue_number: 9, status: "blocked".into(), reason_code: None,
+        source_body_hash: h1.clone(), checked_at: "t1".into(),
+        label_result: "dependency-blocked".into(), evidence: "{}".into(),
+    }).await.unwrap();
+    let cached = st.dependency_resolution(9).await.unwrap().unwrap();
+    let h2 = body_hash("## Blocked by\n\n- #2\n");
+    assert_ne!(cached.source_body_hash, h2);
 }

@@ -358,6 +358,28 @@ pub struct ReconciliationDecisionRow {
     pub created_at: String,
 }
 
+/// A persisted `dependency_edges` row (#142 cache, audit only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyEdgeRow {
+    pub downstream_issue: i64,
+    pub upstream_repo: Option<String>,
+    pub upstream_issue: i64,
+    pub source_body_hash: String,
+    pub checked_at: String,
+}
+
+/// A persisted `dependency_resolution` row (#142 cache, audit only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyResolutionRow {
+    pub issue_number: i64,
+    pub status: String,
+    pub reason_code: Option<String>,
+    pub source_body_hash: String,
+    pub checked_at: String,
+    pub label_result: String,
+    pub evidence: String,
+}
+
 impl StateStore {
     /// Daemon entry point. Creates the parent dir, opens RW+CREATE,
     /// runs migrations, and chmods the file to 0640.
@@ -3019,6 +3041,122 @@ impl StateStore {
         })
         .await
         .context("spawn_blocking list_reconciliation_decisions")?
+    }
+}
+
+impl StateStore {
+    /// Replace ALL edges for one downstream issue atomically (refresh).
+    pub async fn replace_dependency_edges(
+        &self,
+        downstream_issue: i64,
+        edges: &[DependencyEdgeRow],
+    ) -> Result<()> {
+        let pool = self.pool.clone();
+        let edges = edges.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut conn = pool.lock().expect("state store mutex poisoned");
+            let tx = conn.transaction().context("begin replace_dependency_edges")?;
+            tx.execute(
+                "DELETE FROM dependency_edges WHERE downstream_issue=?1",
+                [downstream_issue],
+            )?;
+            for e in &edges {
+                tx.execute(
+                    "INSERT INTO dependency_edges
+                       (downstream_issue, upstream_repo, upstream_issue, source_body_hash, checked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        e.downstream_issue, e.upstream_repo, e.upstream_issue,
+                        e.source_body_hash, e.checked_at
+                    ],
+                )?;
+            }
+            tx.commit().context("commit replace_dependency_edges")?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking replace_dependency_edges")?
+    }
+
+    pub async fn edges_for_issue(&self, downstream_issue: i64) -> Result<Vec<DependencyEdgeRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<DependencyEdgeRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let mut stmt = conn.prepare(
+                "SELECT downstream_issue, upstream_repo, upstream_issue, source_body_hash, checked_at
+                 FROM dependency_edges WHERE downstream_issue=?1 ORDER BY upstream_issue",
+            )?;
+            let rows = stmt
+                .query_map([downstream_issue], |r| {
+                    Ok(DependencyEdgeRow {
+                        downstream_issue: r.get(0)?,
+                        upstream_repo: r.get(1)?,
+                        upstream_issue: r.get(2)?,
+                        source_body_hash: r.get(3)?,
+                        checked_at: r.get(4)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .context("spawn_blocking edges_for_issue")?
+    }
+
+    pub async fn upsert_dependency_resolution(&self, row: &DependencyResolutionRow) -> Result<()> {
+        let pool = self.pool.clone();
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            conn.execute(
+                "INSERT INTO dependency_resolution
+                   (issue_number, status, reason_code, source_body_hash, checked_at, label_result, evidence)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(issue_number) DO UPDATE SET
+                   status=excluded.status, reason_code=excluded.reason_code,
+                   source_body_hash=excluded.source_body_hash, checked_at=excluded.checked_at,
+                   label_result=excluded.label_result, evidence=excluded.evidence",
+                rusqlite::params![
+                    row.issue_number, row.status, row.reason_code, row.source_body_hash,
+                    row.checked_at, row.label_result, row.evidence
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking upsert_dependency_resolution")?
+    }
+
+    pub async fn dependency_resolution(
+        &self,
+        issue_number: i64,
+    ) -> Result<Option<DependencyResolutionRow>> {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || -> Result<Option<DependencyResolutionRow>> {
+            let conn = pool.lock().expect("state store mutex poisoned");
+            let row = conn
+                .query_row(
+                    "SELECT issue_number, status, reason_code, source_body_hash, checked_at, label_result, evidence
+                     FROM dependency_resolution WHERE issue_number=?1",
+                    [issue_number],
+                    |r| {
+                        Ok(DependencyResolutionRow {
+                            issue_number: r.get(0)?,
+                            status: r.get(1)?,
+                            reason_code: r.get(2)?,
+                            source_body_hash: r.get(3)?,
+                            checked_at: r.get(4)?,
+                            label_result: r.get(5)?,
+                            evidence: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .context("dependency_resolution select")?;
+            Ok(row)
+        })
+        .await
+        .context("spawn_blocking dependency_resolution")?
     }
 }
 

@@ -269,7 +269,7 @@ pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
                     Bucket::Skip(CandidateDisposition::NotReadyForAgent)
                 } else {
                     // Tier-B brand-new: stage is the Tier-B new-issue stage.
-                    let stage = crate::workflow::PHASE_2A_STAGE_IDS[0].to_string();
+                    let stage = crate::workflow::PHASE_2_BASE_STAGE_IDS[0].to_string();
                     // #62 D4: Tier-B job/attempt ids are deterministic from
                     // issue+stage (no prior JobRow).
                     Bucket::TierB {
@@ -1191,7 +1191,7 @@ mod dispatch_tests {
             {
                 assert_eq!(job_id, &format!("issue-{issue_number}"));
                 assert_eq!(attempt_id, &format!("issue-{issue_number}-{stage}"));
-                assert_eq!(stage, crate::workflow::PHASE_2A_STAGE_IDS[0]);
+                assert_eq!(stage, crate::workflow::PHASE_2_BASE_STAGE_IDS[0]);
             }
         }
         assert_eq!(plan.summary.started, 2);

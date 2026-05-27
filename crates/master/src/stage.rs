@@ -26,6 +26,12 @@ pub enum StageId {
     Plan,
     Execute,
     Verify,
+    /// Phase 2f (#151) Independent Review Stage — runs after `verify`
+    /// and before merge eligibility. Produces a normalized review verdict
+    /// (`approved | revise | failed | pending`); routing into the merge
+    /// queue / follow-up cycle / needs-human escalation is handled by the
+    /// pure `review_stage::route_after_review`.
+    Review,
 }
 
 /// The structured verdict. State transitions derive ONLY from this
@@ -271,6 +277,17 @@ mod stage_tests {
         );
         let s: StageStatus = serde_json::from_value(serde_json::json!("blocked")).unwrap();
         assert_eq!(s, StageStatus::Blocked);
+    }
+
+    #[test]
+    fn stage_id_review_serializes_lowercase() {
+        // Phase 2f (#151): the Review stage shares the existing
+        // lowercase serde wire vocabulary used by plan/execute/verify.
+        let id = StageId::Review;
+        let s = serde_json::to_string(&id).unwrap();
+        assert_eq!(s, "\"review\"");
+        let back: StageId = serde_json::from_str("\"review\"").unwrap();
+        assert_eq!(back, StageId::Review);
     }
 
     #[test]

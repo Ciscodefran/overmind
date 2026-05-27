@@ -870,10 +870,28 @@ mod restart_recovery_tests {
 
     #[test]
     fn apply_one_unknown_stage_is_loud_fail_closed() {
-        match apply_one("claimed", false, "review", RecoveryAction73::ToPending) {
+        // Phase 2f (#151): `review` is now a known stage; use a genuine
+        // garbage token to exercise the unknown-stage fail-closed path.
+        match apply_one("claimed", false, "bogus_stage", RecoveryAction73::ToPending) {
             ApplyDecision::ImpossibleTransition { kind, .. } => assert_eq!(kind, "unknown_stage"),
             other => panic!("expected unknown_stage ImpossibleTransition, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn apply_one_recognises_review_stage_like_verify() {
+        // Phase 2f (#151): the restart-recovery pass only ever changes
+        // `state` (never `stage`), so a job pinned at the review stage is
+        // recognised and either applies the forward state move or remains
+        // idempotent — exactly like the verify stage.
+        assert_eq!(
+            apply_one("claimed", false, "review", RecoveryAction73::ToPending),
+            ApplyDecision::Applied
+        );
+        assert_eq!(
+            apply_one("failed", false, "review", RecoveryAction73::ToFailed),
+            ApplyDecision::AlreadyRecovered
+        );
     }
 
     #[test]
@@ -887,7 +905,7 @@ mod restart_recovery_tests {
             "pr_opened",
             "done",
         ] {
-            for stg in ["plan", "execute", "verify", "bogus", ""] {
+            for stg in ["plan", "execute", "verify", "review", "bogus", ""] {
                 for t in [
                     RecoveryAction73::LeaveAsIs,
                     RecoveryAction73::ToPending,

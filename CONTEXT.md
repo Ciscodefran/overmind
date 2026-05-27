@@ -388,6 +388,14 @@ _Avoid_: webhook, callback, ingest
 The repository-side GitHub Actions workflow (`.github/workflows/reconcile-trigger.yml`) that POSTs to the master Trigger Endpoint on `issues(labeled)`, `check_suite(completed)`, `pull_request_review(submitted)`, and `push` to `main`. Failure of this workflow is recoverable via the periodic Reconciler Loop safety net (#149). Secret is carried in env from the masked `secrets.OVERMIND_TRIGGER_SECRET`; endpoint URL from the `vars.OVERMIND_MASTER_URL` repo variable.
 _Avoid_: webhook, callback, dispatch trigger
 
+**Review Stage**:
+The Phase 2f (#151) per-issue workflow stage that runs AFTER `verify` and BEFORE merge eligibility. Produces a normalized Review Verdict and routes the issue to the merge queue (`approved`), the bounded follow-up/fix cycle (`revise`), or `needs-human` escalation (`failed` or no-independent-reviewer). Reviewer account selection hard-excludes the implementer's provider via `AccountPolicy.provider_deny`; there is no soft diversity fallback — if no different-provider account is eligible the issue fails closed to `needs-human` rather than producing an `approved` verdict.
+_Avoid_: code review, PR review, gate
+
+**Review Verdict**:
+The normalized output of the Review Stage: `approved | revise | failed | pending`. `approved` admits the PR to the merge queue; `revise` re-enters the implementation path via the existing bounded follow-up/fix cycle carrying the reviewer-supplied rationale; `failed` and missing-independent-reviewer cases escalate to `needs-human`; `pending` leaves state unchanged and is observed again on the next reconcile pass. The pure `route_after_review` is the single decision authority.
+_Avoid_: review status, review result, review decision
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

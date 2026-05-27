@@ -43,6 +43,7 @@ pub mod reconciler_loop;
 pub mod reconciliation;
 pub mod registry;
 pub mod restart_recovery;
+pub mod review_stage;
 pub mod stage;
 pub mod stage_output_trust;
 pub mod startup_measurement;

@@ -337,7 +337,7 @@ The single upserted GitHub-facing explanation for a **Dependency-Attention Issue
 _Avoid_: resolver spam, dependency log, Workpad replacement
 
 **Dependency Reason Code**:
-The closed machine-readable cause for dependency reconciliation outcomes: `malformed_dependency_block`, `duplicate_dependency_ref`, `self_dependency`, `dependency_cycle`, `missing_dependency_ref`, `unreadable_dependency_ref`, `not_planned_dependency`, `ambiguous_duplicate_dependency`, `untrusted_upstream_graph`, or `not_afk_slice`. It is separate from **Reason Code**, which belongs to stage gating.
+The closed machine-readable cause emitted by the resolver (`AttentionReason::code()`) and persisted in the **Dependency Resolution Cache** `reason_code` column and the **Dependency Attention Note**: `not_planned_blocker`, `missing_ref`, `unreadable_ref` (also covers a malformed/unreadable dependency block), `duplicate_refs`, `self_dependency`, `cycle`, `ambiguous_duplicate`, or `untrusted_upstream`. Only an attention outcome carries a code; ready/blocked/resolved/not-afk rows leave it null. It is separate from **Reason Code**, which belongs to stage gating.
 _Avoid_: dependency error string, resolver prose, stage reason code
 
 **Dependency Block**:

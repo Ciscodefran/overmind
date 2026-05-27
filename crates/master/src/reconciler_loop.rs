@@ -50,10 +50,10 @@ pub trait ReconcilerPass: Send + Sync + 'static {
     async fn run_once(&self) -> String;
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{watch, Notify};
 
 /// Single-flight wake signal. `notify()` is cheap and idempotent: if a pass is
 /// already running OR a wake is already queued, additional calls collapse.
@@ -197,7 +197,12 @@ impl ReconcilerPass for DispatchOncePass {
         };
         let now = crate::protocol::now_rfc3339();
         match crate::dispatch::dispatch_once_reconciled(
-            &self.cfg, &self.state, &source, &workpad, &gh, &now,
+            &self.cfg,
+            &self.state,
+            &source,
+            &workpad,
+            &gh,
+            &now,
         )
         .await
         {
@@ -255,8 +260,8 @@ mod tests {
         assert_eq!(WakeKind::TriggerCoalesced.as_str(), "trigger-coalesced");
     }
 
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
 
     struct CountingPass {
@@ -338,7 +343,11 @@ mod tests {
         let coal = Arc::new(Coalescer::new());
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+        let consumer = tokio::spawn(run_consumer(
+            coal.clone(),
+            pass.clone(),
+            shutdown_rx.clone(),
+        ));
         let timer = tokio::spawn(run_periodic_timer(
             coal.clone(),
             Duration::from_secs(60),

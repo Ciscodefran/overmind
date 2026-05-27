@@ -1,11 +1,11 @@
 //! Phase 2f (#149) integration: trigger endpoint over a real loopback socket.
 //! AC2 (auth), AC3 (coalescing), AC5 (fake-seam test coverage).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use overmind::reconciler_loop::{Coalescer, ReconcilerPass, run_consumer};
+use overmind::reconciler_loop::{run_consumer, Coalescer, ReconcilerPass};
 use overmind::trigger_endpoint::run_endpoint;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -68,7 +68,11 @@ async fn endpoint_accepts_authenticated_trigger_and_runs_pass() {
     let coal = Arc::new(Coalescer::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let consumer = tokio::spawn(run_consumer(
+        coal.clone(),
+        pass.clone(),
+        shutdown_rx.clone(),
+    ));
     let endpoint = tokio::spawn(run_endpoint(
         bind.clone(),
         Arc::new("hunter2".to_string()),
@@ -100,7 +104,11 @@ async fn endpoint_rejects_bad_secret_with_401_and_no_pass() {
     let coal = Arc::new(Coalescer::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let consumer = tokio::spawn(run_consumer(
+        coal.clone(),
+        pass.clone(),
+        shutdown_rx.clone(),
+    ));
     let endpoint = tokio::spawn(run_endpoint(
         bind.clone(),
         Arc::new("hunter2".to_string()),
@@ -139,7 +147,11 @@ async fn endpoint_coalesces_burst_into_at_most_one_followup_pass() {
     let coal = Arc::new(Coalescer::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let consumer = tokio::spawn(run_consumer(
+        coal.clone(),
+        pass.clone(),
+        shutdown_rx.clone(),
+    ));
     let endpoint = tokio::spawn(run_endpoint(
         bind.clone(),
         Arc::new("ok".to_string()),
@@ -173,7 +185,7 @@ async fn endpoint_coalesces_burst_into_at_most_one_followup_pass() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn no_op_pass_periodic_still_records_wakes() {
-    use overmind::reconciler_loop::{NoOpPass, run_periodic_timer};
+    use overmind::reconciler_loop::{run_periodic_timer, NoOpPass};
 
     let pass: Arc<dyn ReconcilerPass> = Arc::new(NoOpPass);
     let coal = Arc::new(Coalescer::new());
@@ -213,7 +225,11 @@ async fn periodic_safety_net_fires_at_configured_interval() {
     let coal = Arc::new(Coalescer::new());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let consumer = tokio::spawn(run_consumer(
+        coal.clone(),
+        pass.clone(),
+        shutdown_rx.clone(),
+    ));
     let timer = tokio::spawn(run_periodic_timer(
         coal.clone(),
         Duration::from_secs(60),

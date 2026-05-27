@@ -82,9 +82,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn response_for(outcome: &HandleOutcome) -> &'static [u8] {
     match outcome {
         HandleOutcome::Accepted => b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
-        HandleOutcome::BadSecret => {
-            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
-        }
+        HandleOutcome::BadSecret => b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
         HandleOutcome::NotFound => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
         HandleOutcome::MethodNotAllowed => {
             b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"

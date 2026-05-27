@@ -10,8 +10,8 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use overmind::auto_merge_dry_run::{
-    evaluate_dry_run, run_dry_run_merge, ApprovalRules, DryRunVerdict, NotEligibleReason,
-    PolicyInputs, RollbackExpectations,
+    evaluate_dry_run, run_dry_run_merge, ApprovalRules, DryRunVerdict, MergeMethod,
+    NotEligibleReason, PolicyInputs, RollbackExpectations,
 };
 use overmind::merge_readiness_evidence::{
     AuditIdentifiers, MergeReadinessEvidence, MergeReadinessStatus,
@@ -128,6 +128,7 @@ fn ac1_policy_inputs_struct_covers_required_checks_approval_rollback_audit() {
             require_revert_command: false,
         },
         audit_log_target: "github://owner/repo/audit".into(),
+        merge_method: MergeMethod::Squash,
     };
     // Each of the four required input classes is REACHABLE via a typed
     // field — AC1's structural check. (The values here also catch a
@@ -156,6 +157,7 @@ fn ac2_evaluator_returns_eligible_with_full_policy_and_ready_evidence() {
             require_revert_command: false,
         },
         audit_log_target: "github://owner/repo/audit".into(),
+        merge_method: MergeMethod::Squash,
     };
     let verdict = evaluate_dry_run(&evidence, Some(&policy));
     assert_eq!(verdict, DryRunVerdict::Eligible);
@@ -182,6 +184,7 @@ fn ac2_evaluator_returns_not_eligible_with_typed_reasons_on_partial_evidence() {
             require_revert_command: false,
         },
         audit_log_target: "github://owner/repo/audit".into(),
+        merge_method: MergeMethod::Squash,
     };
     let verdict = evaluate_dry_run(&evidence, Some(&policy));
     match verdict {
@@ -224,6 +227,7 @@ fn ac3_evaluator_consumes_evidence_struct_not_prose() {
             require_revert_command: false,
         },
         audit_log_target: "github://owner/repo/audit".into(),
+        merge_method: MergeMethod::Squash,
     };
     let baseline_verdict = evaluate_dry_run(&evidence_baseline, Some(&policy));
 
@@ -279,6 +283,7 @@ async fn ac4_audit_written_to_workpad_contains_no_secret_string_inputs() {
             require_revert_command: false,
         },
         audit_log_target: SECRET_SENTINEL.into(),
+        merge_method: MergeMethod::Squash,
     };
     let store = InjectedWorkpadStore::new();
     store

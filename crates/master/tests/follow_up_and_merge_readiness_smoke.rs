@@ -18,7 +18,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use overmind::auto_merge_dry_run::{
-    evaluate_dry_run, ApprovalRules, DryRunVerdict, MissingPolicyClass, PolicyInputs,
+    evaluate_dry_run, ApprovalRules, DryRunVerdict, MergeMethod, MissingPolicyClass, PolicyInputs,
     RollbackExpectations,
 };
 use overmind::follow_up_issue_creation::{
@@ -441,6 +441,7 @@ async fn composite_full_pipeline_blocking_plus_non_blocking_plus_dry_run() {
             require_revert_command: false,
         },
         audit_log_target: "github://Ciscodefran/overmind/audit-merge".into(),
+        merge_method: MergeMethod::Squash,
     };
     let v_with_policy = evaluate_dry_run(&ev, Some(&policy));
     match v_with_policy {

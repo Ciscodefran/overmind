@@ -49,6 +49,18 @@ pub enum MissingPolicyClass {
     AuditLogTarget,
 }
 
+/// Phase 2f (#152) — default merge method the master uses when it
+/// performs the merge. Optional in the YAML policy; defaults to
+/// `Squash` which matches existing repo convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    #[default]
+    Squash,
+    Merge,
+    Rebase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRules {
@@ -70,10 +82,14 @@ pub struct PolicyInputs {
     pub approval_rules: ApprovalRules,
     pub rollback_expectations: RollbackExpectations,
     pub audit_log_target: String,
+    /// Phase 2f (#152): default merge method when the master performs
+    /// the merge. Optional in YAML; defaults to `squash` which matches
+    /// existing repo convention.
+    #[serde(default)]
+    pub merge_method: MergeMethod,
 }
 
 impl PolicyInputs {
-    #[cfg(test)]
     pub fn for_test() -> Self {
         Self {
             required_checks: vec!["lint + cargo + cidr".into()],
@@ -86,6 +102,7 @@ impl PolicyInputs {
                 require_revert_command: false,
             },
             audit_log_target: "github://Ciscodefran/overmind/audit-merge".into(),
+            merge_method: MergeMethod::Squash,
         }
     }
 }
@@ -758,5 +775,53 @@ mod tests {
         assert_eq!(persisted, second);
         // The `WorkpadStore` exactly-one invariant still holds.
         assert_eq!(store.comment_count(89), 1);
+    }
+
+    // Phase 2f (#152) — MergeMethod / PolicyInputs.merge_method tests.
+
+    #[test]
+    fn merge_method_defaults_to_squash() {
+        let yaml = r#"
+required_checks: []
+approval_rules: { min_approvals: 0, from_codeowners_only: false }
+rollback_expectations: { require_rollback_note: false, require_revert_command: false }
+audit_log_target: "x"
+"#;
+        let p: PolicyInputs = serde_yml::from_str(yaml).expect("parse");
+        assert_eq!(p.merge_method, MergeMethod::Squash);
+    }
+
+    #[test]
+    fn merge_method_accepts_three_known_values() {
+        for (s, want) in [
+            ("squash", MergeMethod::Squash),
+            ("merge", MergeMethod::Merge),
+            ("rebase", MergeMethod::Rebase),
+        ] {
+            let yaml = format!(
+                r#"
+required_checks: []
+approval_rules: {{ min_approvals: 0, from_codeowners_only: false }}
+rollback_expectations: {{ require_rollback_note: false, require_revert_command: false }}
+audit_log_target: "x"
+merge_method: {s}
+"#
+            );
+            let p: PolicyInputs = serde_yml::from_str(&yaml).expect("parse");
+            assert_eq!(p.merge_method, want);
+        }
+    }
+
+    #[test]
+    fn merge_method_unknown_value_rejected() {
+        let yaml = r#"
+required_checks: []
+approval_rules: { min_approvals: 0, from_codeowners_only: false }
+rollback_expectations: { require_rollback_note: false, require_revert_command: false }
+audit_log_target: "x"
+merge_method: bogus
+"#;
+        let r: Result<PolicyInputs, _> = serde_yml::from_str(yaml);
+        assert!(r.is_err(), "unknown merge_method must be rejected");
     }
 }

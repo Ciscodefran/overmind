@@ -396,6 +396,14 @@ _Avoid_: code review, PR review, gate
 The normalized output of the Review Stage: `approved | revise | failed | pending`. `approved` admits the PR to the merge queue; `revise` re-enters the implementation path via the existing bounded follow-up/fix cycle carrying the reviewer-supplied rationale; `failed` and missing-independent-reviewer cases escalate to `needs-human`; `pending` leaves state unchanged and is observed again on the next reconcile pass. The pure `route_after_review` is the single decision authority.
 _Avoid_: review status, review result, review decision
 
+**Merge Policy**:
+The Phase 2f (#152) `.overmind/merge-policy.yaml` declared at the repo root. Encodes required checks, approval rules, rollback expectations, audit log target, and the master's default merge method. Absence or malformation maps onto a `LoadPolicyError` whose `class_tag` is recorded in `MergeGateAudit` as `policy_missing` evidence — autonomous merge fail-closes until a valid policy is present.
+_Avoid_: merge config, .overmindrc, ci config
+
+**Merge Gate**:
+The Phase 2f (#152) pure evaluator that says whether a PR is merge-eligible from four independent observations: current-base CI status, up-to-date with `main`, Review Verdict, and the existing #89 dry-run outcome. Returns `Eligible` only when all four pass AND a valid Merge Policy is loaded. Reasons accumulate so the operator sees every blocker, not just the first. Performs no merge mutation; the master executes the merge in #153.
+_Avoid_: pre-merge check, merge guard, merge filter
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

@@ -428,6 +428,10 @@ _Avoid_: post-merge state, main watcher
 The Phase 2f (#155) narrower-than-Merge-Gate evaluator for revert PRs. Returns `Eligible` only when the revert PR restores the prior known-good `main` SHA AND the revert PR's CI is green. Reasons accumulate in `Blocked { reasons }` so the operator sees every blocker. Independent of #152's Merge Gate (no policy/review/up-to-date checks — a revert is allowed to land without those gates because it is mechanical and only restores known-good state).
 _Avoid_: revert gate, rollback policy
 
+**Phase 2f Acceptance Smoke**:
+The opt-in `OVERMIND_E2E=1`-gated bash entry-point `scripts/test/slice156_e2e.sh` chained from the prior Phase 2e Slice 2 smoke (`slice135_e2e.sh`). Runs the trigger-workflow shape test (#150 contract guard) and the full workspace tests carrying the per-slice integration suites (#149-#155) plus the end-to-end walkthrough `crates/master/tests/phase_2f_acceptance.rs`. No Docker, no live GitHub, no production credentials — every substrate is exercised through its fake-seam type.
+_Avoid_: e2e test, integration smoke
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

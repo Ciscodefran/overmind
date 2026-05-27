@@ -404,6 +404,14 @@ _Avoid_: merge config, .overmindrc, ci config
 The Phase 2f (#152) pure evaluator that says whether a PR is merge-eligible from four independent observations: current-base CI status, up-to-date with `main`, Review Verdict, and the existing #89 dry-run outcome. Returns `Eligible` only when all four pass AND a valid Merge Policy is loaded. Reasons accumulate so the operator sees every blocker, not just the first. Performs no merge mutation; the master executes the merge in #153.
 _Avoid_: pre-merge check, merge guard, merge filter
 
+**Master Merge Stage**:
+The Phase 2f (#153) workflow stage that runs on the master with merge-capable credentials. Declared in the workflow as `id: merge, runner: master` — agent containers never receive merge credentials (the dispatcher demotes a merge-stage candidate to `Skip(MasterRunnerStage)` before any lease acquisition). Invoked only when the [Merge Gate](#) returns `Eligible`; the master performs the configured merge method via the `MergeExecutor` seam (`GhMergeExecutor` shells `gh pr merge` in #154+; tests use `FakeMergeExecutor`).
+_Avoid_: auto-merge stage, gh merge step, lane merge
+
+**Merge Queue**:
+The Phase 2f (#153) FIFO of merge candidates with at most one in-flight slot. After each successful merge, every other open candidate is marked for requalification against the new `main`; the master clears the mark once it has re-evaluated the candidate (#154 will land the stale-base requalification ladder). Implements AC3 (one-at-a-time) and AC4 (post-merge invalidation) of #153. Pure data structure (`MergeQueue`); the master drives it via `master_merge_stage::try_drain_one`.
+_Avoid_: pr queue, merge batch, merge pool
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

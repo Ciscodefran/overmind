@@ -323,10 +323,10 @@ impl LaneState {
 }
 
 /// Rank of the Phase-2 runtime stages: `plan`=0, `execute`=1,
-/// `verify`=2, `review`=3 (Phase 2f #151 — independent review stage
-/// runs AFTER verify, BEFORE merge eligibility). Case-insensitive; any
-/// other token is `None`. This is the state-model encoding of the
-/// Plan -> Execute -> Verify [-> Review] runtime.
+/// `verify`=2, `review`=3 (Phase 2f #151), `merge`=4 (Phase 2f #153 —
+/// master-executed merge stage runs LAST). Case-insensitive; any other
+/// token is `None`. This is the state-model encoding of the
+/// Plan -> Execute -> Verify [-> Review [-> Merge]] runtime.
 pub fn stage_rank(stage: &str) -> Option<u8> {
     if stage.eq_ignore_ascii_case("plan") {
         return Some(0);
@@ -339,6 +339,9 @@ pub fn stage_rank(stage: &str) -> Option<u8> {
     }
     if stage.eq_ignore_ascii_case("review") {
         return Some(3);
+    }
+    if stage.eq_ignore_ascii_case("merge") {
+        return Some(4);
     }
     None
 }
@@ -688,17 +691,20 @@ mod tests {
     }
 
     #[test]
-    fn stage_rank_is_plan_execute_verify_review() {
+    fn stage_rank_is_plan_execute_verify_review_merge() {
         assert_eq!(stage_rank("plan"), Some(0));
         assert_eq!(stage_rank("execute"), Some(1));
         assert_eq!(stage_rank("verify"), Some(2));
         // Phase 2f (#151): review ranks immediately after verify.
         assert_eq!(stage_rank("review"), Some(3));
+        // Phase 2f (#153): merge ranks immediately after review.
+        assert_eq!(stage_rank("merge"), Some(4));
         // case-insensitive
         assert_eq!(stage_rank("PLAN"), Some(0));
         assert_eq!(stage_rank("Execute"), Some(1));
         assert_eq!(stage_rank("VeRiFy"), Some(2));
         assert_eq!(stage_rank("REVIEW"), Some(3));
+        assert_eq!(stage_rank("MERGE"), Some(4));
         // anything else -> None
         assert_eq!(stage_rank(""), None);
         assert_eq!(stage_rank("plan2"), None);
@@ -711,6 +717,9 @@ mod tests {
         assert!(assert_forward_stage("plan", "plan").is_ok());
         assert!(assert_forward_stage("verify", "verify").is_ok());
         assert!(assert_forward_stage("review", "review").is_ok());
+        // Phase 2f (#153): same-stage merge is also Ok (a recovery
+        // pause at the merge stage stays put).
+        assert!(assert_forward_stage("merge", "merge").is_ok());
         // forward Ok
         assert!(assert_forward_stage("plan", "execute").is_ok());
         assert!(assert_forward_stage("plan", "verify").is_ok());
@@ -718,7 +727,11 @@ mod tests {
         // Phase 2f (#151): review is forward of verify.
         assert!(assert_forward_stage("verify", "review").is_ok());
         assert!(assert_forward_stage("plan", "review").is_ok());
-        // backward rejected (never reorder Plan->Execute->Verify->Review)
+        // Phase 2f (#153): merge is forward of review/verify/execute/plan.
+        assert!(assert_forward_stage("review", "merge").is_ok());
+        assert!(assert_forward_stage("verify", "merge").is_ok());
+        assert!(assert_forward_stage("plan", "merge").is_ok());
+        // backward rejected (never reorder Plan->Execute->Verify->Review->Merge)
         let e = assert_forward_stage("verify", "execute").unwrap_err();
         assert_eq!(e.kind, "stage_backward");
         assert_eq!(e.from, "verify");
@@ -726,6 +739,9 @@ mod tests {
         assert!(assert_forward_stage("execute", "plan").is_err());
         assert!(assert_forward_stage("verify", "plan").is_err());
         assert!(assert_forward_stage("review", "verify").is_err());
+        // Phase 2f (#153): merge -> review/verify/execute/plan rejected.
+        assert!(assert_forward_stage("merge", "review").is_err());
+        assert!(assert_forward_stage("merge", "verify").is_err());
         // unknown stage token -> Err with kind "unknown_stage"
         let u = assert_forward_stage("plan", "bogus").unwrap_err();
         assert_eq!(u.kind, "unknown_stage");

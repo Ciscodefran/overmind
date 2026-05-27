@@ -28,6 +28,10 @@ pub const PHASE_2_BASE_STAGE_IDS: [&str; 3] = ["plan", "execute", "verify"];
 /// into the Autonomous Merge Loop declare all four stages.
 pub const PHASE_2F_FULL_STAGE_IDS: [&str; 4] = ["plan", "execute", "verify", "review"];
 
+/// Phase 2f (#153) full workflow with master-executed merge stage.
+pub const PHASE_2F_WITH_MERGE_STAGE_IDS: [&str; 5] =
+    ["plan", "execute", "verify", "review", "merge"];
+
 /// Generic stage runner. Adding a provider here must not introduce
 /// provider-specific dispatcher branches elsewhere — the master depends
 /// on the stage id + runner contract only.
@@ -38,6 +42,9 @@ pub enum Runner {
     Codex,
     Gemini,
     Shell,
+    /// Phase 2f (#153): master-executed stage; never dispatched to a
+    /// worker container. Today the only Master-runner stage is `merge`.
+    Master,
 }
 
 /// One declared Stage Spec. Phase 2a uses `id`, `runner`, and exactly
@@ -361,16 +368,45 @@ fn validate_shape(path: &Path, m: &WorkflowManifest) -> Result<(), WorkflowError
         });
     }
     let ids: Vec<&str> = m.stages.iter().map(|s| s.id.as_str()).collect();
-    // Phase 2f (#151): accept either the Phase 2a base (3-stage) or the
-    // full Phase 2f (4-stage) shape. Anything else is unsupported.
-    let ok = ids == PHASE_2_BASE_STAGE_IDS || ids == PHASE_2F_FULL_STAGE_IDS;
+    // Phase 2f (#151/#153): accept the Phase 2a base (3-stage), the
+    // Phase 2f review (4-stage), or the Phase 2f master-merge (5-stage)
+    // shape. Anything else is unsupported.
+    let ok = ids == PHASE_2_BASE_STAGE_IDS
+        || ids == PHASE_2F_FULL_STAGE_IDS
+        || ids == PHASE_2F_WITH_MERGE_STAGE_IDS;
     if !ok {
         return Err(WorkflowError::UnsupportedShape {
             path: path.to_path_buf(),
             detail: format!(
-                "stages {ids:?} unsupported; Phase 2 supports plan -> execute -> verify [-> review]"
+                "stages {ids:?} unsupported; Phase 2 supports plan -> execute -> verify [-> review [-> merge]]"
             ),
         });
+    }
+    // Phase 2f (#153) AC1: the merge stage MUST use runner: master; no
+    // other stage may use runner: master. This is a contract test: agent
+    // containers must never receive merge-capable credentials, and the
+    // only way the dispatcher recognises "do not send to a container" is
+    // the Master runner tag on the merge stage.
+    for s in &m.stages {
+        match (s.id.as_str(), s.runner) {
+            ("merge", Runner::Master) => {}
+            ("merge", _) => {
+                return Err(WorkflowError::Schema {
+                    path: path.to_path_buf(),
+                    detail: "stage `merge` must declare runner: master".into(),
+                });
+            }
+            (_, Runner::Master) => {
+                return Err(WorkflowError::Schema {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "runner: master is only valid on the merge stage; found on `{}`",
+                        s.id
+                    ),
+                });
+            }
+            _ => {}
+        }
     }
     for s in &m.stages {
         let actions = usize::from(s.prompt_template.is_some())
@@ -694,6 +730,44 @@ mod load_tests {
         const VALID_3_STAGE: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: claude\n    prompt_template: \"p {{ issue_number }}\"\n  - id: execute\n    runner: claude\n    prompt_template: \"e {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n---\n";
         let f = write_tmp(VALID_3_STAGE);
         assert!(load(f.path()).is_ok());
+    }
+
+    // ---- Phase 2f (#153) optional 5th master-executed `merge` stage ----
+
+    const VALID_5_STAGE_WITH_MERGE: &str = "---\nversion: 1\nstages:\n  - id: plan\n    runner: claude\n    prompt_template: \"p {{ issue_number }}\"\n  - id: execute\n    runner: claude\n    prompt_template: \"e {{ issue_number }}\"\n  - id: verify\n    runner: shell\n    command: \"true\"\n  - id: review\n    runner: claude\n    prompt_template: \"r {{ issue_number }}\"\n  - id: merge\n    runner: master\n    command: \"merge\"\n---\n";
+
+    #[test]
+    fn five_stage_manifest_with_master_merge_loads() {
+        let f = write_tmp(VALID_5_STAGE_WITH_MERGE);
+        let loaded = load(f.path()).expect("5-stage manifest with merge should load");
+        assert_eq!(loaded.manifest.stages.len(), 5);
+        assert_eq!(loaded.manifest.stages[4].id, "merge");
+        assert!(matches!(loaded.manifest.stages[4].runner, Runner::Master));
+    }
+
+    #[test]
+    fn merge_stage_with_non_master_runner_rejected() {
+        let bad = VALID_5_STAGE_WITH_MERGE.replace("runner: master", "runner: claude");
+        let f = write_tmp(&bad);
+        let err = load(f.path()).expect_err("must reject merge with non-master runner");
+        let s = format!("{err:?}");
+        assert!(
+            s.contains("merge") && s.contains("master"),
+            "error must explain merge needs runner: master; got {s}"
+        );
+    }
+
+    #[test]
+    fn master_runner_on_non_merge_stage_rejected() {
+        let bad = VALID_5_STAGE_WITH_MERGE.replace(
+            "  - id: verify\n    runner: shell\n    command: \"true\"",
+            "  - id: verify\n    runner: master\n    command: \"true\"",
+        );
+        let f = write_tmp(&bad);
+        assert!(
+            load(f.path()).is_err(),
+            "runner: master only allowed on the merge stage"
+        );
     }
 }
 

@@ -895,6 +895,24 @@ mod restart_recovery_tests {
     }
 
     #[test]
+    fn apply_one_recognises_merge_stage_like_verify() {
+        // Phase 2f (#153): a mid-restart merge stage is recognised
+        // (no longer "unknown_stage") and behaves like verify/review at
+        // the state-transition layer — the recovery pass never moves
+        // stage; mid-merge restart is a Manual Decision in operator
+        // terms (the in-flight merge slot in master_merge_stage is
+        // process-local and a restart starts fresh).
+        assert_eq!(
+            apply_one("claimed", false, "merge", RecoveryAction73::ToPending),
+            ApplyDecision::Applied
+        );
+        assert_eq!(
+            apply_one("failed", false, "merge", RecoveryAction73::ToFailed),
+            ApplyDecision::AlreadyRecovered
+        );
+    }
+
+    #[test]
     fn apply_one_total_never_panics_over_arbitrary_states() {
         for st in [
             "",
@@ -905,7 +923,7 @@ mod restart_recovery_tests {
             "pr_opened",
             "done",
         ] {
-            for stg in ["plan", "execute", "verify", "review", "bogus", ""] {
+            for stg in ["plan", "execute", "verify", "review", "merge", "bogus", ""] {
                 for t in [
                     RecoveryAction73::LeaveAsIs,
                     RecoveryAction73::ToPending,

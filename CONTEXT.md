@@ -412,6 +412,14 @@ _Avoid_: auto-merge stage, gh merge step, lane merge
 The Phase 2f (#153) FIFO of merge candidates with at most one in-flight slot. After each successful merge, every other open candidate is marked for requalification against the new `main`; the master clears the mark once it has re-evaluated the candidate (#154 will land the stale-base requalification ladder). Implements AC3 (one-at-a-time) and AC4 (post-merge invalidation) of #153. Pure data structure (`MergeQueue`); the master drives it via `master_merge_stage::try_drain_one`.
 _Avoid_: pr queue, merge batch, merge pool
 
+**Requalification Route**:
+The Phase 2f (#154) per-PR routing decision the master makes when a candidate's Merge Queue requalification mark is cleared. Pure function over the observed `PrRequalificationState` (mergeable-and-fresh, conflicting, stale-against-older-base) and the per-PR `RecoveryAttempts`. Returns one of `ProceedToMerge`, `ResolveConflict { attempt }`, `RebaseAndRequalify { attempt }`, or `NeedsHuman { reason }`. Stale PRs never route `ProceedToMerge` directly (AC5 "no stale-green merge").
+_Avoid_: rebase decision, conflict resolver
+
+**Recovery Budget**:
+The Phase 2f (#154) per-recovery-type retry cap (default 3 conflict / 3 stale-base). Each PR tracks its own `RecoveryAttempts`; the router escalates to `NeedsHuman { ConflictBudgetExhausted | StaleBaseBudgetExhausted }` when the relevant counter reaches the budget. Budgets are independent per recovery type so a stale-then-conflicting PR gets the full conflict budget.
+_Avoid_: retry policy, retry count
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

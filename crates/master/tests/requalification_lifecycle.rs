@@ -4,8 +4,8 @@
 //! and "no stale-green merge" (a stale PR never returns ProceedToMerge).
 
 use overmind::requalification::{
-    EscalationReason, PrRequalificationState, RecoveryAttempts, RecoveryBudgets,
-    RequalificationRoute, build_audit, render_audit_json, route_requalification,
+    build_audit, render_audit_json, route_requalification, EscalationReason,
+    PrRequalificationState, RecoveryAttempts, RecoveryBudgets, RequalificationRoute,
 };
 
 #[test]
@@ -139,5 +139,8 @@ fn one_pr_escalation_does_not_affect_another_prs_budget() {
         RecoveryBudgets::default(),
     );
     assert!(matches!(route_a, RequalificationRoute::NeedsHuman { .. }));
-    assert!(matches!(route_b, RequalificationRoute::ResolveConflict { .. }));
+    assert!(matches!(
+        route_b,
+        RequalificationRoute::ResolveConflict { .. }
+    ));
 }

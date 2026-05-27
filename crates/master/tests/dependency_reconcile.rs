@@ -40,6 +40,7 @@ async fn stale_ready_removed_when_blocker_open() {
     reconcile_dependencies(&gh, &st, "2026-01-01T00:00:00Z").await.unwrap();
     assert!(gh.removed.lock().unwrap().iter().any(|(i, l)| *i == 2 && l == "ready-for-agent"));
     assert!(gh.added.lock().unwrap().iter().any(|(i, l)| *i == 2 && l == "dependency-blocked"));
+    assert!(gh.notes.lock().unwrap().is_empty(), "no note for normal blocked transition");
 }
 
 #[tokio::test]
@@ -97,4 +98,16 @@ async fn bounded_scan_only_touches_listed_issues() {
     reconcile_dependencies(&gh, &st, "t").await.unwrap();
     assert!(st.dependency_resolution(7).await.unwrap().is_some());
     assert!(st.dependency_resolution(8).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn attention_label_removed_and_no_note_when_promoted_to_ready() {
+    let (_d, url) = tmp();
+    let st = StateStore::open(&url).await.unwrap();
+    // Issue 1 currently carries a stale dependency-attention label but is a clean root afk-slice now.
+    let gh = FakeGithub { issues: vec![issue(1, &["afk-slice", "dependency-attention"], "")], ..Default::default() };
+    reconcile_dependencies(&gh, &st, "t").await.unwrap();
+    assert!(gh.removed.lock().unwrap().iter().any(|(i, l)| *i == 1 && l == "dependency-attention"));
+    assert!(gh.added.lock().unwrap().iter().any(|(i, l)| *i == 1 && l == "ready-for-agent"));
+    assert!(gh.notes.lock().unwrap().is_empty(), "promotion must not create a note");
 }

@@ -26,8 +26,9 @@ pub struct RawIssue {
 /// The GitHub-facing seam. Real impl shells out to `gh`; tests use a fake.
 #[async_trait::async_trait]
 pub trait GithubDependencySource: Send + Sync {
-    /// Bounded scan: issues with any owned label, `afk-slice`, or a
-    /// `## Blocked by` section.
+    /// Bounded scan over issues carrying afk-slice or any dependency-owned label.
+    /// (v1: body-content scanning for ## Blocked by is not performed — such issues
+    /// without afk-slice resolve to NotAfk regardless.)
     async fn list_bounded(&self) -> Result<Vec<RawIssue>>;
     /// Add a dependency-owned label to an issue (idempotent).
     async fn add_label(&self, issue: u64, label: &str) -> Result<()>;
@@ -69,15 +70,18 @@ pub async fn reconcile_dependencies(
     let decisions = resolve_all(&facts);
     let by_raw: std::collections::BTreeMap<u64, &RawIssue> =
         raw.iter().map(|r| (r.number, r)).collect();
+    // Index facts by issue number so step 3a can reuse the already-parsed block.
+    let by_facts: std::collections::BTreeMap<u64, &IssueFacts> =
+        facts.iter().map(|f| (f.number, f)).collect();
 
     // 3. Apply per issue.
     for d in &decisions {
         let Some(r) = by_raw.get(&d.issue) else { continue };
         let hash = body_hash(&r.body);
 
-        // 3a. Persist parsed edges (audit).
-        let edge_rows: Vec<DependencyEdgeRow> = match parse_blocked_by(&r.body) {
-            Ok(DepBlock::Edges(edges)) => edges
+        // 3a. Persist parsed edges (audit) — reuse the block already parsed in step 1.
+        let edge_rows: Vec<DependencyEdgeRow> = match by_facts.get(&d.issue).and_then(|f| f.block.as_ref()) {
+            Some(DepBlock::Edges(edges)) => edges
                 .iter()
                 .map(|e| DependencyEdgeRow {
                     downstream_issue: d.issue as i64,
@@ -172,6 +176,8 @@ fn decode_issue(v: &serde_json::Value) -> anyhow::Result<RawIssue> {
     let closed_reason = match v.get("stateReason").and_then(|x| x.as_str()) {
         Some(s) if s.eq_ignore_ascii_case("COMPLETED") => Some("completed".to_string()),
         Some(s) if s.eq_ignore_ascii_case("NOT_PLANNED") => Some("not_planned".to_string()),
+        // TODO(v2): GitHub stateReason has no DUPLICATE variant; map duplicate closures
+        // and populate duplicate_of so the resolver's duplicate-target logic activates.
         _ => None,
     };
     let labels = v
@@ -331,6 +337,16 @@ impl GithubDependencySource for GhDependencySource {
                         }
                     })
                 });
+
+            // Write body to a temp file; keeps multi-line markdown safe from
+            // shell quoting issues (mirrors workpad.rs write_body_tmp pattern).
+            use std::io::Write as _;
+            let mut tmp =
+                tempfile::NamedTempFile::new().context("attention note body tempfile")?;
+            tmp.write_all(body.as_bytes()).context("write attention note body")?;
+            tmp.flush().context("flush attention note body")?;
+            let body_file_arg = format!("body=@{}", tmp.path().display());
+
             match existing_url {
                 Some(url) => {
                     // Edit the existing comment via the REST API (idempotent update).
@@ -341,8 +357,8 @@ impl GithubDependencySource for GhDependencySource {
                         .unwrap_or("")
                         .to_string();
                     anyhow::ensure!(
-                        !id.is_empty(),
-                        "could not parse comment id from {url}"
+                        !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()),
+                        "could not parse numeric comment id from {url}"
                     );
                     let endpoint = format!("repos/{repo}/issues/comments/{id}");
                     GhDependencySource::run_gh(&[
@@ -350,8 +366,8 @@ impl GithubDependencySource for GhDependencySource {
                         "--method".into(),
                         "PATCH".into(),
                         endpoint,
-                        "-f".into(),
-                        format!("body={body}"),
+                        "-F".into(),
+                        body_file_arg,
                     ])
                     .map(|_| ())
                 }
@@ -361,8 +377,8 @@ impl GithubDependencySource for GhDependencySource {
                     issue.to_string(),
                     "-R".into(),
                     repo,
-                    "--body".into(),
-                    body,
+                    "--body-file".into(),
+                    tmp.path().display().to_string(),
                 ])
                 .map(|_| ()),
             }

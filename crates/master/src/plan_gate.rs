@@ -376,6 +376,20 @@ impl StageRunner for LocalStageRunner {
                     }
                     Ok(read_artifact(&workdir, &artifact_root, &stage_id))
                 }
+                Runner::Master => {
+                    // Phase 2f (#153) AC1: Master-runner stages (currently
+                    // only `merge`) are executed in-process by the master
+                    // via `master_merge_stage::try_drain_one`. They never
+                    // enter the LocalStageRunner / lane-dispatch path; the
+                    // dispatcher in `dispatch.rs` skips them before any
+                    // lease acquisition. Reaching this arm means a wiring
+                    // bug — fail loudly rather than silently degrade.
+                    anyhow::bail!(
+                        "stage `{stage_id}` declared runner: master; \
+                         master-runner stages are executed by the master, \
+                         not by LocalStageRunner (see master_merge_stage)"
+                    );
+                }
             }
         })
         .await

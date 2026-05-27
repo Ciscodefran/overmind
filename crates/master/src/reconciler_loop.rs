@@ -50,6 +50,102 @@ pub trait ReconcilerPass: Send + Sync + 'static {
     async fn run_once(&self) -> String;
 }
 
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{Notify, watch};
+
+/// Single-flight wake signal. `notify()` is cheap and idempotent: if a pass is
+/// already running OR a wake is already queued, additional calls collapse.
+/// Backed by `tokio::sync::Notify` whose `notify_one` already implements
+/// "at most one pending permit", which is exactly the coalescing semantics
+/// the AC asks for.
+pub struct Coalescer {
+    notify: Notify,
+    pending: AtomicBool,
+    last_kind: Mutex<WakeKind>,
+}
+
+impl Coalescer {
+    pub fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            pending: AtomicBool::new(false),
+            last_kind: Mutex::new(WakeKind::Periodic),
+        }
+    }
+
+    /// Signal a wake. If a wake is already pending OR a pass is running, this
+    /// is a no-op aside from updating the "last wake kind" stamp used by audit.
+    pub fn notify(&self, kind: WakeKind) {
+        {
+            let mut guard = self.last_kind.lock().unwrap();
+            *guard = kind;
+        }
+        // CAS false→true; only the first transition arms a Notify permit.
+        if self
+            .pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_kind(&self) -> WakeKind {
+        let guard = self.last_kind.lock().unwrap();
+        *guard
+    }
+}
+
+impl Default for Coalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Drive `pass.run_once()` each time `Coalescer::notify` fires; exits on
+/// `shutdown_rx.changed() == true`. Idempotent: safe to call `notify` from
+/// many tasks; safe to call `run_consumer` exactly once per `Coalescer`.
+pub async fn run_consumer<P: ReconcilerPass + ?Sized>(
+    coal: Arc<Coalescer>,
+    pass: Arc<P>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = coal.notify.notified() => {
+                // Consume the pending flag BEFORE running so a notify arriving
+                // mid-pass re-arms the next iteration (= one follow-up pass).
+                coal.pending.store(false, Ordering::Release);
+                let kind = coal.take_kind();
+                let started_at = chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let outcome = pass.run_once().await;
+                let ev = ReconcilerAuditEvent {
+                    kind,
+                    at: started_at,
+                    pass_id: None,
+                    outcome: Some(outcome),
+                };
+                emit_audit(&ev);
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn emit_audit(ev: &ReconcilerAuditEvent) {
+    match serde_json::to_string(ev) {
+        Ok(line) => tracing::info!(target: "overmind::reconciler", "{line}"),
+        Err(e) => tracing::warn!(target: "overmind::reconciler", "audit serialize failed: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +170,78 @@ mod tests {
         assert_eq!(WakeKind::Trigger.as_str(), "trigger");
         assert_eq!(WakeKind::TriggerBadSecret.as_str(), "trigger-bad-secret");
         assert_eq!(WakeKind::TriggerCoalesced.as_str(), "trigger-coalesced");
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    struct CountingPass {
+        counter: Arc<AtomicU32>,
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcilerPass for CountingPass {
+        async fn run_once(&self) -> String {
+            // Bump on entry so a sibling task can observe "in flight".
+            self.counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            "ok".into()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn consumer_runs_one_pass_per_notification_when_idle() {
+        let counter = Arc::new(AtomicU32::new(0));
+        let pass = Arc::new(CountingPass {
+            counter: counter.clone(),
+            delay: Duration::from_millis(0),
+        });
+        let coal = Arc::new(Coalescer::new());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx));
+
+        for _ in 0..3 {
+            coal.notify(WakeKind::Trigger);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+
+        assert_eq!(counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coalesces_overlapping_notifies_into_at_most_one_followup_pass() {
+        let counter = Arc::new(AtomicU32::new(0));
+        let pass = Arc::new(CountingPass {
+            counter: counter.clone(),
+            delay: Duration::from_millis(80),
+        });
+        let coal = Arc::new(Coalescer::new());
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx));
+
+        // Kick off pass #1.
+        coal.notify(WakeKind::Trigger);
+        // While #1 is sleeping, fire a burst — these must collapse into ONE follow-up.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for _ in 0..10 {
+            coal.notify(WakeKind::Trigger);
+        }
+
+        // Wait long enough for #1 + 1 collapsed follow-up to finish.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+
+        let final_count = counter.load(Ordering::SeqCst);
+        assert_eq!(
+            final_count, 2,
+            "expected exactly 2 passes (initial + one collapsed follow-up), got {final_count}"
+        );
     }
 }

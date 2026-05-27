@@ -32,6 +32,12 @@ pub enum StageId {
     /// queue / follow-up cycle / needs-human escalation is handled by the
     /// pure `review_stage::route_after_review`.
     Review,
+    /// Phase 2f (#153) Master Merge Stage — declared in the workflow
+    /// with `runner: master`. The master executes this stage in-process
+    /// via `master_merge_stage::try_drain_one`; it never enters the
+    /// lane/container dispatch path (AC1: agent containers never
+    /// receive merge-capable credentials).
+    Merge,
 }
 
 /// The structured verdict. State transitions derive ONLY from this
@@ -288,6 +294,17 @@ mod stage_tests {
         assert_eq!(s, "\"review\"");
         let back: StageId = serde_json::from_str("\"review\"").unwrap();
         assert_eq!(back, StageId::Review);
+    }
+
+    #[test]
+    fn stage_id_merge_serializes_lowercase() {
+        // Phase 2f (#153): the Master Merge Stage shares the existing
+        // lowercase serde wire vocabulary used by plan/execute/verify/
+        // review.
+        let id = StageId::Merge;
+        assert_eq!(serde_json::to_string(&id).unwrap(), "\"merge\"");
+        let back: StageId = serde_json::from_str("\"merge\"").unwrap();
+        assert_eq!(back, StageId::Merge);
     }
 
     #[test]

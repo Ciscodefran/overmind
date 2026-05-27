@@ -50,6 +50,7 @@ pub mod state;
 pub mod submit;
 pub mod token_classifier;
 pub mod tracer;
+pub mod trigger_endpoint;
 pub mod verify;
 pub mod worker_recovery;
 pub mod workflow;

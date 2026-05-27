@@ -170,3 +170,46 @@ async fn endpoint_coalesces_burst_into_at_most_one_followup_pass() {
     let _ = endpoint.await;
     let _ = consumer.await;
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn periodic_safety_net_fires_at_configured_interval() {
+    use overmind::reconciler_loop::run_periodic_timer;
+
+    let counter = Arc::new(AtomicU32::new(0));
+    let pass = Arc::new(CountingPass {
+        counter: counter.clone(),
+        delay: Duration::from_millis(0),
+    });
+    let coal = Arc::new(Coalescer::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let timer = tokio::spawn(run_periodic_timer(
+        coal.clone(),
+        Duration::from_secs(60),
+        shutdown_rx,
+    ));
+
+    // Yield to let the timer task consume the immediate tick at virtual t=0
+    // (under tokio::time::advance semantics, ticks fire AFTER an advance —
+    // without these yields the first advance(60s) would feed the immediate
+    // tick instead of the t=60s tick). See Task 4 implementer note.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = timer.await;
+    let _ = consumer.await;
+
+    let got = counter.load(Ordering::SeqCst);
+    assert!(
+        got >= 3,
+        "expected at least 3 periodic passes after 3*interval, got {got}"
+    );
+}

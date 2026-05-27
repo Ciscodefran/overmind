@@ -1,0 +1,172 @@
+//! Phase 2f (#149) integration: trigger endpoint over a real loopback socket.
+//! AC2 (auth), AC3 (coalescing), AC5 (fake-seam test coverage).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use overmind::reconciler_loop::{Coalescer, ReconcilerPass, run_consumer};
+use overmind::trigger_endpoint::run_endpoint;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+struct CountingPass {
+    counter: Arc<AtomicU32>,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl ReconcilerPass for CountingPass {
+    async fn run_once(&self) -> String {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        "ok".into()
+    }
+}
+
+async fn pick_free_port() -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+async fn send_raw(addr: &str, body: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    stream.write_all(body).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).await.unwrap();
+    let status = buf
+        .lines()
+        .next()
+        .and_then(|l| l.split_ascii_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, buf)
+}
+
+fn req(method: &str, path: &str, secret: Option<&str>) -> Vec<u8> {
+    let mut s = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n");
+    if let Some(sec) = secret {
+        s.push_str(&format!("X-Overmind-Trigger-Secret: {sec}\r\n"));
+    }
+    s.push_str("\r\n");
+    s.into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_accepts_authenticated_trigger_and_runs_pass() {
+    let port = pick_free_port().await;
+    let bind = format!("127.0.0.1:{port}");
+    let counter = Arc::new(AtomicU32::new(0));
+    let pass = Arc::new(CountingPass {
+        counter: counter.clone(),
+        delay: Duration::from_millis(0),
+    });
+    let coal = Arc::new(Coalescer::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let endpoint = tokio::spawn(run_endpoint(
+        bind.clone(),
+        Arc::new("hunter2".to_string()),
+        coal.clone(),
+        shutdown_rx,
+    ));
+    // Give the listener a moment to bind.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status, _) = send_raw(&bind, &req("POST", "/reconcile", Some("hunter2"))).await;
+    assert_eq!(status, 204);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = endpoint.await;
+    let _ = consumer.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_rejects_bad_secret_with_401_and_no_pass() {
+    let port = pick_free_port().await;
+    let bind = format!("127.0.0.1:{port}");
+    let counter = Arc::new(AtomicU32::new(0));
+    let pass = Arc::new(CountingPass {
+        counter: counter.clone(),
+        delay: Duration::from_millis(0),
+    });
+    let coal = Arc::new(Coalescer::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let endpoint = tokio::spawn(run_endpoint(
+        bind.clone(),
+        Arc::new("hunter2".to_string()),
+        coal.clone(),
+        shutdown_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status_missing, _) = send_raw(&bind, &req("POST", "/reconcile", None)).await;
+    let (status_wrong, _) = send_raw(&bind, &req("POST", "/reconcile", Some("nope"))).await;
+    assert_eq!(status_missing, 401);
+    assert_eq!(status_wrong, 401);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        0,
+        "no pass should run for rejected requests"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = endpoint.await;
+    let _ = consumer.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_coalesces_burst_into_at_most_one_followup_pass() {
+    let port = pick_free_port().await;
+    let bind = format!("127.0.0.1:{port}");
+    let counter = Arc::new(AtomicU32::new(0));
+    // Slow pass so the burst arrives mid-flight.
+    let pass = Arc::new(CountingPass {
+        counter: counter.clone(),
+        delay: Duration::from_millis(150),
+    });
+    let coal = Arc::new(Coalescer::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(run_consumer(coal.clone(), pass.clone(), shutdown_rx.clone()));
+    let endpoint = tokio::spawn(run_endpoint(
+        bind.clone(),
+        Arc::new("ok".to_string()),
+        coal.clone(),
+        shutdown_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Kick off pass #1.
+    let (s1, _) = send_raw(&bind, &req("POST", "/reconcile", Some("ok"))).await;
+    assert_eq!(s1, 204);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // Burst of 5 while #1 is still sleeping — should collapse to 1 follow-up.
+    for _ in 0..5 {
+        let (s, _) = send_raw(&bind, &req("POST", "/reconcile", Some("ok"))).await;
+        assert_eq!(s, 204);
+    }
+
+    // Wait for both passes to finish.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let final_count = counter.load(Ordering::SeqCst);
+    assert_eq!(
+        final_count, 2,
+        "expected 2 passes (initial + 1 collapsed follow-up); got {final_count}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = endpoint.await;
+    let _ = consumer.await;
+}

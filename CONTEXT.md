@@ -420,6 +420,14 @@ _Avoid_: rebase decision, conflict resolver
 The Phase 2f (#154) per-recovery-type retry cap (default 3 conflict / 3 stale-base). Each PR tracks its own `RecoveryAttempts`; the router escalates to `NeedsHuman { ConflictBudgetExhausted | StaleBaseBudgetExhausted }` when the relevant counter reaches the budget. Budgets are independent per recovery type so a stale-then-conflicting PR gets the full conflict budget.
 _Avoid_: retry policy, retry count
 
+**Post-Merge Watch**:
+The Phase 2f (#155) per-merge record `{ merged_pr, prior_known_good_main_sha, new_main_sha, rollback_attempts }` the master persists after each autonomous merge. Drives `decide_post_merge_action` on subsequent reconcile passes: green → NoOp, pending → Wait, red → OpenRevertPr (or EscalateToHuman when the rollback budget is exhausted). Each PR carries its own watch so one bad merge cannot block unrelated issues.
+_Avoid_: post-merge state, main watcher
+
+**Rollback Gate**:
+The Phase 2f (#155) narrower-than-Merge-Gate evaluator for revert PRs. Returns `Eligible` only when the revert PR restores the prior known-good `main` SHA AND the revert PR's CI is green. Reasons accumulate in `Blocked { reasons }` so the operator sees every blocker. Independent of #152's Merge Gate (no policy/review/up-to-date checks — a revert is allowed to land without those gates because it is mechanical and only restores known-good state).
+_Avoid_: revert gate, rollback policy
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.

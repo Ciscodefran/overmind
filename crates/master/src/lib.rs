@@ -41,6 +41,7 @@ pub mod merge_readiness_evidence;
 pub mod nfs;
 pub mod pending_attach;
 pub mod plan_gate;
+pub mod post_merge_rollback;
 pub mod pr_lifecycle;
 pub mod protocol;
 pub mod reconcile_guard;

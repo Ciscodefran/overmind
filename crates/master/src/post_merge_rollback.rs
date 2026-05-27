@@ -279,3 +279,75 @@ mod gate_tests {
         }
     }
 }
+
+/// Operator-readable audit line for one post-merge decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostMergeAudit {
+    pub merged_pr: u64,
+    pub main_state: MainCheckState,
+    pub action: PostMergeAction,
+    pub at: String,
+}
+
+pub fn build_audit(
+    watch: &PostMergeWatch,
+    main_state: MainCheckState,
+    action: PostMergeAction,
+    now_rfc3339: String,
+) -> PostMergeAudit {
+    PostMergeAudit {
+        merged_pr: watch.merged_pr,
+        main_state,
+        action,
+        at: now_rfc3339,
+    }
+}
+
+pub fn render_audit_json(audit: &PostMergeAudit) -> String {
+    serde_json::to_string(audit)
+        .unwrap_or_else(|e| serde_json::json!({ "render_error": e.to_string() }).to_string())
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    fn base_watch() -> PostMergeWatch {
+        PostMergeWatch {
+            merged_pr: 7,
+            prior_known_good_main_sha: "old".into(),
+            new_main_sha: "new".into(),
+            rollback_attempts: 0,
+        }
+    }
+
+    #[test]
+    fn green_audit_renders_no_op() {
+        let a = build_audit(
+            &base_watch(),
+            MainCheckState::Green,
+            PostMergeAction::NoOp,
+            "2026-05-28T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("\"merged_pr\":7"));
+        assert!(s.contains("\"main_state\":\"green\""));
+        assert!(s.contains("\"action\":\"no_op\""));
+    }
+
+    #[test]
+    fn escalation_audit_carries_typed_reason() {
+        let a = build_audit(
+            &base_watch(),
+            MainCheckState::Red,
+            PostMergeAction::EscalateToHuman {
+                reason: RollbackEscalationReason::BudgetExhausted { attempts: 1 },
+            },
+            "2026-05-28T00:00:00.000Z".into(),
+        );
+        let s = render_audit_json(&a);
+        assert!(s.contains("escalate_to_human"));
+        assert!(s.contains("budget_exhausted"));
+        assert!(s.contains("\"attempts\":1"));
+    }
+}

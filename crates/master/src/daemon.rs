@@ -141,6 +141,72 @@ pub fn run(cfg: MasterConfig) -> DaemonOutcome {
             shutdown_rx.clone(),
         ));
 
+        // Phase 2f (#149) Reconciler Loop wiring. The periodic timer +
+        // trigger endpoint are spawned unconditionally; when
+        // `master.reconciler.repo_path` is unset (or unresolvable) the
+        // pass itself is a no-op so wakes are still coalesced and
+        // audit-recorded. The endpoint binds only when the configured
+        // secret-env variable is set and non-empty.
+        let reconciler_cfg = cfg.reconciler_settings();
+        let secret = std::env::var(&reconciler_cfg.trigger_secret_env).ok();
+        let coalescer = std::sync::Arc::new(crate::reconciler_loop::Coalescer::new());
+
+        let pass: std::sync::Arc<dyn crate::reconciler_loop::ReconcilerPass> =
+            match &reconciler_cfg.repo_path {
+                Some(path) => match crate::workpad::GhWorkpadStore::from_repo_path(path) {
+                    Ok(w) => {
+                        let repo = w.slug().to_string();
+                        std::sync::Arc::new(crate::reconciler_loop::DispatchOncePass {
+                            cfg: cfg.clone(),
+                            state: store.clone(),
+                            repo,
+                            repo_path: path.clone(),
+                        })
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "reconciler.repo_path slug resolution failed ({e:#}); pass disabled"
+                        );
+                        std::sync::Arc::new(crate::reconciler_loop::NoOpPass)
+                    }
+                },
+                None => {
+                    tracing::warn!(
+                        "reconciler.repo_path not set; pass disabled (periodic + endpoint still active)"
+                    );
+                    std::sync::Arc::new(crate::reconciler_loop::NoOpPass)
+                }
+            };
+
+        let consumer_handle = tokio::spawn(crate::reconciler_loop::run_consumer(
+            coalescer.clone(),
+            pass,
+            shutdown_rx.clone(),
+        ));
+        let timer_handle = tokio::spawn(crate::reconciler_loop::run_periodic_timer(
+            coalescer.clone(),
+            Duration::from_secs(reconciler_cfg.interval_seconds),
+            shutdown_rx.clone(),
+        ));
+        let endpoint_handle = match secret {
+            Some(sec) if !sec.is_empty() => {
+                let bind = cfg.master.bind_addr.clone();
+                Some(tokio::spawn(crate::trigger_endpoint::run_endpoint(
+                    bind,
+                    std::sync::Arc::new(sec),
+                    coalescer.clone(),
+                    shutdown_rx.clone(),
+                )))
+            }
+            _ => {
+                tracing::warn!(
+                    "{} not set — POST /reconcile endpoint disabled; periodic safety-net still active",
+                    reconciler_cfg.trigger_secret_env
+                );
+                None
+            }
+        };
+
         eprintln!(
             "[overmind master] heartbeat ingestor + reaper started (interval={}s, threshold={}s); idling until SIGTERM",
             hb_cfg.reaper_interval_seconds, hb_cfg.stale_threshold_seconds
@@ -174,6 +240,11 @@ pub fn run(cfg: MasterConfig) -> DaemonOutcome {
         eprintln!("[overmind master] received shutdown signal, awaiting tasks");
         let _ = tokio::time::timeout(Duration::from_secs(5), ingestor_handle).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), reaper_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), consumer_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), timer_handle).await;
+        if let Some(h) = endpoint_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        }
 
         eprintln!("[overmind master] stopping overmind-registry");
         crate::registry::stop_and_remove(&docker).await;

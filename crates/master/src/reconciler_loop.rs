@@ -167,6 +167,61 @@ pub async fn run_periodic_timer(
     }
 }
 
+/// Production `ReconcilerPass` adapter: calls `dispatch_once_reconciled`
+/// against the daemon's real GitHub-backed seams. Wired by `daemon::run`
+/// only when `master.reconciler.repo_path` is configured. Outcome string
+/// is "ok" or "error:dispatch_once" — operator-safe; the actual error
+/// detail goes to the tracing log.
+pub struct DispatchOncePass {
+    pub cfg: crate::config::MasterConfig,
+    pub state: crate::state::StateStore,
+    pub repo: String,
+    pub repo_path: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl ReconcilerPass for DispatchOncePass {
+    async fn run_once(&self) -> String {
+        let workpad = match crate::workpad::GhWorkpadStore::from_repo_path(&self.repo_path) {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(target: "overmind::reconciler", "workpad resolve failed: {e:#}");
+                return "error:workpad_resolve".to_string();
+            }
+        };
+        let gh = crate::reconcile_guard::GhBoundedPrLookup {
+            repo: self.repo.clone(),
+        };
+        let source = crate::dispatch::GhReadyCandidateSource {
+            repo: self.repo.clone(),
+        };
+        let now = crate::protocol::now_rfc3339();
+        match crate::dispatch::dispatch_once_reconciled(
+            &self.cfg, &self.state, &source, &workpad, &gh, &now,
+        )
+        .await
+        {
+            Ok(_) => "ok".to_string(),
+            Err(e) => {
+                tracing::warn!(target: "overmind::reconciler", "pass failed: {e:#}");
+                "error:dispatch_once".to_string()
+            }
+        }
+    }
+}
+
+/// Stand-in `ReconcilerPass` for when the daemon has no `repo_path`
+/// configured: periodic and trigger wakes still record audit, the pass
+/// itself is a no-op. Real wiring lives in `DispatchOncePass`.
+pub struct NoOpPass;
+
+#[async_trait::async_trait]
+impl ReconcilerPass for NoOpPass {
+    async fn run_once(&self) -> String {
+        "no-op".to_string()
+    }
+}
+
 fn emit_audit(ev: &ReconcilerAuditEvent) {
     match serde_json::to_string(ev) {
         Ok(line) => tracing::info!(target: "overmind::reconciler", "{line}"),

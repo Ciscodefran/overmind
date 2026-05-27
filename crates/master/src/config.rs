@@ -211,6 +211,17 @@ pub struct ReconcilerConfig {
     pub interval_seconds: u64,
     #[serde(default = "default_trigger_secret_env")]
     pub trigger_secret_env: String,
+    /// Phase 2f (#149) Task 8: filesystem path to the operator's repo
+    /// checkout that the daemon-side reconciler pass should dispatch
+    /// against. `Option` because the existing `overmind master` daemon
+    /// has historically known nothing about a repo path — when `None`,
+    /// the periodic timer + trigger endpoint are still spawned (wakes
+    /// are coalesced and audit-recorded) but the pass itself is a
+    /// no-op. When `Some`, the daemon constructs the real GitHub-backed
+    /// seams (workpad, ready-candidate source, bounded PR lookup) and
+    /// drives `dispatch_once_reconciled` against them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<PathBuf>,
 }
 
 impl Default for ReconcilerConfig {
@@ -218,6 +229,7 @@ impl Default for ReconcilerConfig {
         Self {
             interval_seconds: default_reconciler_interval_seconds(),
             trigger_secret_env: default_trigger_secret_env(),
+            repo_path: None,
         }
     }
 }
@@ -1232,6 +1244,34 @@ workers: []
         let r = cfg.reconciler_settings();
         assert_eq!(r.interval_seconds, 30);
         assert_eq!(r.trigger_secret_env, "MY_SECRET");
+    }
+
+    #[test]
+    fn reconciler_repo_path_parses_when_set() {
+        let yaml = r#"
+master:
+  bind_addr: "0.0.0.0:8080"
+  rabbitmq_url: "amqp://localhost:5672"
+  database_url: "sqlite:///var/overmind/state.db"
+  docker_registry: "localhost:5000"
+  nfs_export: "/srv/overmind"
+  nfs_host: "localhost"
+  reconciler:
+    repo_path: "/srv/repos/overmind"
+workers: []
+"#;
+        let cfg: MasterConfig = serde_yml::from_str(yaml).expect("parse");
+        let r = cfg.reconciler_settings();
+        assert_eq!(r.repo_path, Some(PathBuf::from("/srv/repos/overmind")));
+        // Other fields still defaulted.
+        assert_eq!(r.interval_seconds, 60);
+        assert_eq!(r.trigger_secret_env, "OVERMIND_TRIGGER_SECRET");
+    }
+
+    #[test]
+    fn reconciler_repo_path_absent_is_none() {
+        let cfg: MasterConfig = serde_yml::from_str(MINIMAL_VALID).expect("parse");
+        assert_eq!(cfg.reconciler_settings().repo_path, None);
     }
 
     #[test]

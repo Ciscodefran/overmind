@@ -172,6 +172,36 @@ async fn endpoint_coalesces_burst_into_at_most_one_followup_pass() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn no_op_pass_periodic_still_records_wakes() {
+    use overmind::reconciler_loop::{NoOpPass, run_periodic_timer};
+
+    let pass: Arc<dyn ReconcilerPass> = Arc::new(NoOpPass);
+    let coal = Arc::new(Coalescer::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let consumer = tokio::spawn(run_consumer(coal.clone(), pass, shutdown_rx.clone()));
+    let timer = tokio::spawn(run_periodic_timer(
+        coal.clone(),
+        Duration::from_secs(60),
+        shutdown_rx,
+    ));
+
+    // Same yield-before-advance pattern as the other periodic test.
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = timer.await;
+    let _ = consumer.await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn periodic_safety_net_fires_at_configured_interval() {
     use overmind::reconciler_loop::run_periodic_timer;
 

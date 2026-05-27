@@ -41,13 +41,21 @@ impl LoadPolicyError {
 /// records `policy_missing` evidence and fail-closes).
 pub fn load_merge_policy(repo_root: &Path) -> Result<PolicyInputs, LoadPolicyError> {
     let path = repo_root.join(MERGE_POLICY_PATH);
-    if !path.exists() {
-        return Err(LoadPolicyError::FileMissing { path });
-    }
-    let bytes = std::fs::read_to_string(&path).map_err(|e| LoadPolicyError::Unreadable {
-        path: path.clone(),
-        detail: e.to_string(),
-    })?;
+    // Single read attempt: distinguish NotFound from other IO errors so we
+    // don't double-stat the path and avoid the TOCTOU window between
+    // `path.exists()` and the actual open.
+    let bytes = match std::fs::read_to_string(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LoadPolicyError::FileMissing { path });
+        }
+        Err(e) => {
+            return Err(LoadPolicyError::Unreadable {
+                path,
+                detail: e.to_string(),
+            });
+        }
+    };
     serde_yml::from_str::<PolicyInputs>(&bytes).map_err(|e| LoadPolicyError::Malformed {
         path,
         detail: e.to_string(),

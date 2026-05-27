@@ -115,10 +115,11 @@ pub fn evaluate_merge_gate(inputs: MergeGateInputs<'_>) -> MergeGateDecision {
         });
     }
 
-    // Gate 4: dry-run eligible.
+    // Gate 4: dry-run eligible. `inputs` is consumed at function scope;
+    // move the dry-run value rather than cloning its inner Vecs.
     if !matches!(inputs.dry_run, DryRunVerdict::Eligible) {
         reasons.push(BlockReason::DryRunNotEligible {
-            verdict: inputs.dry_run.clone(),
+            verdict: inputs.dry_run,
         });
     }
 
@@ -159,14 +160,12 @@ pub fn build_audit(
     }
 }
 
-/// JSON line render (single-line, no trailing newline).
+/// JSON line render (single-line, no trailing newline). The fallback
+/// path runs serde_json again on a structured error envelope so any
+/// special characters in the error message are escaped correctly.
 pub fn render_audit_json(audit: &MergeGateAudit) -> String {
-    serde_json::to_string(audit).unwrap_or_else(|e| {
-        format!(
-            "{{\"render_error\":\"{}\"}}",
-            e.to_string().replace('"', "\\\"")
-        )
-    })
+    serde_json::to_string(audit)
+        .unwrap_or_else(|e| serde_json::json!({ "render_error": e.to_string() }).to_string())
 }
 
 #[cfg(test)]

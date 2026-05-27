@@ -115,3 +115,49 @@ fn downstream_of_cycle_is_attention() {
         other => panic!("expected UntrustedUpstream, got {other:?}"),
     }
 }
+
+#[test]
+fn self_loop_is_self_dependency_not_cycle() {
+    use overmind::dependency_resolver::AttentionReason;
+    let out = resolve_all(&[dep(1, &[1])]);
+    match status_of(&out, 1) {
+        S::Attention(AttentionReason::SelfDependency) => {}
+        other => panic!("expected SelfDependency, got {other:?}"),
+    }
+}
+
+#[test]
+fn fan_in_one_attention_one_open_is_attention() {
+    // #3 depends on a not_planned (#1) and an open (#2). First-attention wins.
+    let out = resolve_all(&[closed(1, "not_planned"), afk_root(2), dep(3, &[1, 2])]);
+    assert!(matches!(status_of(&out, 3), S::Attention(_)));
+}
+
+#[test]
+fn three_node_cycle_all_attention() {
+    let out = resolve_all(&[dep(1, &[2]), dep(2, &[3]), dep(3, &[1])]);
+    for n in [1u64, 2, 3] {
+        assert!(matches!(status_of(&out, n), S::Attention(_)));
+    }
+}
+
+#[test]
+fn cross_repo_ref_is_untrusted_attention() {
+    use overmind::dependency_resolver::AttentionReason;
+    let mut f = afk_root(1);
+    f.block = Some(DepBlock::Edges(vec![DependencyRef { repo: Some("o/r".into()), number: 7, raw: "o/r#7".into() }]));
+    let out = resolve_all(&[f]);
+    assert!(matches!(status_of(&out, 1), S::Attention(AttentionReason::UntrustedUpstream)));
+}
+
+#[test]
+fn duplicate_refs_in_block_is_attention() {
+    use overmind::dependency_resolver::AttentionReason;
+    let mut f = afk_root(2);
+    f.block = Some(DepBlock::Edges(vec![
+        DependencyRef { repo: None, number: 1, raw: "#1".into() },
+        DependencyRef { repo: None, number: 1, raw: "#1".into() },
+    ]));
+    let out = resolve_all(&[f, afk_root(1)]);
+    assert!(matches!(status_of(&out, 2), S::Attention(AttentionReason::DuplicateRefs)));
+}

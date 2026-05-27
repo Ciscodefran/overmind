@@ -1,6 +1,6 @@
 //! Pure dependency resolution + label decisions (#143). No I/O.
 use std::collections::BTreeMap;
-use crate::dependency_parser::{DepBlock, DependencyRef, LABEL_AFK_SLICE, LABEL_ATTENTION, LABEL_BLOCKED, LABEL_READY};
+use crate::dependency_parser::{DepBlock, DependencyRef, LABEL_ATTENTION, LABEL_BLOCKED, LABEL_READY};
 
 /// Persisted facts about one GitHub issue, gathered by the #144 adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +160,7 @@ fn blocker_state(e: &DependencyRef, by_num: &BTreeMap<u64, &IssueFacts>, cycle_m
     }
 }
 
+/// v1: resolves ONE duplicate hop only; a duplicate-of-a-duplicate is treated as AmbiguousDuplicate.
 fn duplicate_target_state(up: &IssueFacts, by_num: &BTreeMap<u64, &IssueFacts>) -> BlockerState {
     match up.duplicate_of.as_slice() {
         [single] if single.repo.is_none() => match by_num.get(&single.number) {
@@ -187,7 +188,7 @@ fn detect_cycles(
         let Some(DepBlock::Edges(edges)) = &f.block else { return false };
         for e in edges {
             if e.repo.is_some() { continue; }
-            if e.number == start { return true; }
+            if e.number == start && cur != start { return true; }
             if seen.insert(e.number) && reaches_self(start, e.number, by_num, seen) {
                 return true;
             }

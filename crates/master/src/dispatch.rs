@@ -35,6 +35,11 @@ closed_enum!(CandidateDisposition {
     AmbiguousReconcile => "ambiguous_reconcile",
     DependencyUnresolved => "dependency_unresolved",
     NotReadyForAgent => "not_ready_for_agent",
+    // Phase 2f (#153) AC1: the candidate's current stage is master-
+    // executed (runner: master, today only `merge`). The lane dispatcher
+    // never leases an account or a worker container for it — the master
+    // executes the stage in-process via `master_merge_stage::try_drain_one`.
+    MasterRunnerStage => "master_runner_stage",
 });
 
 closed_enum!(QueuedReason {
@@ -280,6 +285,21 @@ pub fn plan_dispatch(input: &DispatchInput) -> DispatchPlan {
                     }
                 }
             }
+        };
+
+        // Phase 2f (#153) AC1: a Tier-A candidate whose CURRENT stage is
+        // master-executed (`runner: master`, today only `merge`) MUST NOT
+        // enter the lane-dispatch path. The master executes the stage
+        // in-process via `master_merge_stage::try_drain_one`. Demote the
+        // bucket to a `Skip(MasterRunnerStage)` BEFORE any lease or
+        // account-selection step. (Tier-B is brand-new at stage `plan`,
+        // which is never `merge`, so this check naturally only applies
+        // to Tier-A.)
+        let bucket = match &bucket {
+            Bucket::TierA { stage, .. } if stage.eq_ignore_ascii_case("merge") => {
+                Bucket::Skip(CandidateDisposition::MasterRunnerStage)
+            }
+            _ => bucket,
         };
 
         match bucket {
@@ -944,7 +964,7 @@ mod dispatch_tests {
 
     #[test]
     fn closed_sets_pinned() {
-        assert_eq!(CandidateDisposition::ALL.len(), 6);
+        assert_eq!(CandidateDisposition::ALL.len(), 7);
         assert_eq!(QueuedReason::ALL.len(), 2);
         assert_eq!(NoEligibleKind::ALL.len(), 2);
         for r in CandidateDisposition::ALL {
@@ -1111,6 +1131,42 @@ mod dispatch_tests {
         );
         assert_eq!(plan.summary.skipped, 5);
         assert_eq!(plan.summary.started, 0);
+    }
+
+    // ---- Phase 2f (#153) AC1: merge stage bypasses lane dispatch ----------
+
+    #[test]
+    fn merge_stage_is_skipped_by_lane_dispatcher() {
+        // A Tier-A resumable whose CURRENT stage is `merge` MUST NOT be
+        // leased by the lane dispatcher: the master executes the merge
+        // stage in-process via `master_merge_stage::try_drain_one`.
+        // Verdict is `RejectActiveJob` (the normal Tier-A entry point;
+        // the job exists but holds no active lease).
+        let candidates = vec![CandidateFacts {
+            job: Some(job("merge")),
+            job_has_active_lease: false,
+            ..cand(500, DispatchVerdictKind::RejectActiveJob)
+        }];
+        let plan = plan_dispatch(&input(4, 0, candidates, vec![acct_ok("a1")]));
+        // No Start; one Skip(MasterRunnerStage); zero accounts touched.
+        assert_eq!(plan.summary.started, 0);
+        let skips: Vec<(u64, CandidateDisposition)> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                DispatchAction::Skip {
+                    issue_number,
+                    reason,
+                } => Some((*issue_number, *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            skips,
+            vec![(500, CandidateDisposition::MasterRunnerStage)],
+            "merge-stage candidate must skip lane dispatch with the \
+             master_runner_stage disposition"
+        );
     }
 
     // ---- 2. AC4: Tier-A resumable beats lower-numbered Tier-B new ----------

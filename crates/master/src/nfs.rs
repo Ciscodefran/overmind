@@ -63,6 +63,7 @@ mod tests {
                 nfs_export: export.to_string(),
                 nfs_host: Some("localhost".to_string()),
                 heartbeat: None,
+                reconciler: None,
             },
             workers: vec![],
             accounts: vec![],

@@ -376,6 +376,14 @@ _Avoid_: worker pool, slot count
 The aggregate of one dispatch round: started / skipped / no-eligible / queued counts + the lane-capacity and in-flight figures. GitHub-facing rendering shows only sanitized alias/group and aggregate counts — never raw account ids or credentials.
 _Avoid_: dispatch log, run blob
 
+**Reconciler Loop**:
+The master-owned safety-net that advances open AFK work. Runs a periodic pass at `master.reconciler.interval_seconds` (default 60) and an immediate pass on each authenticated `POST /reconcile` wake. Concurrent wakes coalesce into at most one in-flight pass plus one queued follow-up.
+_Avoid_: dispatch loop, scheduler, cron
+
+**Trigger Endpoint**:
+The authenticated `POST /reconcile` HTTP endpoint on `master.bind_addr` that wakes the Reconciler Loop. Requires the `X-Overmind-Trigger-Secret` header to match the value resolved from `master.reconciler.trigger_secret_env` (default env var `OVERMIND_TRIGGER_SECRET`). Bad/missing secrets reject with `401` and emit an audit record without waking.
+_Avoid_: webhook, callback, ingest
+
 ## Relationships
 
 - A **Worker AMQP Consume Loop** consumes AMQP deliveries and delegates exactly one valid **Worker Job** at a time in Phase 1.
